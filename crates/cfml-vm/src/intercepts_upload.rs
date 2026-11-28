@@ -652,18 +652,18 @@ impl CfmlVirtualMachine {
             )));
         }
 
-        match std::fs::copy(&temp_path, &final_path) {
-            Ok(_) => {
-                let _ = std::fs::remove_file(&temp_path);
-            }
-            Err(e) => {
-                return Err(CfmlError::application(format!(
-                    "Can't save uploaded file [{}] to [{}]: {}",
-                    client_file,
-                    final_path.display(),
-                    e
-                )));
-            }
+        // Copy, and leave the temp file where it is. Lucee keeps an upload's
+        // temp file until the request ends, so the same upload can be saved
+        // again: a second `fileUpload()`, or `fileUploadAll()` after one. Moving
+        // it made the second save fail. The request guard, the age reaper or
+        // process exit deletes it (see `upload_temp`).
+        if let Err(e) = std::fs::copy(&temp_path, &final_path) {
+            return Err(CfmlError::application(format!(
+                "Can't save uploaded file [{}] to [{}]: {}",
+                client_file,
+                final_path.display(),
+                e
+            )));
         }
         let size = std::fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0);
 

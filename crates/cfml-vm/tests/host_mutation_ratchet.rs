@@ -22,7 +22,7 @@ const BASELINE: &[(&str, usize)] = &[
     ("cfml-vm/src/disk_cache.rs", 7),
     ("cfml-vm/src/ehcache_shim.rs", 7),
     ("cfml-vm/src/intercepts_output.rs", 1),
-    ("cfml-vm/src/intercepts_upload.rs", 3),
+    ("cfml-vm/src/intercepts_upload.rs", 2), // -1: a saved upload's temp file is kept until the request ends (Lucee)
     ("cfml-vm/src/io_csv_shim.rs", 3),
     ("cfml-vm/src/java_shims.rs", 16),
     ("cfml-vm/src/lib.rs", 2),

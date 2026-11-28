@@ -41,7 +41,12 @@ try {
 	assert("contentType split", r.contentType, "image");
 	assert("contentSubType split", r.contentSubType, "png");
 	assertTrue("file is in the destination", fileExists(zzupDest & "/photo.png"));
-	assertTrue("temp part removed", !fileExists(form.f1.tempFilePath));
+	// Lucee keeps an upload's temp file until the request ends, so the same
+	// upload can be saved again; the request cleanup deletes it, not fileUpload().
+	assertTrue("temp part kept after saving", fileExists(form.f1.tempFilePath));
+	r2 = fileUpload(zzupDest, "f1", "image/png", "makeunique");
+	assertTrue("the same upload saves a second time", r2.fileWasSaved);
+	assertTrue("second save is a separate file", r2.serverFile != "photo.png");
 
 	// ---- (2) the proven bypass: .cfm declared as image/png ----
 	zzupPart("f2", "shell.cfm", "image/png");

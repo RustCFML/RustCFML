@@ -382,6 +382,20 @@ fn several_files_under_one_field_name_reach_fileuploadall() {
 }
 
 #[test]
+fn an_upload_can_be_saved_more_than_once_in_a_request() {
+    // Lucee keeps an upload's temp file until the request ends, so fileUpload()
+    // followed by fileUploadAll() saves it twice. Moving it made the second fail.
+    let server = start_server();
+    let resp = post_named_files(server.port, "/save_twice.cfm", "doc", &[("report.txt", b"hello")]);
+    assert!(resp.contains("200 OK"), "request should succeed; got:\n{resp}");
+    assert_eq!(field(&resp, "firstSaved"), "true");
+    assert_eq!(field(&resp, "tempKept"), "true");
+    assert_eq!(field(&resp, "allCount"), "1");
+    assert_eq!(field(&resp, "allSaved"), "true");
+    assert_eq!(field(&resp, "savedFiles"), "2");
+}
+
+#[test]
 fn a_file_input_left_empty_is_not_an_upload() {
     // A browser sends an empty file input as filename="" with no body. Lucee
     // treats it as no upload: form.docs is "" (or only the real files' paths),
