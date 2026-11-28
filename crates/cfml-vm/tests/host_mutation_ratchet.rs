@@ -22,12 +22,12 @@ const BASELINE: &[(&str, usize)] = &[
     ("cfml-vm/src/disk_cache.rs", 7),
     ("cfml-vm/src/ehcache_shim.rs", 7),
     ("cfml-vm/src/intercepts_output.rs", 1),
-    ("cfml-vm/src/intercepts_upload.rs", 3),
+    ("cfml-vm/src/intercepts_upload.rs", 2), // -1: a saved upload's temp file is kept until the request ends (Lucee)
     ("cfml-vm/src/io_csv_shim.rs", 3),
     ("cfml-vm/src/java_shims.rs", 16),
     ("cfml-vm/src/lib.rs", 2),
     ("cfml-vm/src/upload_temp.rs", 10),
-    ("cfml-vm/src/web.rs", 10),
+    ("cfml-vm/src/web.rs", 12), // +2: the multi-file registry and empty-file-input unit tests clean up their temp paths
     ("cfml-vm/src/mcp/client.rs", 1),
     ("cfml-stdlib/src/builtins.rs", 34), // +1: cfzip removes a partial file past its cap (cfzip is sandbox-refused)
     ("cfml-stdlib/src/file_handles.rs", 2),
