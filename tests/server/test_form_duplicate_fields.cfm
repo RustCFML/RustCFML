@@ -61,15 +61,25 @@ if (skip) {
         <cfcatch type="any"><cfset getError = cfcatch.message></cfcatch>
     </cftry>
 
+    <!--- form.fieldnames keeps the spelling each name was first sent with (Lucee 7.1) --->
+    <cfset mixedError = "">
+    <cftry>
+        <cfhttp url="#baseUrl##target#" method="POST" result="mixedResult">
+            <cfhttpparam type="header" name="Content-Type" value="application/x-www-form-urlencoded" />
+            <cfhttpparam type="body" value="Dup=first&dup=second&Other=x" />
+        </cfhttp>
+        <cfcatch type="any"><cfset mixedError = cfcatch.message></cfcatch>
+    </cftry>
+
     <cfscript>
         assertTrue("duplicate-key POST round-trip completed", postError == "");
         if (postError == "") {
             assert("form scope: duplicate keys comma-join, empties dropped",
                 listFirst(trim(postResult.fileContent), ";"),
                 "form=[first,third]");
-            assert("form.fieldnames (urlencoded): each field once, upper-cased",
+            assert("form.fieldnames (urlencoded): each field once, as sent",
                 listGetAt(trim(postResult.fileContent), 3, ";"),
-                "fieldnames=[DUP]");
+                "fieldnames=[dup]");
         }
 
         assertTrue("duplicate-key multipart POST round-trip completed", multipartError == "");
@@ -77,9 +87,19 @@ if (skip) {
             assert("form scope (multipart): duplicate keys comma-join, empties dropped",
                 listFirst(trim(multipartResult.fileContent), ";"),
                 "form=[first,third]");
-            assert("form.fieldnames (multipart): each field once, upper-cased",
+            assert("form.fieldnames (multipart): each field once, as sent",
                 listGetAt(trim(multipartResult.fileContent), 3, ";"),
-                "fieldnames=[DUP]");
+                "fieldnames=[dup]");
+        }
+
+        assertTrue("mixed-case POST round-trip completed", mixedError == "");
+        if (mixedError == "") {
+            assert("form scope: names differing only in case are one field",
+                listFirst(trim(mixedResult.fileContent), ";"),
+                "form=[first,second]");
+            assert("form.fieldnames: each name spelt as first sent",
+                listGetAt(trim(mixedResult.fileContent), 3, ";"),
+                "fieldnames=[Dup,Other]");
         }
 
         assertTrue("duplicate-key GET round-trip completed", getError == "");

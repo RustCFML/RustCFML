@@ -149,10 +149,12 @@ pub enum RequestBody<'a> {
     Buffered(&'a [u8]),
     /// A multipart body the host already streamed and parsed; file parts are
     /// on disk. `form` holds temp-path strings; `uploads` holds the full
-    /// metadata `FileUpload` needs (GH #546, #547).
+    /// metadata `FileUpload` needs (GH #546, #547); `names` is every field
+    /// name as the request spelt it, for `form.fieldnames`.
     StreamedForm {
         form: ValueMap,
         uploads: UploadRegistry,
+        names: Vec<String>,
     },
 }
 
@@ -350,39 +352,40 @@ pub fn build_web_scopes(
     // NOT simply "the body as a string": see `request_body_content` for the
     // Lucee rules, and note that a host which streamed a multipart body never
     // had the bytes to begin with.
-    let (form_scope, body_content, upload_registry) = match body {
+    let (form_scope, body_content, upload_registry, field_names) = match body {
         // The host parsed the multipart body off the wire itself and wrote the
         // file parts to disk, so nothing was ever materialised in memory.
-        RequestBody::StreamedForm { form, uploads } => {
-            (form, CfmlValue::string(String::new()), uploads)
+        RequestBody::StreamedForm { form, uploads, names } => {
+            (form, CfmlValue::string(String::new()), uploads, names)
         }
         RequestBody::Buffered(bytes) => {
             if content_type.starts_with("application/x-www-form-urlencoded") {
                 let raw = String::from_utf8_lossy(bytes).to_string();
-                let form = if raw.is_empty() {
-                    ValueMap::default()
+                let (form, names) = if raw.is_empty() {
+                    (ValueMap::default(), Vec::new())
                 } else {
-                    parse_query_string(&raw)
+                    (parse_query_string(&raw), query_string_field_names(&raw))
                 };
-                (form, CfmlValue::string(raw), UploadRegistry::new())
+                (form, CfmlValue::string(raw), UploadRegistry::new(), names)
             } else if content_type.starts_with("multipart/form-data") {
                 // Buffered multipart: the wasm/worker hosts, which have no
                 // filesystem to stream to. `content` stays empty either way —
                 // Lucee's FormImpl.getInputStream() returns an empty stream for
                 // multipart, so nothing downstream can expect the raw envelope.
-                let (form, uploads) = parse_multipart_sync(&content_type, bytes);
-                (form, CfmlValue::string(String::new()), uploads)
+                let (form, uploads, names) = parse_multipart_form(&content_type, bytes);
+                (form, CfmlValue::string(String::new()), uploads, names)
             } else {
                 (
                     ValueMap::default(),
                     request_body_content(&content_type, bytes),
                     UploadRegistry::new(),
+                    Vec::new(),
                 )
             }
         }
     };
     let mut form_scope = form_scope;
-    add_form_fieldnames(&mut form_scope);
+    add_form_fieldnames(&mut form_scope, &field_names);
     globals.insert("form".to_string(), CfmlValue::strukt(form_scope));
 
     let cookie_scope = {
@@ -448,16 +451,40 @@ pub fn parse_query_string(qs: &str) -> ValueMap {
     map
 }
 
-/// `form.fieldnames`: the submitted field names, upper-cased, each once, in the
-/// order they first appeared, file fields included. Lucee and ACF set it on
-/// every request whose form scope has fields, and older CFML loops over it to
-/// process a post. Left alone when the form posted a field of that name itself.
-fn add_form_fieldnames(form: &mut ValueMap) {
+/// Every field name in a urlencoded body, decoded as [`parse_query_string`]
+/// decodes it and spelt as the request sent it, in order (repeats included).
+fn query_string_field_names(qs: &str) -> Vec<String> {
+    qs.split('&')
+        .filter_map(|pair| pair.split('=').next())
+        .map(url_decode)
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+/// `form.fieldnames`: the submitted field names, each once, in the order they
+/// first appeared, file fields included, spelt as the request first sent each
+/// one. Lucee 7.1 gives `dup,MixedCase` for `dup=1&MixedCase=2&DUP=3`; Adobe
+/// ColdFusion upper-cases them. `names` is every field name as sent, in order;
+/// a field without one (nothing recorded it) falls back to its scope key.
+/// Lucee and ACF set it on every request whose form scope has fields, and older
+/// CFML loops over it to process a post. Left alone when the form posted a
+/// field of that name itself.
+fn add_form_fieldnames(form: &mut ValueMap, names: &[String]) {
     if form.is_empty() || form.contains_key("fieldnames") {
         return;
     }
-    let names: Vec<String> = form.keys().map(|k| k.to_string().to_uppercase()).collect();
-    form.insert("fieldnames".to_string(), CfmlValue::string(names.join(",")));
+    let mut spelling: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for name in names {
+        spelling.entry(name.to_lowercase()).or_insert(name.as_str());
+    }
+    let list: Vec<String> = form
+        .keys()
+        .map(|k| {
+            let key = k.to_string();
+            spelling.get(&key).map(|s| s.to_string()).unwrap_or(key)
+        })
+        .collect();
+    form.insert("fieldnames".to_string(), CfmlValue::string(list.join(",")));
 }
 
 /// Add one submitted field to a url or form scope. A repeated name merges into
@@ -696,8 +723,19 @@ pub fn url_decode(s: &str) -> String {
 /// (comma-joined when several parts share a name); the registry holds the full
 /// metadata structs `FileUpload` / `FileUploadAll` need (GH #546, #547).
 pub fn parse_multipart_sync(content_type: &str, body: &[u8]) -> (ValueMap, UploadRegistry) {
+    let (form, uploads, _names) = parse_multipart_form(content_type, body);
+    (form, uploads)
+}
+
+/// [`parse_multipart_sync`], plus every field name as the request spelt it,
+/// in order, for `form.fieldnames` (see [`add_form_fieldnames`]).
+pub fn parse_multipart_form(
+    content_type: &str,
+    body: &[u8],
+) -> (ValueMap, UploadRegistry, Vec<String>) {
     let mut form = ValueMap::default();
     let mut uploads = UploadRegistry::new();
+    let mut names = Vec::new();
 
     let boundary = content_type
         .split(';')
@@ -712,7 +750,7 @@ pub fn parse_multipart_sync(content_type: &str, body: &[u8]) -> (ValueMap, Uploa
 
     let boundary = match boundary {
         Some(b) => b,
-        None => return (form, uploads),
+        None => return (form, uploads, names),
     };
 
     let delimiter = format!("--{}", boundary).into_bytes();
@@ -771,6 +809,7 @@ pub fn parse_multipart_sync(content_type: &str, body: &[u8]) -> (ValueMap, Uploa
         if field_name.is_empty() {
             continue;
         }
+        names.push(field_name.clone());
 
         // A file input left empty is no upload: nothing on disk, "" in form.
         if file_name.as_deref().is_some_and(is_empty_file_input) {
@@ -799,7 +838,7 @@ pub fn parse_multipart_sync(content_type: &str, body: &[u8]) -> (ValueMap, Uploa
         }
     }
 
-    (form, uploads)
+    (form, uploads, names)
 }
 
 /// Whether a multipart file part is a file input the user left empty.
@@ -1035,19 +1074,56 @@ mod tests {
 
     #[test]
     fn form_fieldnames_lists_each_field_once_in_order() {
-        let mut form = parse_query_string("b=1&a=2&b=3&c=");
-        add_form_fieldnames(&mut form);
-        assert_eq!(form.get("fieldnames").map(|v| v.as_string()), Some("B,A,C".to_string()));
+        let body = "b=1&a=2&b=3&c=";
+        let mut form = parse_query_string(body);
+        add_form_fieldnames(&mut form, &query_string_field_names(body));
+        assert_eq!(form.get("fieldnames").map(|v| v.as_string()), Some("b,a,c".to_string()));
+
+        // Spelt as first sent, as Lucee 7.1 does: a later spelling of the same
+        // name changes nothing, and %-encoded names are decoded.
+        let body = "dup=1&MixedCase=2&DUP=3&Sp%61ced+Out=4";
+        let mut form = parse_query_string(body);
+        add_form_fieldnames(&mut form, &query_string_field_names(body));
+        assert_eq!(
+            form.get("fieldnames").map(|v| v.as_string()),
+            Some("dup,MixedCase,Spaced Out".to_string())
+        );
 
         // No fields: no fieldnames key (a GET, or an empty body)
         let mut empty = ValueMap::default();
-        add_form_fieldnames(&mut empty);
+        add_form_fieldnames(&mut empty, &[]);
         assert!(empty.get("fieldnames").is_none());
 
         // A field the form itself posted as "fieldnames" is left alone
-        let mut own = parse_query_string("fieldnames=mine&x=1");
-        add_form_fieldnames(&mut own);
+        let body = "fieldnames=mine&x=1";
+        let mut own = parse_query_string(body);
+        add_form_fieldnames(&mut own, &query_string_field_names(body));
         assert_eq!(own.get("fieldnames").map(|v| v.as_string()), Some("mine".to_string()));
+    }
+
+    #[test]
+    fn multipart_fieldnames_keep_the_spelling_first_sent() {
+        let boundary = "----B";
+        let ct = format!("multipart/form-data; boundary={}", boundary);
+        let mut body: Vec<u8> = Vec::new();
+        for (name, filename) in [("title", None), ("Attachment", Some("")), ("Note", None), ("TITLE", None)] {
+            let disposition = match filename {
+                Some(f) => format!("name=\"{name}\"; filename=\"{f}\""),
+                None => format!("name=\"{name}\""),
+            };
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\n\r\nx\r\n")
+                    .as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
+
+        let (mut form, _uploads, names) = parse_multipart_form(&ct, &body);
+        add_form_fieldnames(&mut form, &names);
+        assert_eq!(
+            form.get("fieldnames").map(|v| v.as_string()),
+            Some("title,Attachment,Note".to_string())
+        );
     }
 
     #[test]
@@ -1379,6 +1455,7 @@ mod tests {
             RequestBody::StreamedForm {
                 form,
                 uploads: UploadRegistry::new(),
+                names: Vec::new(),
             },
             "/x.cfm",
             "",

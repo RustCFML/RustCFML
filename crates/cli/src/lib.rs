@@ -3930,7 +3930,10 @@ async fn stream_multipart_form(
     limit: usize,
     max_parts: u32,
     uploads: &mut cfml_vm::upload_temp::UploadTempFiles,
-) -> Result<(cfml_common::dynamic::ValueMap, cfml_vm::web::UploadRegistry), MultipartRejection> {
+) -> Result<
+    (cfml_common::dynamic::ValueMap, cfml_vm::web::UploadRegistry, Vec<String>),
+    MultipartRejection,
+> {
     use cfml_common::dynamic::ValueMap;
     use tokio::io::AsyncWriteExt;
 
@@ -3949,6 +3952,8 @@ async fn stream_multipart_form(
 
     let mut form = ValueMap::default();
     let mut registry = cfml_vm::web::UploadRegistry::new();
+    // Every field name as the request spelt it, for form.fieldnames.
+    let mut names = Vec::new();
     let mut parts: u32 = 0;
     while let Some(mut field) = multipart.next_field().await? {
         parts += 1;
@@ -3962,6 +3967,7 @@ async fn stream_multipart_form(
         if field_name.is_empty() {
             continue;
         }
+        names.push(field_name.clone());
         let file_name = field.file_name().map(|f| f.to_string());
         if let Some(raw) = &file_name {
             let len = raw.chars().count();
@@ -4049,7 +4055,7 @@ async fn stream_multipart_form(
         }
     }
 
-    Ok((form, registry))
+    Ok((form, registry, names))
 }
 
 /// Run one request on the current (blocking) thread, then settle the upload
@@ -4301,6 +4307,7 @@ async fn handle_request_inner(
     let mut streamed_form: Option<(
         cfml_common::dynamic::ValueMap,
         cfml_vm::web::UploadRegistry,
+        Vec<String>,
     )> = None;
     // The upload temp files this request creates. Dropping the guard deletes
     // them, so every return below — a 404, a blocked path, a static file, a
@@ -5254,7 +5261,7 @@ use cfml_vm::web::{ResolvedFile, resolve_file};
 fn build_web_scopes(
     method: &str,
     headers: &[(String, String)],
-    streamed_form: &mut Option<(ValueMap, cfml_vm::web::UploadRegistry)>,
+    streamed_form: &mut Option<(ValueMap, cfml_vm::web::UploadRegistry, Vec<String>)>,
     body_bytes: &[u8],
     script_name: &str,
     path_info: &str,
@@ -5267,7 +5274,9 @@ fn build_web_scopes(
     // here (rather than at the callsites) keeps the two serve-handler branches,
     // only one of which ever runs, from having to move the same value.
     let body = match streamed_form.take() {
-        Some((form, uploads)) => cfml_vm::web::RequestBody::StreamedForm { form, uploads },
+        Some((form, uploads, names)) => {
+            cfml_vm::web::RequestBody::StreamedForm { form, uploads, names }
+        }
         None => cfml_vm::web::RequestBody::Buffered(body_bytes),
     };
     cfml_vm::web::build_web_scopes(
