@@ -22585,6 +22585,13 @@ impl CfmlVirtualMachine {
                                         &CfmlValue::Null,
                                     )
                                 }
+                                java_shims::ATOMIC_BOOLEAN_CLASS => {
+                                    java_shims::handle_java_atomicboolean(
+                                        "init",
+                                        empty_args,
+                                        &CfmlValue::Null,
+                                    )
+                                }
                                 // ---- java.util.concurrent executor family ----
                                 // No JVM thread pool: these present the executor
                                 // surface and route executing methods through the
@@ -32284,6 +32291,9 @@ impl CfmlVirtualMachine {
                     }
                     "java.util.concurrent.concurrenthashmap" => {
                         handle_java_concurrenthashmap(&m, all_args, object)
+                    }
+                    java_shims::ATOMIC_BOOLEAN_CLASS => {
+                        java_shims::handle_java_atomicboolean(&m, all_args, object)
                     }
                     // Rejection-policy markers: `.init()` hands the marker back
                     // (cfconcurrent constructs them as `…$DiscardPolicy.init()`).

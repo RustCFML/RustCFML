@@ -7983,3 +7983,58 @@ pub fn java_compare_to(a: &CfmlValue, b: &CfmlValue) -> Option<i32> {
         _ => None,
     }
 }
+
+// ---- java.util.concurrent.atomic.AtomicBoolean ----
+// The value lives in the shim struct's shared backing, so every reference sees
+// a write, and compareAndSet/getAndSet run under the struct's single write lock.
+pub const ATOMIC_BOOLEAN_CLASS: &str = "java.util.concurrent.atomic.atomicboolean";
+
+pub fn handle_java_atomicboolean(
+    method: &str,
+    args: Vec<CfmlValue>,
+    object: &CfmlValue,
+) -> CfmlResult {
+    let arg = |i: usize| args.get(i).map(|v| v.is_true()).unwrap_or(false);
+    if method == "init" {
+        let mut shim = ValueMap::default();
+        shim.insert(
+            "__java_class".to_string(),
+            CfmlValue::string(ATOMIC_BOOLEAN_CLASS.to_string()),
+        );
+        shim.insert("__java_shim".to_string(), CfmlValue::Bool(true));
+        shim.insert("__value".to_string(), CfmlValue::Bool(arg(0)));
+        return Ok(CfmlValue::strukt(shim));
+    }
+    let CfmlValue::Struct(shim) = object else {
+        return Ok(CfmlValue::Null);
+    };
+    let current = |m: &ValueMap| m.get("__value").map(|v| v.is_true()).unwrap_or(false);
+    match method {
+        "get" | "getplain" | "getacquire" | "getopaque" | "booleanvalue" => {
+            Ok(CfmlValue::Bool(shim.with_map(|m| current(m))))
+        }
+        "set" | "lazyset" | "setplain" | "setrelease" | "setopaque" => {
+            shim.insert("__value", CfmlValue::Bool(arg(0)));
+            Ok(CfmlValue::Null)
+        }
+        "getandset" => Ok(CfmlValue::Bool(shim.with_write(|m| {
+            let prev = current(m);
+            m.insert("__value".to_string(), CfmlValue::Bool(arg(0)));
+            prev
+        }))),
+        "compareandset" | "weakcompareandset" | "weakcompareandsetplain"
+        | "weakcompareandsetvolatile" | "weakcompareandsetacquire"
+        | "weakcompareandsetrelease" => Ok(CfmlValue::Bool(shim.with_write(|m| {
+            if current(m) != arg(0) {
+                return false;
+            }
+            m.insert("__value".to_string(), CfmlValue::Bool(arg(1)));
+            true
+        }))),
+        "tostring" => Ok(CfmlValue::string(shim.with_map(|m| current(m)).to_string())),
+        _ => Err(CfmlError::runtime(format!(
+            "AtomicBoolean.{}() is not supported by RustCFML's shim.",
+            method
+        ))),
+    }
+}
