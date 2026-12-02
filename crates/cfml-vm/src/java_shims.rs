@@ -7984,10 +7984,19 @@ pub fn java_compare_to(a: &CfmlValue, b: &CfmlValue) -> Option<i32> {
     }
 }
 
-// ---- java.util.concurrent.atomic.AtomicBoolean ----
+// ---- java.util.concurrent.atomic.* ----
 // The value lives in the shim struct's shared backing, so every reference sees
-// a write, and compareAndSet/getAndSet run under the struct's single write lock.
+// a write, and compareAndSet/getAndSet/increment* run under the struct's
+// single write lock (heartbeats share these across background threads).
 pub const ATOMIC_BOOLEAN_CLASS: &str = "java.util.concurrent.atomic.atomicboolean";
+pub const ATOMIC_INTEGER_CLASS: &str = "java.util.concurrent.atomic.atomicinteger";
+pub const ATOMIC_LONG_CLASS: &str = "java.util.concurrent.atomic.atomiclong";
+
+fn make_atomic_shim(class: &str, value: CfmlValue) -> CfmlValue {
+    let mut shim = java_shim_map(class);
+    shim.insert("__value".to_string(), value);
+    CfmlValue::strukt(shim)
+}
 
 pub fn handle_java_atomicboolean(
     method: &str,
@@ -7996,14 +8005,7 @@ pub fn handle_java_atomicboolean(
 ) -> CfmlResult {
     let arg = |i: usize| args.get(i).map(|v| v.is_true()).unwrap_or(false);
     if method == "init" {
-        let mut shim = ValueMap::default();
-        shim.insert(
-            "__java_class".to_string(),
-            CfmlValue::string(ATOMIC_BOOLEAN_CLASS.to_string()),
-        );
-        shim.insert("__java_shim".to_string(), CfmlValue::Bool(true));
-        shim.insert("__value".to_string(), CfmlValue::Bool(arg(0)));
-        return Ok(CfmlValue::strukt(shim));
+        return Ok(make_atomic_shim(ATOMIC_BOOLEAN_CLASS, CfmlValue::Bool(arg(0))));
     }
     let CfmlValue::Struct(shim) = object else {
         return Ok(CfmlValue::Null);
@@ -8037,4 +8039,111 @@ pub fn handle_java_atomicboolean(
             method
         ))),
     }
+}
+
+/// Shared AtomicInteger / AtomicLong surface. `wrap32` mirrors Java's 32-bit
+/// silent wrap for AtomicInteger; AtomicLong keeps full i64 arithmetic.
+fn handle_java_atomic_number(
+    class: &str,
+    type_name: &str,
+    wrap32: bool,
+    method: &str,
+    args: Vec<CfmlValue>,
+    object: &CfmlValue,
+) -> CfmlResult {
+    let wrap = |n: i64| -> i64 {
+        if wrap32 {
+            n as i32 as i64
+        } else {
+            n
+        }
+    };
+    let arg = |i: usize| args.get(i).map(to_i64).map(wrap).unwrap_or(0);
+    if method == "init" {
+        return Ok(make_atomic_shim(class, CfmlValue::Int(arg(0))));
+    }
+    let CfmlValue::Struct(shim) = object else {
+        return Ok(CfmlValue::Null);
+    };
+    let current = |m: &ValueMap| m.get("__value").map(to_i64).map(wrap).unwrap_or(0);
+    match method {
+        "get" | "getplain" | "getacquire" | "getopaque" | "intvalue" | "longvalue"
+        | "floatvalue" | "doublevalue" => Ok(CfmlValue::Int(shim.with_map(|m| current(m)))),
+        "set" | "lazyset" | "setplain" | "setrelease" | "setopaque" => {
+            shim.insert("__value", CfmlValue::Int(arg(0)));
+            Ok(CfmlValue::Null)
+        }
+        "getandset" => Ok(CfmlValue::Int(shim.with_write(|m| {
+            let prev = current(m);
+            m.insert("__value".to_string(), CfmlValue::Int(arg(0)));
+            prev
+        }))),
+        "compareandset" | "weakcompareandset" | "weakcompareandsetplain"
+        | "weakcompareandsetvolatile" | "weakcompareandsetacquire"
+        | "weakcompareandsetrelease" => Ok(CfmlValue::Bool(shim.with_write(|m| {
+            if current(m) != arg(0) {
+                return false;
+            }
+            m.insert("__value".to_string(), CfmlValue::Int(arg(1)));
+            true
+        }))),
+        "getandincrement" => Ok(CfmlValue::Int(shim.with_write(|m| {
+            let prev = current(m);
+            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev + 1)));
+            prev
+        }))),
+        "getanddecrement" => Ok(CfmlValue::Int(shim.with_write(|m| {
+            let prev = current(m);
+            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev - 1)));
+            prev
+        }))),
+        "incrementandget" => Ok(CfmlValue::Int(shim.with_write(|m| {
+            let next = wrap(current(m) + 1);
+            m.insert("__value".to_string(), CfmlValue::Int(next));
+            next
+        }))),
+        "decrementandget" => Ok(CfmlValue::Int(shim.with_write(|m| {
+            let next = wrap(current(m) - 1);
+            m.insert("__value".to_string(), CfmlValue::Int(next));
+            next
+        }))),
+        "getandadd" => Ok(CfmlValue::Int(shim.with_write(|m| {
+            let prev = current(m);
+            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev + arg(0))));
+            prev
+        }))),
+        "addandget" => Ok(CfmlValue::Int(shim.with_write(|m| {
+            let next = wrap(current(m) + arg(0));
+            m.insert("__value".to_string(), CfmlValue::Int(next));
+            next
+        }))),
+        "tostring" => Ok(CfmlValue::string(shim.with_map(|m| current(m)).to_string())),
+        _ => Err(CfmlError::runtime(format!(
+            "{}.{}() is not supported by RustCFML's shim.",
+            type_name, method
+        ))),
+    }
+}
+
+pub fn handle_java_atomicinteger(
+    method: &str,
+    args: Vec<CfmlValue>,
+    object: &CfmlValue,
+) -> CfmlResult {
+    handle_java_atomic_number(
+        ATOMIC_INTEGER_CLASS,
+        "AtomicInteger",
+        true,
+        method,
+        args,
+        object,
+    )
+}
+
+pub fn handle_java_atomiclong(
+    method: &str,
+    args: Vec<CfmlValue>,
+    object: &CfmlValue,
+) -> CfmlResult {
+    handle_java_atomic_number(ATOMIC_LONG_CLASS, "AtomicLong", false, method, args, object)
 }
