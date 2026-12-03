@@ -64,9 +64,14 @@ assert( "string-length(string(//w:t))", xmlSearch( doc, "string-length(string(//
 assertThrows( "unterminated function throws", function() {
 	xmlSearch( doc, "//*[local-name(" );
 } );
-assertThrows( "unsupported axis throws", function() {
-	xmlSearch( doc, "//foo[following::bar]" );
-} );
+// RustCFML-only: `following::` is a valid XPath 1.0 axis and Lucee evaluates it.
+// The engine here implements child, descendant(-or-self), parent, self and
+// attribute, and refuses the rest loudly rather than answering [] for them.
+if ( isRustCFML() ) {
+	assertThrows( "unsupported axis throws", function() {
+		xmlSearch( doc, "//foo[following::bar]" );
+	} );
+}
 
 suiteEnd();
 </cfscript>
