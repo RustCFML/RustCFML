@@ -21690,15 +21690,19 @@ impl CfmlVirtualMachine {
                     // set them. A CFML `getApplicationMetadata().clientManagement`
                     // read must not throw "undefined" (ColdBox's RequestService
                     // reads both sessionManagement and clientManagement). Taffy's
-                    // FactorySpec does the same with nullSupport (GH #558). Only
-                    // add a default when the Application.cfc didn't declare it.
+                    // FactorySpec does the same with nullSupport (GH #558), whose
+                    // default is the server's `runtime.nullSupport` rather than a
+                    // constant: Lucee's application context falls back to the
+                    // config value. Only add a default when the Application.cfc
+                    // didn't declare it.
+                    let server_null_support = self.null_support;
                     for (key, default) in [
                         ("sessionManagement", CfmlValue::Bool(false)),
                         ("clientManagement", CfmlValue::Bool(false)),
                         ("setClientCookies", CfmlValue::Bool(true)),
                         ("setDomainCookies", CfmlValue::Bool(false)),
                         ("scriptProtect", CfmlValue::string("none".to_string())),
-                        ("nullSupport", CfmlValue::Bool(false)),
+                        ("nullSupport", CfmlValue::Bool(server_null_support)),
                     ] {
                         if !meta.keys().any(|k| k.eq_ignore_ascii_case(key)) {
                             meta.insert(key.to_string(), default);
