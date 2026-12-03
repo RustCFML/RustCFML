@@ -18,7 +18,7 @@ making the corresponding source available to recipients at those locations.
 
 Summary
 -------
-  MIT License (MIT) — 594 crate(s)
+  MIT License (MIT) — 595 crate(s)
   Apache License 2.0 (Apache-2.0) — 47 crate(s)
   Unicode License v3 (Unicode-3.0) — 20 crate(s)
   BSD 3-Clause "New" or "Revised" License (BSD-3-Clause) — 13 crate(s)
@@ -664,6 +664,7 @@ Dependencies
   imagesize 0.15.0 — https://github.com/Roughsketch/imagesize
 [MIT]
   cfb 0.14.0 — https://github.com/mdsteele/rust-cfb
+  cfb 0.16.0 — https://github.com/mdsteele/rust-cfb
 [MIT]
   darling 0.14.4 — https://github.com/TedDriggs/darling
   darling 0.23.0 — https://github.com/TedDriggs/darling
@@ -962,7 +963,7 @@ Dependencies
   derive_more-impl 2.1.1 — https://github.com/JelteF/derive_more
   derive_more 2.1.1 — https://github.com/JelteF/derive_more
 [MIT]
-  calamine 0.38.0 — https://github.com/tafia/calamine
+  calamine 0.39.0 — https://github.com/tafia/calamine
   quick-xml 0.42.0 — https://github.com/tafia/quick-xml
 [MIT]
   pem 4.0.0 — https://github.com/jcreekmore/pem-rs.git
@@ -10048,6 +10049,7 @@ MIT License (MIT)
 
 Applies to:
   - cfb 0.14.0
+  - cfb 0.16.0
 ================================================================================
 
 MIT License
@@ -12461,7 +12463,7 @@ SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - calamine 0.38.0
+  - calamine 0.39.0
   - quick-xml 0.42.0
 ================================================================================
 

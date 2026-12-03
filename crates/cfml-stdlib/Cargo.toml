@@ -143,7 +143,7 @@ comrak = { version = "0.56", optional = true, default-features = false }
 umya-spreadsheet = { version = "=4.0.0-beta.1", optional = true }
 # Pure-Rust reader for legacy .xls (BIFF), .xlsb and .ods that umya can't open.
 # Data-only (styles dropped) — used for SpreadsheetRead of legacy formats.
-calamine = { version = "0.38", optional = true }
+calamine = { version = "0.39", optional = true }
 # Pure-Rust image-dimension probe (already in umya's tree) — lets addImage accept
 # raw bytes by supplying width/height to umya's new_image_with_dimensions.
 imagesize = { version = "0.14", optional = true }
