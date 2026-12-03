@@ -31,6 +31,14 @@ assert("toString", al.toString(), "7");
 assert("no-arg init defaults 0", createObject("java", "java.util.concurrent.atomic.AtomicLong").init().get(), 0);
 assert("init(9)", createObject("java", "java.util.concurrent.atomic.AtomicLong").init(9).get(), 9);
 
+// 64-bit arithmetic wraps silently at the limits, as Java's does.
+big = createObject("java", "java.util.concurrent.atomic.AtomicLong").init(javaCast("long", "9223372036854775807"));
+assert("incrementAndGet wraps at Long.MAX_VALUE", big.incrementAndGet() & "", "-9223372036854775808");
+assert("decrementAndGet wraps at Long.MIN_VALUE", big.decrementAndGet() & "", "9223372036854775807");
+assert("addAndGet wraps past Long.MAX_VALUE", big.addAndGet(javaCast("long", "9223372036854775807")) & "", "-2");
+// intValue() narrows to 32 bits: 2^32 + 1 is 1.
+assert("intValue narrows", createObject("java", "java.util.concurrent.atomic.AtomicLong").init(4294967297).intValue(), 1);
+
 holder = { counter: al };
 holder.counter.set(99);
 assert("shared reference sees write", al.get(), 99);

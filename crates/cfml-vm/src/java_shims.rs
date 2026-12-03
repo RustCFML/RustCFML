@@ -8042,7 +8042,9 @@ pub fn handle_java_atomicboolean(
 }
 
 /// Shared AtomicInteger / AtomicLong surface. `wrap32` mirrors Java's 32-bit
-/// silent wrap for AtomicInteger; AtomicLong keeps full i64 arithmetic.
+/// silent wrap for AtomicInteger; AtomicLong keeps full i64 arithmetic, which
+/// wraps at the 64-bit limits as Java's does (plain `+` would panic there in a
+/// build with overflow checks on).
 fn handle_java_atomic_number(
     class: &str,
     type_name: &str,
@@ -8067,8 +8069,11 @@ fn handle_java_atomic_number(
     };
     let current = |m: &ValueMap| m.get("__value").map(to_i64).map(wrap).unwrap_or(0);
     match method {
-        "get" | "getplain" | "getacquire" | "getopaque" | "intvalue" | "longvalue"
-        | "floatvalue" | "doublevalue" => Ok(CfmlValue::Int(shim.with_map(|m| current(m)))),
+        "get" | "getplain" | "getacquire" | "getopaque" | "longvalue" | "floatvalue"
+        | "doublevalue" => Ok(CfmlValue::Int(shim.with_map(|m| current(m)))),
+        // Number.intValue() is a narrowing conversion: an AtomicLong holding
+        // 2^32 + 1 answers 1. (A no-op for AtomicInteger, already 32-bit.)
+        "intvalue" => Ok(CfmlValue::Int(shim.with_map(|m| current(m)) as i32 as i64)),
         "set" | "lazyset" | "setplain" | "setrelease" | "setopaque" => {
             shim.insert("__value", CfmlValue::Int(arg(0)));
             Ok(CfmlValue::Null)
@@ -8089,31 +8094,31 @@ fn handle_java_atomic_number(
         }))),
         "getandincrement" => Ok(CfmlValue::Int(shim.with_write(|m| {
             let prev = current(m);
-            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev + 1)));
+            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev.wrapping_add(1))));
             prev
         }))),
         "getanddecrement" => Ok(CfmlValue::Int(shim.with_write(|m| {
             let prev = current(m);
-            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev - 1)));
+            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev.wrapping_sub(1))));
             prev
         }))),
         "incrementandget" => Ok(CfmlValue::Int(shim.with_write(|m| {
-            let next = wrap(current(m) + 1);
+            let next = wrap(current(m).wrapping_add(1));
             m.insert("__value".to_string(), CfmlValue::Int(next));
             next
         }))),
         "decrementandget" => Ok(CfmlValue::Int(shim.with_write(|m| {
-            let next = wrap(current(m) - 1);
+            let next = wrap(current(m).wrapping_sub(1));
             m.insert("__value".to_string(), CfmlValue::Int(next));
             next
         }))),
         "getandadd" => Ok(CfmlValue::Int(shim.with_write(|m| {
             let prev = current(m);
-            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev + arg(0))));
+            m.insert("__value".to_string(), CfmlValue::Int(wrap(prev.wrapping_add(arg(0)))));
             prev
         }))),
         "addandget" => Ok(CfmlValue::Int(shim.with_write(|m| {
-            let next = wrap(current(m) + arg(0));
+            let next = wrap(current(m).wrapping_add(arg(0)));
             m.insert("__value".to_string(), CfmlValue::Int(next));
             next
         }))),
