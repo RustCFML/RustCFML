@@ -19392,6 +19392,22 @@ fn fn_xml_parse(args: Vec<CfmlValue>) -> CfmlResult {
                     }
                 }
             }
+            Ok(Event::CData(ref e)) => {
+                // A CDATA section is character data, verbatim: it is part of
+                // the element's text, with no entity decoding to do.
+                let text = e
+                    .decode()
+                    .map(|cow| cow.into_owned())
+                    .map_err(|err| CfmlError::runtime(format!("XML parse error: {}", err)))?;
+                if !text.is_empty() {
+                    if let Some(current) = stack.last_mut() {
+                        if let Some(CfmlValue::String(ref mut s)) = current.get_mut("xmlText") {
+                            let inner = std::sync::Arc::make_mut(s);
+                            inner.push_str(&text);
+                        }
+                    }
+                }
+            }
             Ok(Event::GeneralRef(ref e)) => {
                 // quick-xml 0.41.0: Entity references like &amp; come as GeneralRef events
                 // The decode() method gives us the entity name (e.g., "amp"), we need to resolve it
@@ -19663,7 +19679,12 @@ fn fn_is_xml_attribute(args: Vec<CfmlValue>) -> CfmlResult {
     let val = args.get(0).cloned().unwrap_or(CfmlValue::Null);
     if let CfmlValue::Struct(ref s) = val {
         if let Some(CfmlValue::String(ref t)) = s.get("xmlType") {
-            return Ok(CfmlValue::Bool(t.as_str() == "ATTRIBUTE_NODE"));
+            // XmlSearch returns attribute nodes typed `ATTRIBUTE`, as Lucee
+            // does; `ATTRIBUTE_NODE` is what it returned up to v0.755.1.
+            return Ok(CfmlValue::Bool(matches!(
+                t.as_str(),
+                "ATTRIBUTE" | "ATTRIBUTE_NODE"
+            )));
         }
     }
     Ok(CfmlValue::Bool(false))

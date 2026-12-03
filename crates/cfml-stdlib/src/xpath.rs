@@ -7,6 +7,19 @@
 //!
 //! Unsupported or malformed syntax throws a clear runtime error (never a silent
 //! empty array). See GH #548.
+//!
+//! All thirteen XPath 1.0 axes are evaluated. Two limits come from the DOM
+//! rather than from this evaluator:
+//!
+//! * `xmlParse` keeps neither comments nor processing instructions, so the
+//!   `comment()` and `processing-instruction()` node tests are refused.
+//! * An XML node does not record its parent. When the first argument is an
+//!   element rather than a document, that element is the top of the tree the
+//!   search can see. An axis whose answer depends on what lies above it
+//!   (`ancestor`, `ancestor-or-self`, `following`, `preceding`, `namespace`,
+//!   and the sibling axes of that element itself) is refused rather than
+//!   answered from the visible part alone. Lucee, whose nodes know their
+//!   document, answers them.
 
 use cfml_common::dynamic::{CfmlValue, ValueMap};
 use cfml_common::vm::{CfmlError, CfmlResult};
@@ -48,6 +61,10 @@ enum NodeKind {
     Document,
     Element,
     Attribute,
+    /// A namespace node. One exists per `xmlns` declaration, owned by the
+    /// declaring element, plus the implicit `xml` one on the root element.
+    /// `local_name` is the prefix it binds and `value` the namespace URI.
+    Namespace,
     Text,
 }
 
@@ -61,6 +78,8 @@ struct DomNode {
     parent: Option<usize>,
     children: Vec<usize>,
     attributes: Vec<usize>,
+    /// Namespace nodes for the `xmlns` declarations written on this element.
+    ns_decls: Vec<usize>,
     cfml: CfmlValue,
     ns_bindings: HashMap<String, String>,
     doc_order: usize,
@@ -69,13 +88,19 @@ struct DomNode {
 struct Dom {
     nodes: Vec<DomNode>,
     roots: Vec<usize>,
+    /// The implicit `xml` namespace node, owned by the root element.
+    xml_ns: Option<usize>,
 }
+
+const XMLNS_URI: &str = "http://www.w3.org/2000/xmlns/";
+const XML_NS_URI: &str = "http://www.w3.org/XML/1998/namespace";
 
 impl Dom {
     fn from_cfml(doc: &CfmlValue) -> Result<Self, CfmlError> {
         let mut dom = Dom {
             nodes: Vec::new(),
             roots: Vec::new(),
+            xml_ns: None,
         };
 
         match doc {
@@ -114,10 +139,71 @@ impl Dom {
         }
 
         if let Some(&root) = dom.roots.first() {
+            // Every element has the `xml` prefix in scope without declaring it.
+            let root_elem = match dom.nodes[root].kind {
+                NodeKind::Element => Some(root),
+                _ => dom.nodes[root].children.first().copied(),
+            };
+            if let Some(elem) = root_elem {
+                dom.xml_ns = Some(dom.alloc_namespace("xml", XML_NS_URI.to_string(), elem));
+            }
             let mut order = 0usize;
             dom.assign_doc_order(root, &mut order);
         }
         Ok(dom)
+    }
+
+    /// The element passed to `XmlSearch` when it was not a whole document. Its
+    /// parent, siblings and inherited namespaces are unknown (see module docs).
+    fn detached_root(&self) -> Option<usize> {
+        self.roots
+            .first()
+            .copied()
+            .filter(|&r| self.nodes[r].kind == NodeKind::Element)
+    }
+
+    /// A namespace node binding `prefix` (empty for the default namespace) to
+    /// `uri`, owned by `owner`. It is returned to CFML shaped as Lucee returns
+    /// it: the `xmlns` attribute that declares it.
+    fn alloc_namespace(&mut self, prefix: &str, uri: String, owner: usize) -> usize {
+        let qname = if prefix.is_empty() {
+            "xmlns".to_string()
+        } else {
+            format!("xmlns:{}", prefix)
+        };
+        // Lucee quirk, kept: a declared prefix reports `xmlns` here, while the
+        // implicit `xml` node reports `xml`.
+        let ns_prefix = match prefix {
+            "" => "",
+            "xml" if uri == XML_NS_URI => "xml",
+            _ => "xmlns",
+        };
+        let mut map = ValueMap::default();
+        map.insert("xmlName".to_string(), CfmlValue::string(qname.clone()));
+        map.insert(
+            "xmlType".to_string(),
+            CfmlValue::string("ATTRIBUTE".to_string()),
+        );
+        map.insert("xmlText".to_string(), CfmlValue::string(uri.clone()));
+        map.insert("xmlValue".to_string(), CfmlValue::string(uri.clone()));
+        map.insert(
+            "xmlNsPrefix".to_string(),
+            CfmlValue::string(ns_prefix.to_string()),
+        );
+        map.insert(
+            "xmlNsURI".to_string(),
+            CfmlValue::string(XMLNS_URI.to_string()),
+        );
+        self.alloc(
+            NodeKind::Namespace,
+            qname,
+            prefix.to_string(),
+            String::new(),
+            uri,
+            Some(owner),
+            CfmlValue::strukt(map),
+            HashMap::new(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -142,6 +228,7 @@ impl Dom {
             parent,
             children: Vec::new(),
             attributes: Vec::new(),
+            ns_decls: Vec::new(),
             cfml,
             ns_bindings,
             doc_order: 0,
@@ -208,24 +295,36 @@ impl Dom {
 
         if let Some(CfmlValue::Struct(attrs)) = s.get("xmlAttributes") {
             for (key, v) in attr_pairs(&attrs) {
+                // A namespace declaration is not an attribute in the XPath
+                // data model: `@*` never returns it, the namespace axis does.
+                let declared_prefix = if key.eq_ignore_ascii_case("xmlns") {
+                    Some("")
+                } else {
+                    strip_xmlns_prefix(&key)
+                };
+                if let Some(prefix) = declared_prefix {
+                    let nidx = self.alloc_namespace(prefix, v, elem_idx);
+                    self.nodes[elem_idx].ns_decls.push(nidx);
+                    continue;
+                }
+
                 let (aprefix, alocal) = split_qname(&key);
-                let auri =
-                    if key.eq_ignore_ascii_case("xmlns") || strip_xmlns_prefix(&key).is_some() {
-                        "http://www.w3.org/2000/xmlns/".to_string()
-                    } else if aprefix.is_empty() {
-                        String::new()
-                    } else {
-                        resolve_ns(&ns_bindings, &aprefix)
-                    };
+                let auri = if aprefix.is_empty() {
+                    String::new()
+                } else {
+                    resolve_ns(&ns_bindings, &aprefix)
+                };
 
                 let mut attr_map = ValueMap::default();
                 attr_map.insert("xmlName".to_string(), CfmlValue::string(key.clone()));
                 attr_map.insert(
                     "xmlType".to_string(),
-                    CfmlValue::string("ATTRIBUTE_NODE".to_string()),
+                    CfmlValue::string("ATTRIBUTE".to_string()),
                 );
                 attr_map.insert("xmlText".to_string(), CfmlValue::string(v.clone()));
                 attr_map.insert("xmlValue".to_string(), CfmlValue::string(v.clone()));
+                attr_map.insert("xmlNsPrefix".to_string(), CfmlValue::string(aprefix));
+                attr_map.insert("xmlNsURI".to_string(), CfmlValue::string(auri.clone()));
 
                 let aidx = self.alloc(
                     NodeKind::Attribute,
@@ -249,6 +348,7 @@ impl Dom {
             );
             tmap.insert("xmlType".to_string(), CfmlValue::string("TEXT".to_string()));
             tmap.insert("xmlText".to_string(), CfmlValue::string(text.clone()));
+            tmap.insert("xmlValue".to_string(), CfmlValue::string(text.clone()));
             let tidx = self.alloc(
                 NodeKind::Text,
                 "#text".to_string(),
@@ -275,7 +375,22 @@ impl Dom {
     fn assign_doc_order(&mut self, idx: usize, order: &mut usize) {
         self.nodes[idx].doc_order = *order;
         *order += 1;
-        let attrs = self.nodes[idx].attributes.clone();
+        // Namespace and attribute nodes come after their element and before
+        // its children. Among themselves they are ordered by qualified name,
+        // not as written: Lucee's parser keeps an element's attribute map
+        // sorted, so that is the order `@*` returns there. The implicit `xml`
+        // namespace node follows the root element's own.
+        let mut attrs = self.nodes[idx].ns_decls.clone();
+        attrs.extend_from_slice(&self.nodes[idx].attributes);
+        attrs.sort_by(|&a, &b| {
+            self.nodes[a]
+                .qname
+                .encode_utf16()
+                .cmp(self.nodes[b].qname.encode_utf16())
+        });
+        if let Some(x) = self.xml_ns.filter(|&x| self.nodes[x].parent == Some(idx)) {
+            attrs.push(x);
+        }
         for a in attrs {
             self.nodes[a].doc_order = *order;
             *order += 1;
@@ -304,7 +419,9 @@ impl Dom {
 
     fn string_value(&self, idx: usize) -> String {
         match self.nodes[idx].kind {
-            NodeKind::Attribute | NodeKind::Text => self.nodes[idx].value.clone(),
+            NodeKind::Attribute | NodeKind::Namespace | NodeKind::Text => {
+                self.nodes[idx].value.clone()
+            }
             NodeKind::Document | NodeKind::Element => {
                 let mut buf = String::new();
                 self.collect_text(idx, &mut buf);
@@ -321,7 +438,7 @@ impl Dom {
                     self.collect_text(c, buf);
                 }
             }
-            NodeKind::Attribute => {}
+            NodeKind::Attribute | NodeKind::Namespace => {}
         }
     }
 }
@@ -522,9 +639,59 @@ enum Axis {
     Descendant,
     DescendantOrSelf,
     Parent,
+    Ancestor,
+    AncestorOrSelf,
+    Following,
+    FollowingSibling,
+    Preceding,
+    PrecedingSibling,
     /// XPath `self` axis (`.` / `self::`).
     Oneself,
     Attribute,
+    Namespace,
+}
+
+impl Axis {
+    /// The name as written in an expression.
+    fn name(self) -> &'static str {
+        match self {
+            Axis::Child => "child",
+            Axis::Descendant => "descendant",
+            Axis::DescendantOrSelf => "descendant-or-self",
+            Axis::Parent => "parent",
+            Axis::Ancestor => "ancestor",
+            Axis::AncestorOrSelf => "ancestor-or-self",
+            Axis::Following => "following",
+            Axis::FollowingSibling => "following-sibling",
+            Axis::Preceding => "preceding",
+            Axis::PrecedingSibling => "preceding-sibling",
+            Axis::Oneself => "self",
+            Axis::Attribute => "attribute",
+            Axis::Namespace => "namespace",
+        }
+    }
+
+    /// A reverse axis numbers its nodes nearest-first, so `ancestor::*[1]` is
+    /// the parent and `preceding-sibling::*[1]` the sibling just before.
+    fn is_reverse(self) -> bool {
+        matches!(
+            self,
+            Axis::Parent
+                | Axis::Ancestor
+                | Axis::AncestorOrSelf
+                | Axis::Preceding
+                | Axis::PrecedingSibling
+        )
+    }
+
+    /// The kind of node a name test or `*` selects on this axis.
+    fn principal(self) -> NodeKind {
+        match self {
+            Axis::Attribute => NodeKind::Attribute,
+            Axis::Namespace => NodeKind::Namespace,
+            _ => NodeKind::Element,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1185,11 +1352,18 @@ impl Parser {
                     "descendant" => Axis::Descendant,
                     "descendant-or-self" => Axis::DescendantOrSelf,
                     "parent" => Axis::Parent,
+                    "ancestor" => Axis::Ancestor,
+                    "ancestor-or-self" => Axis::AncestorOrSelf,
+                    "following" => Axis::Following,
+                    "following-sibling" => Axis::FollowingSibling,
+                    "preceding" => Axis::Preceding,
+                    "preceding-sibling" => Axis::PrecedingSibling,
                     "self" => Axis::Oneself,
                     "attribute" => Axis::Attribute,
+                    "namespace" => Axis::Namespace,
                     other => {
                         return Err(CfmlError::runtime(format!(
-                            "XmlSearch: unsupported XPath axis '{}'",
+                            "XmlSearch: invalid XPath: unknown axis '{}'",
                             other
                         )));
                     }
@@ -1630,6 +1804,7 @@ fn eval_step(
     // node-set — then union the survivors (document order, unique).
     let mut results = Vec::new();
     for &ctx_node in context_nodes {
+        refuse_axis_above_detached_root(ctx.dom, step.axis, ctx_node)?;
         let mut axis_nodes = Vec::new();
         match step.axis {
             Axis::Child => {
@@ -1646,28 +1821,203 @@ fn eval_step(
                     axis_nodes.push(p);
                 }
             }
+            Axis::Ancestor => {
+                collect_ancestors(ctx.dom, ctx_node, &mut axis_nodes);
+            }
+            Axis::AncestorOrSelf => {
+                axis_nodes.push(ctx_node);
+                collect_ancestors(ctx.dom, ctx_node, &mut axis_nodes);
+            }
+            Axis::FollowingSibling => {
+                let (_, after) = siblings_around(ctx.dom, ctx_node);
+                axis_nodes.extend_from_slice(after);
+            }
+            Axis::PrecedingSibling => {
+                let (before, _) = siblings_around(ctx.dom, ctx_node);
+                axis_nodes.extend_from_slice(before);
+            }
+            Axis::Following => {
+                collect_following(ctx.dom, ctx_node, &mut axis_nodes);
+            }
+            Axis::Preceding => {
+                collect_preceding(ctx.dom, ctx_node, &mut axis_nodes);
+            }
             Axis::Oneself => {
                 axis_nodes.push(ctx_node);
             }
             Axis::Attribute => {
                 axis_nodes.extend_from_slice(&ctx.dom.nodes[ctx_node].attributes);
             }
+            Axis::Namespace => {
+                collect_in_scope_namespaces(ctx.dom, ctx_node, &mut axis_nodes);
+            }
         }
 
         let mut matched = Vec::new();
         for n in axis_nodes {
-            if node_test_matches(ctx, n, &step.test, step.axis == Axis::Attribute) {
+            if node_test_matches(ctx, n, &step.test, step.axis.principal()) {
                 matched.push(n);
             }
         }
-        // Axis order for forward axes is document order; parent/ancestor are
-        // reverse — we only expose parent, whose node-set size is ≤ 1.
+        // Predicates count along the axis: document order on a forward axis,
+        // nearest-first on a reverse one. The step's result is in document
+        // order either way.
         unique_doc_order(ctx.dom, &mut matched);
+        if step.axis.is_reverse() {
+            matched.reverse();
+        }
         let filtered = apply_predicates(&matched, &step.predicates, ctx)?;
         results.extend(filtered);
     }
     unique_doc_order(ctx.dom, &mut results);
     Ok(results)
+}
+
+/// An axis whose answer depends on what lies above the element `XmlSearch` was
+/// given cannot be answered, because that element does not know its parent.
+/// Refuse it: the part of the answer that is visible would look complete.
+fn refuse_axis_above_detached_root(
+    dom: &Dom,
+    axis: Axis,
+    ctx_node: usize,
+) -> Result<(), CfmlError> {
+    let Some(root) = dom.detached_root() else {
+        return Ok(());
+    };
+    let leaves_the_tree = match axis {
+        // Every node in the tree has the unseen ancestors above it, and its
+        // `following` / `preceding` sets continue outside the tree.
+        Axis::Ancestor | Axis::AncestorOrSelf | Axis::Following | Axis::Preceding => true,
+        // Only elements have namespace nodes, some inherited from above.
+        Axis::Namespace => dom.nodes[ctx_node].kind == NodeKind::Element,
+        // Siblings below the top element are all in the tree.
+        Axis::FollowingSibling | Axis::PrecedingSibling => ctx_node == root,
+        Axis::Child
+        | Axis::Descendant
+        | Axis::DescendantOrSelf
+        | Axis::Parent
+        | Axis::Oneself
+        | Axis::Attribute => false,
+    };
+    if leaves_the_tree {
+        return Err(CfmlError::runtime(format!(
+            "XmlSearch: the '{}' axis reaches above the XML element passed as the first \
+             argument, and an XML element does not record its parent. Search the XML \
+             document instead.",
+            axis.name()
+        )));
+    }
+    Ok(())
+}
+
+fn collect_ancestors(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
+    let mut cur = dom.nodes[idx].parent;
+    while let Some(p) = cur {
+        out.push(p);
+        cur = dom.nodes[p].parent;
+    }
+}
+
+/// The children of `idx`'s parent before and after it. Both are empty for a
+/// node that is not a child: an attribute, a namespace node or the top node.
+fn siblings_around(dom: &Dom, idx: usize) -> (&[usize], &[usize]) {
+    let Some(parent) = dom.nodes[idx].parent else {
+        return (&[], &[]);
+    };
+    let siblings = &dom.nodes[parent].children;
+    match siblings.iter().position(|&c| c == idx) {
+        Some(pos) => (&siblings[..pos], &siblings[pos + 1..]),
+        None => (&[], &[]),
+    }
+}
+
+/// Is `idx` owned by an element without being one of its children?
+fn is_attribute_like(dom: &Dom, idx: usize) -> bool {
+    matches!(
+        dom.nodes[idx].kind,
+        NodeKind::Attribute | NodeKind::Namespace
+    )
+}
+
+/// Everything after `idx` in document order that is not one of its
+/// descendants; attribute and namespace nodes are never on this axis. An
+/// attribute comes before its element's children, so they follow it.
+fn collect_following(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
+    let mut cur = idx;
+    if is_attribute_like(dom, idx) {
+        let Some(owner) = dom.nodes[idx].parent else {
+            return;
+        };
+        for &c in &dom.nodes[owner].children {
+            collect_descendant_or_self(dom, c, out);
+        }
+        cur = owner;
+    }
+    loop {
+        let (_, after) = siblings_around(dom, cur);
+        for &s in after {
+            collect_descendant_or_self(dom, s, out);
+        }
+        match dom.nodes[cur].parent {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+}
+
+/// Everything before `idx` in document order that is not one of its ancestors;
+/// attribute and namespace nodes are never on this axis.
+fn collect_preceding(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
+    let mut cur = idx;
+    if is_attribute_like(dom, idx) {
+        // Nothing inside the owning element comes before its attributes.
+        let Some(owner) = dom.nodes[idx].parent else {
+            return;
+        };
+        cur = owner;
+    }
+    loop {
+        let (before, _) = siblings_around(dom, cur);
+        for &s in before {
+            collect_descendant_or_self(dom, s, out);
+        }
+        match dom.nodes[cur].parent {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+}
+
+/// The namespace nodes in scope on element `idx`: for each prefix the nearest
+/// declaration on the element or an ancestor, plus the implicit `xml` one.
+/// As on Lucee, an `xmlns=""` that undeclares the default namespace is itself
+/// in the set, in place of the declaration it hides.
+fn collect_in_scope_namespaces(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
+    if dom.nodes[idx].kind != NodeKind::Element {
+        return;
+    }
+    let first = out.len();
+    let mut cur = Some(idx);
+    while let Some(elem) = cur {
+        for &decl in &dom.nodes[elem].ns_decls {
+            let prefix = &dom.nodes[decl].local_name;
+            if !out[first..]
+                .iter()
+                .any(|&seen| dom.nodes[seen].local_name == *prefix)
+            {
+                out.push(decl);
+            }
+        }
+        cur = dom.nodes[elem].parent;
+    }
+    if let Some(xml) = dom.xml_ns {
+        if !out[first..]
+            .iter()
+            .any(|&seen| dom.nodes[seen].local_name == "xml")
+        {
+            out.push(xml);
+        }
+    }
 }
 
 fn collect_descendants(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
@@ -1686,39 +2036,28 @@ fn node_test_matches(
     ctx: &EvalContext<'_>,
     idx: usize,
     test: &NodeTest,
-    on_attribute_axis: bool,
+    principal: NodeKind,
 ) -> bool {
     let node = &ctx.dom.nodes[idx];
     match test {
         NodeTest::Node => true,
         NodeTest::Text => node.kind == NodeKind::Text,
-        NodeTest::Wildcard => {
-            if on_attribute_axis {
-                node.kind == NodeKind::Attribute
-            } else {
-                node.kind == NodeKind::Element
-            }
-        }
+        NodeTest::Wildcard => node.kind == principal,
         NodeTest::PrefixWildcard { prefix } => {
-            let kind_ok = if on_attribute_axis {
-                node.kind == NodeKind::Attribute
-            } else {
-                node.kind == NodeKind::Element
-            };
-            if !kind_ok {
+            // A namespace node's name is the prefix it binds and has no
+            // namespace of its own, so a prefixed test never selects one.
+            if node.kind != principal || principal == NodeKind::Namespace {
                 return false;
             }
             let uri = ctx.ns.get(prefix).cloned().unwrap_or_default();
             !uri.is_empty() && node.namespace_uri == uri
         }
         NodeTest::Name { prefix, local } => {
-            let kind_ok = if on_attribute_axis {
-                node.kind == NodeKind::Attribute
-            } else {
-                node.kind == NodeKind::Element
-            };
-            if !kind_ok {
+            if node.kind != principal {
                 return false;
+            }
+            if principal == NodeKind::Namespace {
+                return prefix.is_none() && node.local_name == *local;
             }
             match prefix {
                 Some(p) => {
@@ -1807,8 +2146,16 @@ fn eval_function(
         "name" => {
             let idx = node_arg_or_context(name, args, context_nodes, ctx, ctx_node)?;
             Ok(XPathValue::String(
-                idx.map(|i| ctx.dom.nodes[i].qname.clone())
-                    .unwrap_or_default(),
+                idx.map(|i| {
+                    let node = &ctx.dom.nodes[i];
+                    // A namespace node is named by the prefix it binds; its
+                    // qname is the `xmlns:` attribute it is returned as.
+                    match node.kind {
+                        NodeKind::Namespace => node.local_name.clone(),
+                        _ => node.qname.clone(),
+                    }
+                })
+                .unwrap_or_default(),
             ))
         }
         "namespace-uri" => {
@@ -2097,12 +2444,82 @@ mod tests {
             "msg={}",
             msg
         );
-        let err = xml_search(&d, "//foo[following::bar]").unwrap_err();
+        let err = xml_search(&d, "//foo[bogus::bar]").unwrap_err();
         let msg = format!("{}", err);
-        assert!(
-            msg.contains("unsupported") || msg.contains("invalid"),
-            "msg={}",
-            msg
+        assert!(msg.contains("unknown axis 'bogus'"), "msg={}", msg);
+    }
+
+    fn names(v: &CfmlValue) -> Vec<String> {
+        match v {
+            CfmlValue::Array(a) => a
+                .iter()
+                .map(|n| match n {
+                    CfmlValue::Struct(s) => s.get("xmlName").map(|v| v.as_string()).unwrap(),
+                    other => panic!("expected node, got {:?}", other),
+                })
+                .collect(),
+            other => panic!("expected array, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn reverse_and_sibling_axes() {
+        let d = ooxml_doc();
+        // Nearest-first numbering on a reverse axis; document order in the result.
+        assert_eq!(
+            names(&xml_search(&d, "//w:t/ancestor::*[1]").unwrap()),
+            ["w:r", "w:r"]
+        );
+        assert_eq!(
+            names(&xml_search(&d, "(//w:t)[1]/ancestor::*").unwrap()),
+            ["w:document", "w:body", "w:p", "w:r"]
+        );
+        assert_eq!(
+            array_len(&xml_search(&d, "//w:p[1]/following-sibling::w:p").unwrap()),
+            1
+        );
+        assert_eq!(
+            array_len(&xml_search(&d, "//w:p[2]/preceding::w:t").unwrap()),
+            1
+        );
+        assert_eq!(
+            array_len(&xml_search(&d, "//w:p[1]/following::*").unwrap()),
+            3
+        );
+    }
+
+    #[test]
+    fn namespace_declarations_are_not_attributes() {
+        let d = ooxml_doc();
+        assert_eq!(array_len(&xml_search(&d, "/*/@*").unwrap()), 0);
+        // The declared prefix and the implicit `xml` one, on every element.
+        assert_eq!(
+            names(&xml_search(&d, "//w:t[1]/namespace::*").unwrap()),
+            ["xmlns:w", "xmlns:xml"]
+        );
+    }
+
+    #[test]
+    fn axes_above_a_passed_in_element_are_refused() {
+        let d = ooxml_doc();
+        let body = match xml_search(&d, "//w:body").unwrap() {
+            CfmlValue::Array(a) => a.iter().next().unwrap(),
+            other => panic!("expected array, got {:?}", other),
+        };
+        for xpath in [
+            "w:p/ancestor::*",
+            "w:p/following::*",
+            "w:p/preceding::*",
+            "following-sibling::*",
+            "namespace::*",
+        ] {
+            let msg = format!("{}", xml_search(&body, xpath).unwrap_err());
+            assert!(msg.contains("does not record its parent"), "{}: {}", xpath, msg);
+        }
+        // Siblings below the passed-in element are all visible.
+        assert_eq!(
+            array_len(&xml_search(&body, "w:p[2]/preceding-sibling::*").unwrap()),
+            1
         );
     }
 }
