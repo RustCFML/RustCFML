@@ -12,6 +12,22 @@ assert("application name is reported", md.name, "RustCFMLTests");
 assertTrue("sessionManagement is exposed", structKeyExists(md, "sessionManagement"));
 assertTrue("sessionManagement is true (set in tests/Application.cfc)", md.sessionManagement);
 
+// GH #558: Lucee always surfaces nullSupport, defaulting it to false when the
+// application did not set this.nullSupport. Taffy's FactorySpec reads
+// getApplicationSettings().nullSupport and throws "key [NULLSUPPORT] doesn't
+// exist" if the key is missing.
+assertTrue("nullSupport is exposed even when the app does not set it", structKeyExists(md, "nullSupport"));
+assertFalse("nullSupport defaults to false", md.nullSupport);
+settings = getApplicationSettings();
+assertTrue("getApplicationSettings also exposes nullSupport", structKeyExists(settings, "nullSupport"));
+assertFalse("getApplicationSettings nullSupport also defaults to false", settings.nullSupport);
+
+originalNullSupport = settings.nullSupport;
+application action="update" nullSupport=true;
+assertTrue("action=update reports nullSupport=true", getApplicationSettings().nullSupport);
+application action="update" nullSupport="#originalNullSupport#";
+assertFalse("nullSupport is restored after the probe", getApplicationSettings().nullSupport);
+
 // --- mappings: the APPLICATION's, not the server's (GH ##348) ---
 // Lucee lists only what the application declared. We used to add the implicit
 // webroot `/` and any `.cfconfig.json` CFMappings, which broke the standard

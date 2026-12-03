@@ -21689,14 +21689,16 @@ impl CfmlVirtualMachine {
                     // getApplicationMetadata(), defaulted even when the app didn't
                     // set them. A CFML `getApplicationMetadata().clientManagement`
                     // read must not throw "undefined" (ColdBox's RequestService
-                    // reads both sessionManagement and clientManagement). Only add
-                    // a default when the Application.cfc didn't declare it.
+                    // reads both sessionManagement and clientManagement). Taffy's
+                    // FactorySpec does the same with nullSupport (GH #558). Only
+                    // add a default when the Application.cfc didn't declare it.
                     for (key, default) in [
                         ("sessionManagement", CfmlValue::Bool(false)),
                         ("clientManagement", CfmlValue::Bool(false)),
                         ("setClientCookies", CfmlValue::Bool(true)),
                         ("setDomainCookies", CfmlValue::Bool(false)),
                         ("scriptProtect", CfmlValue::string("none".to_string())),
+                        ("nullSupport", CfmlValue::Bool(false)),
                     ] {
                         if !meta.keys().any(|k| k.eq_ignore_ascii_case(key)) {
                             meta.insert(key.to_string(), default);
