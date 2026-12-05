@@ -161,25 +161,48 @@ assert( "attribute node xmlType", attrNodes[ 1 ].xmlType, "ATTRIBUTE" );
 assertTrue( "isXmlAttribute on a returned attribute", isXmlAttribute( attrNodes[ 1 ] ) );
 assert( "xmlGetNodeType on a returned attribute", xmlGetNodeType( attrNodes[ 1 ] ), "ATTRIBUTE_NODE" );
 
-// RustCFML-only: an XML element here does not record its parent, so a search
-// that starts from an element cannot see above it. Lucee answers these from
-// the element's document; RustCFML refuses them rather than answer from the
-// part of the tree it can see. Axes that stay inside the element still work.
-if ( isRustCFML() ) {
-	shelfTwo = axisDoc.xmlRoot.xmlChildren[ 2 ];
-	assertThrows( "ancestor from a passed-in element", function() {
-		xmlSearch( shelfTwo, "book/ancestor::*" );
-	} );
-	assertThrows( "following from a passed-in element", function() {
-		xmlSearch( shelfTwo, "book/following::*" );
-	} );
-	assertThrows( "siblings of the passed-in element itself", function() {
-		xmlSearch( shelfTwo, "following-sibling::*" );
-	} );
+// --- searching from an element runs in the element's document ---
+shelfTwo = axisDoc.xmlRoot.xmlChildren[ 2 ];
+function xpFromShelf( required string xpath ) {
+	var ids = [];
+	for ( var node in xmlSearch( shelfTwo, arguments.xpath ) ) {
+		arrayAppend( ids, node.xmlAttributes.id );
+	}
+	return arrayToList( ids );
 }
-insideShelf = xmlSearch( axisDoc.xmlRoot.xmlChildren[ 2 ], "mag/preceding-sibling::*" );
-assert( "siblings inside a passed-in element", arrayLen( insideShelf ), 1 );
-assert( "siblings inside a passed-in element: which", insideShelf[ 1 ].xmlAttributes.id, "c" );
+assert( "from an element: ..", xpFromShelf( ".." ), "L" );
+assert( "from an element: ancestor", xpFromShelf( "book/ancestor::*" ), "L,s2" );
+assert( "from an element: following-sibling", xpFromShelf( "following-sibling::*" ), "t" );
+assert( "from an element: preceding-sibling", xpFromShelf( "preceding-sibling::*" ), "s1" );
+assert( "from an element: following", xpFromShelf( "book[1]/following::*" ), "m2,e,t" );
+assert( "from an element: preceding", xpFromShelf( "preceding::*" ), "s1,a,ta,na,b,m1" );
+assert( "from an element: an absolute path", xpFromShelf( "/lib/shelf" ), "s1,s2" );
+assert( "from an element: //", xmlSearch( shelfTwo, "count(//book)" ), 4 );
+assert( "from an element: inherited namespaces", xmlSearch( shelfTwo, "string(namespace::x)" ), "urn:x" );
+assert( "from an element: a relative path stays inside", xpFromShelf( "book" ), "c,e" );
+assert( "from an element: siblings inside", xpFromShelf( "mag/preceding-sibling::*" ), "c" );
+
+// A new element in no document yet is the top of its own tree.
+loose = xmlElemNew( axisDoc, "loose" );
+assert( "unattached element: ..", arrayLen( xmlSearch( loose, ".." ) ), 0 );
+assert( "unattached element: ancestor", arrayLen( xmlSearch( loose, "ancestor::*" ) ), 0 );
+assert( "unattached element: .", xmlSearch( loose, "." )[ 1 ].xmlName, "loose" );
+
+// Once attached, it is found in the document.
+built = xmlNew();
+built.xmlRoot = xmlElemNew( built, "top" );
+arrayAppend( built.xmlRoot.xmlChildren, xmlElemNew( built, "kid" ) );
+assert( "attached element: ..", xmlSearch( built.xmlRoot.xmlChildren[ 1 ], ".." )[ 1 ].xmlName, "top" );
+assert( "attached element: the root's parent is the document", xmlSearch( built.xmlRoot, ".." )[ 1 ].xmlName, "##document" );
+
+// A copy of a document is a document of its own.
+copied = duplicate( axisDoc );
+assert( "an element of a duplicated document", xmlSearch( copied.xmlRoot.xmlChildren[ 2 ], "count(ancestor::*)" ), 1 );
+
+assertThrows( "a bare / throws, as on Lucee", function() {
+	xmlSearch( axisDoc, "/" );
+} );
+assert( "count(/)", xmlSearch( axisDoc, "count(/)" ), 1 );
 
 suiteEnd();
 </cfscript>

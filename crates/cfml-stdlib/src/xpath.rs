@@ -8,22 +8,28 @@
 //! Unsupported or malformed syntax throws a clear runtime error (never a silent
 //! empty array). See GH #548.
 //!
-//! All thirteen XPath 1.0 axes are evaluated. Two limits come from the DOM
-//! rather than from this evaluator:
+//! All thirteen XPath 1.0 axes and all four node types (`text()`, `comment()`,
+//! `processing-instruction()`, `node()`) are evaluated. The tree is read in
+//! document order through [`cfml_common::xml_dom::ordered_children`], which
+//! interleaves the text runs, CDATA sections, comments and processing
+//! instructions `xmlParse` records in `xmlNodes` with the element children.
 //!
-//! * `xmlParse` keeps neither comments nor processing instructions, so the
-//!   `comment()` and `processing-instruction()` node tests are refused.
-//! * An XML node does not record its parent. When the first argument is an
-//!   element rather than a document, that element is the top of the tree the
-//!   search can see. An axis whose answer depends on what lies above it
-//!   (`ancestor`, `ancestor-or-self`, `following`, `preceding`, `namespace`,
-//!   and the sibling axes of that element itself) is refused rather than
-//!   answered from the visible part alone. Lucee, whose nodes know their
-//!   document, answers them.
+//! When the first argument is an element, the search runs in the element's
+//! document, as on Lucee: `..`, absolute paths and the ancestor, sibling,
+//! following, preceding and namespace axes see the whole tree. An XML struct
+//! does not record its parent, so the document is looked up in the registry
+//! of live documents ([`cfml_common::xml_dom::owner_document`]); that is only
+//! done when the expression can look outside the element. An element that is
+//! in no live document — made by `xmlElemNew` and never attached — is the top
+//! of its own tree, again as on Lucee.
 
-use cfml_common::dynamic::{CfmlValue, ValueMap};
+use cfml_common::dynamic::{CfmlStruct, CfmlValue, ValueMap, WeakStruct};
 use cfml_common::vm::{CfmlError, CfmlResult};
+use cfml_common::xml_dom::{self, LeafKind, XmlChild};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Public entry
@@ -38,18 +44,80 @@ pub fn xml_search(doc: &CfmlValue, expr: &str) -> CfmlResult {
         ));
     }
 
-    let dom = Dom::from_cfml(doc)?;
     let ast = parse_xpath(expr)?;
-    let ns = dom.collect_ns_bindings();
-    let start = dom.context_roots();
+    // Lucee refuses a bare `/` ("Empty expression!"), though `count(/)` works.
+    if let Expr::Path(p) = &ast {
+        if p.absolute && !p.leading_descendant && p.steps.is_empty() {
+            return Err(CfmlError::runtime(
+                "XmlSearch: invalid XPath: '/' alone selects the document node, which XmlSearch \
+                 does not return"
+                    .to_string(),
+            ));
+        }
+    }
+    let look_outside = expr_looks_outside(&ast);
+
+    // A tree cached by an earlier search is used if every node the search
+    // reads is unchanged since; if one is not, the search is run again over
+    // a tree built afresh.
+    if let Some((dom, start)) = cached_dom(doc) {
+        dom.begin_search();
+        let result = search_in(&dom, &ast, &start);
+        if !dom.stale.get() {
+            return result;
+        }
+        DOM_CACHE.with(|c| c.borrow_mut().take());
+    }
+    let (dom, start) = Dom::from_cfml(doc, look_outside)?;
+    let dom = Rc::new(dom);
+    let result = search_in(&dom, &ast, &start);
+    if dom.cacheable() {
+        DOM_CACHE.with(|c| *c.borrow_mut() = Some(dom));
+    }
+    result
+}
+
+fn search_in(dom: &Dom, ast: &Expr, start: &[usize]) -> CfmlResult {
     let mut ctx = EvalContext {
-        dom: &dom,
+        dom,
         position: 1,
         size: 1,
-        ns,
+        ns: dom.ns_all.clone(),
     };
-    let value = eval_expr(&ast, &start, &mut ctx)?;
-    Ok(value_to_cfml(value, ctx.dom))
+    let value = eval_expr(ast, start, &mut ctx)?;
+    Ok(value_to_cfml(value, dom))
+}
+
+// ---------------------------------------------------------------------------
+// Tree cache
+// ---------------------------------------------------------------------------
+
+/// Trees with fewer nodes than this are cheaper to build than to keep.
+const CACHE_MIN_NODES: usize = 256;
+
+thread_local! {
+    /// The tree of the document this thread searched last. It holds the
+    /// document's structs weakly, so it never keeps a document alive.
+    static DOM_CACHE: RefCell<Option<Rc<Dom>>> = const { RefCell::new(None) };
+}
+
+/// The cached tree, if `doc` is its document or one of its elements, with
+/// the context node to start from.
+fn cached_dom(doc: &CfmlValue) -> Option<(Rc<Dom>, Vec<usize>)> {
+    let CfmlValue::Struct(s) = doc else {
+        return None;
+    };
+    DOM_CACHE.with(|c| {
+        let mut slot = c.borrow_mut();
+        let dom = slot.as_ref()?;
+        if dom.doc.upgrade().is_none() {
+            // The document is gone: free its tree now.
+            *slot = None;
+            return None;
+        }
+        let idx = *dom.by_struct.get(&s.backing_ptr())?;
+        Some((Rc::clone(dom), vec![idx]))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -65,10 +133,24 @@ enum NodeKind {
     /// declaring element, plus the implicit `xml` one on the root element.
     /// `local_name` is the prefix it binds and `value` the namespace URI.
     Namespace,
+    /// A text node or a CDATA section: `text()` selects both, as on Lucee.
     Text,
+    Comment,
+    /// `local_name` and `qname` are the target, `value` the data.
+    ProcessingInstruction,
 }
 
-#[derive(Clone, Debug)]
+/// The CFML value a search returns for a node.
+enum NodeValue {
+    /// A struct of the document: an element, the document itself, or a text,
+    /// comment or processing-instruction node `xmlParse` recorded.
+    Shared(WeakStruct),
+    /// A struct made for the search (attributes, namespace nodes, text with
+    /// no record). A cached tree hands out a copy, so a caller that edits
+    /// what one search returned does not change what the next returns.
+    Made(CfmlStruct),
+}
+
 struct DomNode {
     kind: NodeKind,
     qname: String,
@@ -80,9 +162,15 @@ struct DomNode {
     attributes: Vec<usize>,
     /// Namespace nodes for the `xmlns` declarations written on this element.
     ns_decls: Vec<usize>,
-    cfml: CfmlValue,
-    ns_bindings: HashMap<String, String>,
+    cfml: NodeValue,
     doc_order: usize,
+    /// What an element or document node was built from, to tell whether the
+    /// struct has changed since.
+    snapshot: Option<xml_dom::ChildSnapshot>,
+    /// The search in which this node was last checked against its struct in
+    /// full ([`Dom::full`]), and by version only ([`Dom::named`]).
+    checked: Cell<u64>,
+    named: Cell<u64>,
 }
 
 struct Dom {
@@ -90,59 +178,96 @@ struct Dom {
     roots: Vec<usize>,
     /// The implicit `xml` namespace node, owned by the root element.
     xml_ns: Option<usize>,
+    /// Every namespace prefix bound anywhere in the tree, first binding wins:
+    /// the prefixes an expression may use.
+    ns_all: HashMap<String, String>,
+    /// Element and document nodes by the address of their struct.
+    by_struct: HashMap<usize, usize>,
+    /// The document the tree was built from, or nothing for a tree rooted at
+    /// an element (which is not cached).
+    doc: WeakStruct,
+    /// Counts searches; a node is checked once per search.
+    epoch: Cell<u64>,
+    /// Set when a node the search read no longer matches its struct.
+    stale: Cell<bool>,
 }
 
 const XMLNS_URI: &str = "http://www.w3.org/2000/xmlns/";
 const XML_NS_URI: &str = "http://www.w3.org/XML/1998/namespace";
 
 impl Dom {
-    fn from_cfml(doc: &CfmlValue) -> Result<Self, CfmlError> {
+    /// Build the tree `XmlSearch` evaluates in, and the context node to start
+    /// from. `doc` is a document or an element; for an element, `look_outside`
+    /// says whether the expression can reach beyond it, in which case the
+    /// element's whole document is built.
+    fn from_cfml(doc: &CfmlValue, look_outside: bool) -> Result<(Self, Vec<usize>), CfmlError> {
         let mut dom = Dom {
             nodes: Vec::new(),
             roots: Vec::new(),
             xml_ns: None,
+            ns_all: HashMap::new(),
+            by_struct: HashMap::new(),
+            doc: WeakStruct::new(),
+            epoch: Cell::new(0),
+            stale: Cell::new(false),
         };
 
-        match doc {
-            CfmlValue::Struct(s) => {
-                let xml_type = s.get("xmlType").map(|v| v.as_string()).unwrap_or_default();
-                if xml_type.eq_ignore_ascii_case("DOCUMENT") || s.get("xmlRoot").is_some() {
-                    let doc_idx = dom.alloc(
-                        NodeKind::Document,
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        None,
-                        doc.clone(),
-                        HashMap::new(),
-                    );
-                    if let Some(root) = s.get("xmlRoot") {
-                        let child = dom.build_element(&root, Some(doc_idx), HashMap::new())?;
-                        dom.nodes[doc_idx].children.push(child);
-                    }
+        let not_xml = || {
+            CfmlError::runtime(
+                "XmlSearch: first argument must be an XML document or element".to_string(),
+            )
+        };
+        let CfmlValue::Struct(s) = doc else {
+            return Err(not_xml());
+        };
+        let is_document = |s: &CfmlStruct| {
+            s.get("xmlType")
+                .map(|v| v.as_string())
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("DOCUMENT")
+                || s.contains_key_ci("xmlRoot")
+                || s.contains_key_ci("__xmlDoc")
+        };
+
+        let context;
+        if is_document(s) {
+            // Searching a document is also how a copy that no XML function
+            // created (a deserialised one, say) gets into the registry.
+            xml_dom::register_document(s);
+            let doc_idx = dom.build_document(s)?;
+            dom.roots.push(doc_idx);
+            context = doc_idx;
+        } else if s.get("xmlName").is_some() {
+            let owner = if look_outside {
+                xml_dom::owner_document(s)
+            } else {
+                None
+            };
+            match owner {
+                Some(owner_doc) => {
+                    let doc_idx = dom.build_document(&owner_doc)?;
                     dom.roots.push(doc_idx);
-                } else if s.get("xmlName").is_some() {
-                    let idx = dom.build_element(doc, None, HashMap::new())?;
+                    context = *dom.by_struct.get(&s.backing_ptr()).ok_or_else(not_xml)?;
+                }
+                None => {
+                    let idx = dom.build_element(s, None, HashMap::new())?;
                     dom.roots.push(idx);
-                } else {
-                    return Err(CfmlError::runtime(
-                        "XmlSearch: first argument must be an XML document or element".to_string(),
-                    ));
+                    context = idx;
                 }
             }
-            _ => {
-                return Err(CfmlError::runtime(
-                    "XmlSearch: first argument must be an XML document or element".to_string(),
-                ));
-            }
+        } else {
+            return Err(not_xml());
         }
 
         if let Some(&root) = dom.roots.first() {
             // Every element has the `xml` prefix in scope without declaring it.
             let root_elem = match dom.nodes[root].kind {
                 NodeKind::Element => Some(root),
-                _ => dom.nodes[root].children.first().copied(),
+                _ => dom.nodes[root]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&c| dom.nodes[c].kind == NodeKind::Element),
             };
             if let Some(elem) = root_elem {
                 dom.xml_ns = Some(dom.alloc_namespace("xml", XML_NS_URI.to_string(), elem));
@@ -150,16 +275,174 @@ impl Dom {
             let mut order = 0usize;
             dom.assign_doc_order(root, &mut order);
         }
-        Ok(dom)
+        Ok((dom, vec![context]))
     }
 
-    /// The element passed to `XmlSearch` when it was not a whole document. Its
-    /// parent, siblings and inherited namespaces are unknown (see module docs).
-    fn detached_root(&self) -> Option<usize> {
-        self.roots
-            .first()
-            .copied()
-            .filter(|&r| self.nodes[r].kind == NodeKind::Element)
+    fn cacheable(&self) -> bool {
+        self.nodes.len() >= CACHE_MIN_NODES && self.doc.strong_count() > 0
+    }
+
+    fn begin_search(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+        self.stale.set(false);
+    }
+
+    /// Node `i`, for reading what it was built with: its kind, document
+    /// position, or value. See [`Dom::named`] and [`Dom::full`] for reads
+    /// that depend on its struct being unchanged.
+    #[inline]
+    fn n(&self, i: usize) -> &DomNode {
+        &self.nodes[i]
+    }
+
+    /// Node `i`, for reading its name: an element's or the document's struct
+    /// is checked once per search to have had no write since the tree was
+    /// built. (Lucee refuses to rename an element; RustCFML allows it.)
+    #[inline]
+    fn named(&self, i: usize) -> &DomNode {
+        let node = &self.nodes[i];
+        let epoch = self.epoch.get();
+        if node.named.get() != epoch && node.checked.get() != epoch {
+            node.named.set(epoch);
+            if let (Some(snapshot), NodeValue::Shared(w)) = (&node.snapshot, &node.cfml) {
+                if !CfmlStruct::from_weak_backing(w).is_some_and(|s| snapshot.same_version(&s)) {
+                    self.stale.set(true);
+                }
+            }
+        }
+        node
+    }
+
+    /// Node `i`, for reading its children, attributes, namespace
+    /// declarations or parent: its element (its own, or the one that owns
+    /// it) and that element's ancestors are checked against their structs,
+    /// once per search. An element's namespace bindings come from its
+    /// ancestors, and a node is only still where the tree has it if its
+    /// parent still lists it.
+    #[inline]
+    fn full(&self, i: usize) -> &DomNode {
+        let node = &self.nodes[i];
+        if node.checked.get() != self.epoch.get() {
+            self.check(i);
+        }
+        node
+    }
+
+    #[cold]
+    fn check(&self, i: usize) {
+        let epoch = self.epoch.get();
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let node = &self.nodes[c];
+            if node.checked.get() == epoch {
+                break;
+            }
+            node.checked.set(epoch);
+            if let (Some(snapshot), NodeValue::Shared(w)) = (&node.snapshot, &node.cfml) {
+                if !CfmlStruct::from_weak_backing(w).is_some_and(|s| snapshot.matches(&s)) {
+                    self.stale.set(true);
+                }
+            }
+            cur = node.parent;
+        }
+    }
+
+    fn build_document(&mut self, doc: &CfmlStruct) -> Result<usize, CfmlError> {
+        self.doc = doc.weak_backing();
+        let doc_idx = self.alloc(
+            NodeKind::Document,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            NodeValue::Shared(doc.weak_backing()),
+        );
+        self.nodes[doc_idx].snapshot = Some(xml_dom::ChildSnapshot::take(doc));
+        self.by_struct.insert(doc.backing_ptr(), doc_idx);
+        for child in xml_dom::ordered_children(doc) {
+            let idx = match child {
+                XmlChild::Element(e) => self.build_element(&e, Some(doc_idx), HashMap::new())?,
+                XmlChild::Leaf { node, kind, value, target } => {
+                    self.build_leaf(node, kind, value, target, doc_idx)
+                }
+                // A document has no character data of its own.
+                XmlChild::Text(_) => continue,
+            };
+            self.push_child(doc_idx, idx);
+        }
+        Ok(doc_idx)
+    }
+
+    /// A text, CDATA, comment or processing-instruction node recorded by
+    /// `xmlParse`; the struct itself is what a search returns for it.
+    fn build_leaf(
+        &mut self,
+        node: CfmlStruct,
+        kind: LeafKind,
+        value: Arc<String>,
+        target: Option<Arc<String>>,
+        parent: usize,
+    ) -> usize {
+        let kind = match kind {
+            LeafKind::Comment => NodeKind::Comment,
+            LeafKind::ProcessingInstruction => NodeKind::ProcessingInstruction,
+            LeafKind::Text | LeafKind::CData => NodeKind::Text,
+        };
+        let name = target.map(|t| t.to_string()).unwrap_or_default();
+        self.alloc(
+            kind,
+            name.clone(),
+            name,
+            String::new(),
+            value.to_string(),
+            Some(parent),
+            NodeValue::Shared(node.weak_backing()),
+        )
+    }
+
+    /// Append `child` to `parent`'s children. Adjacent text and CDATA nodes
+    /// are one text node in the XPath data model: a run's string value is the
+    /// whole run, and, as on Lucee, the node a search returns for it is the
+    /// run's first.
+    fn push_child(&mut self, parent: usize, child: usize) {
+        if self.nodes[child].kind == NodeKind::Text {
+            if let Some(&prev) = self.nodes[parent].children.last() {
+                if self.nodes[prev].kind == NodeKind::Text {
+                    let more = std::mem::take(&mut self.nodes[child].value);
+                    self.nodes[prev].value.push_str(&more);
+                    // The merged node is the last one allocated: drop it.
+                    if child + 1 == self.nodes.len() {
+                        self.nodes.pop();
+                    }
+                    return;
+                }
+            }
+        }
+        self.nodes[parent].children.push(child);
+    }
+
+    /// A text node for an element's `xmlText` when there is no parsed record
+    /// of its text nodes, shaped as `xmlParse` records one.
+    fn build_text(&mut self, text: Arc<String>, parent: usize) -> usize {
+        let text = text.to_string();
+        let mut tmap = ValueMap::default();
+        tmap.insert(
+            "xmlName".to_string(),
+            CfmlValue::string("#text".to_string()),
+        );
+        tmap.insert("xmlType".to_string(), CfmlValue::string("TEXT".to_string()));
+        tmap.insert("xmlValue".to_string(), CfmlValue::string(text.clone()));
+        tmap.insert("xmlText".to_string(), CfmlValue::string(text.clone()));
+        self.alloc(
+            NodeKind::Text,
+            String::new(),
+            String::new(),
+            String::new(),
+            text,
+            Some(parent),
+            NodeValue::Made(CfmlStruct::new(tmap)),
+        )
     }
 
     /// A namespace node binding `prefix` (empty for the default namespace) to
@@ -201,8 +484,7 @@ impl Dom {
             String::new(),
             uri,
             Some(owner),
-            CfmlValue::strukt(map),
-            HashMap::new(),
+            NodeValue::Made(CfmlStruct::new(map)),
         )
     }
 
@@ -215,8 +497,7 @@ impl Dom {
         namespace_uri: String,
         value: String,
         parent: Option<usize>,
-        cfml: CfmlValue,
-        ns_bindings: HashMap<String, String>,
+        cfml: NodeValue,
     ) -> usize {
         let idx = self.nodes.len();
         self.nodes.push(DomNode {
@@ -230,143 +511,120 @@ impl Dom {
             attributes: Vec::new(),
             ns_decls: Vec::new(),
             cfml,
-            ns_bindings,
             doc_order: 0,
+            snapshot: None,
+            checked: Cell::new(0),
+            named: Cell::new(0),
         });
         idx
     }
 
     fn build_element(
         &mut self,
-        node: &CfmlValue,
+        s: &CfmlStruct,
         parent: Option<usize>,
         parent_ns: HashMap<String, String>,
     ) -> Result<usize, CfmlError> {
-        let s = match node {
-            CfmlValue::Struct(s) => s,
-            _ => {
-                return Err(CfmlError::runtime(
-                    "XmlSearch: malformed XML node (expected struct)".to_string(),
-                ));
-            }
-        };
-
+        // Taken before the struct is read, so a change made while the tree
+        // is built shows as one.
+        let snapshot = xml_dom::ChildSnapshot::take(s);
         let qname = s.get("xmlName").map(|v| v.as_string()).unwrap_or_default();
         let (prefix, local_name) = split_qname(&qname);
 
+        let attrs = match s.get("xmlAttributes") {
+            Some(CfmlValue::Struct(attrs)) => attr_pairs(&attrs),
+            _ => Vec::new(),
+        };
         let mut ns_bindings = parent_ns;
-        if let Some(CfmlValue::Struct(attrs)) = s.get("xmlAttributes") {
-            for (key, val) in attr_pairs(&attrs) {
-                if key.eq_ignore_ascii_case("xmlns") {
-                    if val.is_empty() {
-                        ns_bindings.remove("");
-                    } else {
-                        ns_bindings.insert(String::new(), val);
-                    }
-                } else if let Some(rest) = strip_xmlns_prefix(&key) {
-                    ns_bindings.insert(rest.to_string(), val);
+        for (key, val) in &attrs {
+            if key.eq_ignore_ascii_case("xmlns") {
+                if val.is_empty() {
+                    ns_bindings.remove("");
+                } else {
+                    ns_bindings.insert(String::new(), val.clone());
                 }
+            } else if let Some(rest) = strip_xmlns_prefix(key) {
+                ns_bindings.insert(rest.to_string(), val.clone());
+            }
+        }
+        for (k, v) in &ns_bindings {
+            if !self.ns_all.contains_key(k) {
+                self.ns_all.insert(k.clone(), v.clone());
             }
         }
 
-        let namespace_uri = if let Some(uri) = s.get("xmlNsURI") {
-            let u = uri.as_string();
-            if u.is_empty() {
-                resolve_ns(&ns_bindings, &prefix)
-            } else {
-                u
-            }
-        } else {
-            resolve_ns(&ns_bindings, &prefix)
+        let namespace_uri = match s.get("xmlNsURI").map(|u| u.as_string()) {
+            Some(u) if !u.is_empty() => u,
+            _ => resolve_ns(&ns_bindings, &prefix),
         };
-
-        let text = s.get("xmlText").map(|v| v.as_string()).unwrap_or_default();
 
         let elem_idx = self.alloc(
             NodeKind::Element,
             qname,
             local_name,
             namespace_uri,
-            text.clone(),
+            String::new(),
             parent,
-            node.clone(),
-            ns_bindings.clone(),
+            NodeValue::Shared(s.weak_backing()),
         );
+        self.nodes[elem_idx].snapshot = Some(snapshot);
+        self.by_struct.insert(s.backing_ptr(), elem_idx);
 
-        if let Some(CfmlValue::Struct(attrs)) = s.get("xmlAttributes") {
-            for (key, v) in attr_pairs(&attrs) {
-                // A namespace declaration is not an attribute in the XPath
-                // data model: `@*` never returns it, the namespace axis does.
-                let declared_prefix = if key.eq_ignore_ascii_case("xmlns") {
-                    Some("")
-                } else {
-                    strip_xmlns_prefix(&key)
-                };
-                if let Some(prefix) = declared_prefix {
-                    let nidx = self.alloc_namespace(prefix, v, elem_idx);
-                    self.nodes[elem_idx].ns_decls.push(nidx);
-                    continue;
-                }
-
-                let (aprefix, alocal) = split_qname(&key);
-                let auri = if aprefix.is_empty() {
-                    String::new()
-                } else {
-                    resolve_ns(&ns_bindings, &aprefix)
-                };
-
-                let mut attr_map = ValueMap::default();
-                attr_map.insert("xmlName".to_string(), CfmlValue::string(key.clone()));
-                attr_map.insert(
-                    "xmlType".to_string(),
-                    CfmlValue::string("ATTRIBUTE".to_string()),
-                );
-                attr_map.insert("xmlText".to_string(), CfmlValue::string(v.clone()));
-                attr_map.insert("xmlValue".to_string(), CfmlValue::string(v.clone()));
-                attr_map.insert("xmlNsPrefix".to_string(), CfmlValue::string(aprefix));
-                attr_map.insert("xmlNsURI".to_string(), CfmlValue::string(auri.clone()));
-
-                let aidx = self.alloc(
-                    NodeKind::Attribute,
-                    key,
-                    alocal,
-                    auri,
-                    v,
-                    Some(elem_idx),
-                    CfmlValue::strukt(attr_map),
-                    ns_bindings.clone(),
-                );
-                self.nodes[elem_idx].attributes.push(aidx);
+        for (key, v) in attrs {
+            // A namespace declaration is not an attribute in the XPath
+            // data model: `@*` never returns it, the namespace axis does.
+            let declared_prefix = if key.eq_ignore_ascii_case("xmlns") {
+                Some("")
+            } else {
+                strip_xmlns_prefix(&key)
+            };
+            if let Some(prefix) = declared_prefix {
+                let nidx = self.alloc_namespace(prefix, v, elem_idx);
+                self.nodes[elem_idx].ns_decls.push(nidx);
+                continue;
             }
-        }
 
-        if !text.is_empty() {
-            let mut tmap = ValueMap::default();
-            tmap.insert(
-                "xmlName".to_string(),
-                CfmlValue::string("#text".to_string()),
+            let (aprefix, alocal) = split_qname(&key);
+            let auri = if aprefix.is_empty() {
+                String::new()
+            } else {
+                resolve_ns(&ns_bindings, &aprefix)
+            };
+
+            let mut attr_map = ValueMap::default();
+            attr_map.insert("xmlName".to_string(), CfmlValue::string(key.clone()));
+            attr_map.insert(
+                "xmlType".to_string(),
+                CfmlValue::string("ATTRIBUTE".to_string()),
             );
-            tmap.insert("xmlType".to_string(), CfmlValue::string("TEXT".to_string()));
-            tmap.insert("xmlText".to_string(), CfmlValue::string(text.clone()));
-            tmap.insert("xmlValue".to_string(), CfmlValue::string(text.clone()));
-            let tidx = self.alloc(
-                NodeKind::Text,
-                "#text".to_string(),
-                "#text".to_string(),
-                String::new(),
-                text,
+            attr_map.insert("xmlText".to_string(), CfmlValue::string(v.clone()));
+            attr_map.insert("xmlValue".to_string(), CfmlValue::string(v.clone()));
+            attr_map.insert("xmlNsPrefix".to_string(), CfmlValue::string(aprefix));
+            attr_map.insert("xmlNsURI".to_string(), CfmlValue::string(auri.clone()));
+
+            let aidx = self.alloc(
+                NodeKind::Attribute,
+                key,
+                alocal,
+                auri,
+                v,
                 Some(elem_idx),
-                CfmlValue::strukt(tmap),
-                ns_bindings.clone(),
+                NodeValue::Made(CfmlStruct::new(attr_map)),
             );
-            self.nodes[elem_idx].children.push(tidx);
+            self.nodes[elem_idx].attributes.push(aidx);
         }
 
-        if let Some(CfmlValue::Array(children)) = s.get("xmlChildren") {
-            for child in children.iter() {
-                let cidx = self.build_element(&child, Some(elem_idx), ns_bindings.clone())?;
-                self.nodes[elem_idx].children.push(cidx);
-            }
+        for child in xml_dom::ordered_children(s) {
+            let cidx = match child {
+                XmlChild::Element(e) => {
+                    self.build_element(&e, Some(elem_idx), ns_bindings.clone())?
+                }
+                XmlChild::Leaf { node, kind, value, target } => {
+                    self.build_leaf(node, kind, value, target, elem_idx)
+                }
+                XmlChild::Text(t) => self.build_text(t, elem_idx),
+            };
+            self.push_child(elem_idx, cidx);
         }
 
         Ok(elem_idx)
@@ -401,27 +659,14 @@ impl Dom {
         }
     }
 
-    fn collect_ns_bindings(&self) -> HashMap<String, String> {
-        let mut out = HashMap::new();
-        for n in &self.nodes {
-            if n.kind == NodeKind::Element {
-                for (k, v) in &n.ns_bindings {
-                    out.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-        }
-        out
-    }
-
-    fn context_roots(&self) -> Vec<usize> {
-        self.roots.clone()
-    }
-
     fn string_value(&self, idx: usize) -> String {
-        match self.nodes[idx].kind {
-            NodeKind::Attribute | NodeKind::Namespace | NodeKind::Text => {
-                self.nodes[idx].value.clone()
-            }
+        let node = self.n(idx);
+        match node.kind {
+            NodeKind::Attribute
+            | NodeKind::Namespace
+            | NodeKind::Text
+            | NodeKind::Comment
+            | NodeKind::ProcessingInstruction => node.value.clone(),
             NodeKind::Document | NodeKind::Element => {
                 let mut buf = String::new();
                 self.collect_text(idx, &mut buf);
@@ -431,14 +676,18 @@ impl Dom {
     }
 
     fn collect_text(&self, idx: usize, buf: &mut String) {
-        match self.nodes[idx].kind {
-            NodeKind::Text => buf.push_str(&self.nodes[idx].value),
+        let node = self.full(idx);
+        match node.kind {
+            NodeKind::Text => buf.push_str(&node.value),
             NodeKind::Element | NodeKind::Document => {
-                for &c in &self.nodes[idx].children {
+                for &c in &node.children {
                     self.collect_text(c, buf);
                 }
             }
-            NodeKind::Attribute | NodeKind::Namespace => {}
+            NodeKind::Attribute
+            | NodeKind::Namespace
+            | NodeKind::Comment
+            | NodeKind::ProcessingInstruction => {}
         }
     }
 }
@@ -568,7 +817,16 @@ fn value_to_cfml(v: XPathValue, dom: &Dom) -> CfmlValue {
         XPathValue::Nodes(ns) => {
             let mut out = Vec::with_capacity(ns.len());
             for idx in ns {
-                out.push(dom.nodes[idx].cfml.clone());
+                out.push(match &dom.n(idx).cfml {
+                    NodeValue::Shared(w) => match CfmlStruct::from_weak_backing(w) {
+                        Some(s) => CfmlValue::Struct(s),
+                        None => {
+                            dom.stale.set(true);
+                            CfmlValue::Null
+                        }
+                    },
+                    NodeValue::Made(s) => CfmlValue::Struct(s.clone()).shallow_copy(),
+                });
             }
             CfmlValue::array(out)
         }
@@ -585,7 +843,7 @@ fn value_to_cfml(v: XPathValue, dom: &Dom) -> CfmlValue {
 }
 
 fn unique_doc_order(dom: &Dom, nodes: &mut Vec<usize>) {
-    nodes.sort_by_key(|&i| dom.nodes[i].doc_order);
+    nodes.sort_by_key(|&i| dom.n(i).doc_order);
     nodes.dedup();
 }
 
@@ -652,25 +910,6 @@ enum Axis {
 }
 
 impl Axis {
-    /// The name as written in an expression.
-    fn name(self) -> &'static str {
-        match self {
-            Axis::Child => "child",
-            Axis::Descendant => "descendant",
-            Axis::DescendantOrSelf => "descendant-or-self",
-            Axis::Parent => "parent",
-            Axis::Ancestor => "ancestor",
-            Axis::AncestorOrSelf => "ancestor-or-self",
-            Axis::Following => "following",
-            Axis::FollowingSibling => "following-sibling",
-            Axis::Preceding => "preceding",
-            Axis::PrecedingSibling => "preceding-sibling",
-            Axis::Oneself => "self",
-            Axis::Attribute => "attribute",
-            Axis::Namespace => "namespace",
-        }
-    }
-
     /// A reverse axis numbers its nodes nearest-first, so `ancestor::*[1]` is
     /// the parent and `preceding-sibling::*[1]` the sibling just before.
     fn is_reverse(self) -> bool {
@@ -706,6 +945,9 @@ enum NodeTest {
     },
     Node,
     Text,
+    Comment,
+    /// `processing-instruction()`, or with a literal, only that target.
+    ProcessingInstruction(Option<String>),
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,15 +1628,24 @@ impl Parser {
                 if is_node_type_name(&n) && matches!(self.peek_at(1), Tok::LParen) {
                     self.bump();
                     self.expect(&Tok::LParen)?;
-                    self.expect(&Tok::RParen)?;
-                    return match n.as_str() {
-                        "text" => Ok(NodeTest::Text),
-                        "node" => Ok(NodeTest::Node),
-                        other => Err(CfmlError::runtime(format!(
-                            "XmlSearch: unsupported XPath node type '{}()'",
-                            other
-                        ))),
+                    let test = match n.as_str() {
+                        "text" => NodeTest::Text,
+                        "node" => NodeTest::Node,
+                        "comment" => NodeTest::Comment,
+                        _ => {
+                            // processing-instruction( Literal? )
+                            let target = match self.peek().clone() {
+                                Tok::String(t) => {
+                                    self.bump();
+                                    Some(t)
+                                }
+                                _ => None,
+                            };
+                            NodeTest::ProcessingInstruction(target)
+                        }
                     };
+                    self.expect(&Tok::RParen)?;
+                    return Ok(test);
                 }
                 self.bump();
                 parse_name_test_str(&n)
@@ -1781,13 +2032,56 @@ fn eval_path_from(
     Ok(XPathValue::Nodes(nodes))
 }
 
+/// Can `expr`, evaluated against an element, select or test anything outside
+/// that element's subtree? Then `XmlSearch` builds the element's document.
+/// Errs towards yes: a wrong yes costs a search of the live documents, a wrong
+/// no a wrong answer.
+fn expr_looks_outside(expr: &Expr) -> bool {
+    match expr {
+        Expr::Or(a, b)
+        | Expr::And(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Ne(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Ge(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Mod(a, b)
+        | Expr::Union(a, b) => expr_looks_outside(a) || expr_looks_outside(b),
+        Expr::Neg(a) => expr_looks_outside(a),
+        Expr::Path(p) => path_looks_outside(p),
+        Expr::PathFrom(f, p) => expr_looks_outside(f) || path_looks_outside(p),
+        Expr::Filter(f, preds) => expr_looks_outside(f) || preds.iter().any(expr_looks_outside),
+        Expr::Function(_, args) => args.iter().any(expr_looks_outside),
+        Expr::Literal(_) | Expr::Number(_) => false,
+    }
+}
+
+fn path_looks_outside(path: &PathExpr) -> bool {
+    path.absolute
+        || path.steps.iter().any(|step| {
+            !matches!(
+                step.axis,
+                Axis::Child
+                    | Axis::Descendant
+                    | Axis::DescendantOrSelf
+                    | Axis::Oneself
+                    | Axis::Attribute
+            ) || step.predicates.iter().any(expr_looks_outside)
+        })
+}
+
 fn find_document(dom: &Dom, idx: usize) -> usize {
     let mut cur = idx;
     loop {
-        if dom.nodes[cur].kind == NodeKind::Document {
+        if dom.n(cur).kind == NodeKind::Document {
             return cur;
         }
-        match dom.nodes[cur].parent {
+        match dom.full(cur).parent {
             Some(p) => cur = p,
             None => return cur,
         }
@@ -1804,11 +2098,10 @@ fn eval_step(
     // node-set — then union the survivors (document order, unique).
     let mut results = Vec::new();
     for &ctx_node in context_nodes {
-        refuse_axis_above_detached_root(ctx.dom, step.axis, ctx_node)?;
         let mut axis_nodes = Vec::new();
         match step.axis {
             Axis::Child => {
-                axis_nodes.extend_from_slice(&ctx.dom.nodes[ctx_node].children);
+                axis_nodes.extend_from_slice(&ctx.dom.full(ctx_node).children);
             }
             Axis::Descendant => {
                 collect_descendants(ctx.dom, ctx_node, &mut axis_nodes);
@@ -1817,7 +2110,7 @@ fn eval_step(
                 collect_descendant_or_self(ctx.dom, ctx_node, &mut axis_nodes);
             }
             Axis::Parent => {
-                if let Some(p) = ctx.dom.nodes[ctx_node].parent {
+                if let Some(p) = ctx.dom.full(ctx_node).parent {
                     axis_nodes.push(p);
                 }
             }
@@ -1846,7 +2139,7 @@ fn eval_step(
                 axis_nodes.push(ctx_node);
             }
             Axis::Attribute => {
-                axis_nodes.extend_from_slice(&ctx.dom.nodes[ctx_node].attributes);
+                axis_nodes.extend_from_slice(&ctx.dom.full(ctx_node).attributes);
             }
             Axis::Namespace => {
                 collect_in_scope_namespaces(ctx.dom, ctx_node, &mut axis_nodes);
@@ -1873,58 +2166,21 @@ fn eval_step(
     Ok(results)
 }
 
-/// An axis whose answer depends on what lies above the element `XmlSearch` was
-/// given cannot be answered, because that element does not know its parent.
-/// Refuse it: the part of the answer that is visible would look complete.
-fn refuse_axis_above_detached_root(
-    dom: &Dom,
-    axis: Axis,
-    ctx_node: usize,
-) -> Result<(), CfmlError> {
-    let Some(root) = dom.detached_root() else {
-        return Ok(());
-    };
-    let leaves_the_tree = match axis {
-        // Every node in the tree has the unseen ancestors above it, and its
-        // `following` / `preceding` sets continue outside the tree.
-        Axis::Ancestor | Axis::AncestorOrSelf | Axis::Following | Axis::Preceding => true,
-        // Only elements have namespace nodes, some inherited from above.
-        Axis::Namespace => dom.nodes[ctx_node].kind == NodeKind::Element,
-        // Siblings below the top element are all in the tree.
-        Axis::FollowingSibling | Axis::PrecedingSibling => ctx_node == root,
-        Axis::Child
-        | Axis::Descendant
-        | Axis::DescendantOrSelf
-        | Axis::Parent
-        | Axis::Oneself
-        | Axis::Attribute => false,
-    };
-    if leaves_the_tree {
-        return Err(CfmlError::runtime(format!(
-            "XmlSearch: the '{}' axis reaches above the XML element passed as the first \
-             argument, and an XML element does not record its parent. Search the XML \
-             document instead.",
-            axis.name()
-        )));
-    }
-    Ok(())
-}
-
 fn collect_ancestors(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
-    let mut cur = dom.nodes[idx].parent;
+    let mut cur = dom.full(idx).parent;
     while let Some(p) = cur {
         out.push(p);
-        cur = dom.nodes[p].parent;
+        cur = dom.full(p).parent;
     }
 }
 
 /// The children of `idx`'s parent before and after it. Both are empty for a
 /// node that is not a child: an attribute, a namespace node or the top node.
 fn siblings_around(dom: &Dom, idx: usize) -> (&[usize], &[usize]) {
-    let Some(parent) = dom.nodes[idx].parent else {
+    let Some(parent) = dom.full(idx).parent else {
         return (&[], &[]);
     };
-    let siblings = &dom.nodes[parent].children;
+    let siblings = &dom.full(parent).children;
     match siblings.iter().position(|&c| c == idx) {
         Some(pos) => (&siblings[..pos], &siblings[pos + 1..]),
         None => (&[], &[]),
@@ -1934,7 +2190,7 @@ fn siblings_around(dom: &Dom, idx: usize) -> (&[usize], &[usize]) {
 /// Is `idx` owned by an element without being one of its children?
 fn is_attribute_like(dom: &Dom, idx: usize) -> bool {
     matches!(
-        dom.nodes[idx].kind,
+        dom.n(idx).kind,
         NodeKind::Attribute | NodeKind::Namespace
     )
 }
@@ -1945,10 +2201,10 @@ fn is_attribute_like(dom: &Dom, idx: usize) -> bool {
 fn collect_following(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
     let mut cur = idx;
     if is_attribute_like(dom, idx) {
-        let Some(owner) = dom.nodes[idx].parent else {
+        let Some(owner) = dom.full(idx).parent else {
             return;
         };
-        for &c in &dom.nodes[owner].children {
+        for &c in &dom.full(owner).children {
             collect_descendant_or_self(dom, c, out);
         }
         cur = owner;
@@ -1958,7 +2214,7 @@ fn collect_following(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
         for &s in after {
             collect_descendant_or_self(dom, s, out);
         }
-        match dom.nodes[cur].parent {
+        match dom.full(cur).parent {
             Some(p) => cur = p,
             None => break,
         }
@@ -1967,21 +2223,32 @@ fn collect_following(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
 
 /// Everything before `idx` in document order that is not one of its ancestors;
 /// attribute and namespace nodes are never on this axis.
+///
+/// Lucee quirk, kept: the document's own children — the root element and any
+/// comment or processing instruction outside it — are never on this axis, so
+/// `/r/preceding::node()` is empty even after a leading comment. (`following`
+/// does reach them.)
 fn collect_preceding(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
     let mut cur = idx;
     if is_attribute_like(dom, idx) {
         // Nothing inside the owning element comes before its attributes.
-        let Some(owner) = dom.nodes[idx].parent else {
+        let Some(owner) = dom.full(idx).parent else {
             return;
         };
         cur = owner;
     }
     loop {
+        let parent_is_document = dom.full(cur)
+            .parent
+            .is_some_and(|p| dom.n(p).kind == NodeKind::Document);
+        if parent_is_document {
+            break;
+        }
         let (before, _) = siblings_around(dom, cur);
         for &s in before {
             collect_descendant_or_self(dom, s, out);
         }
-        match dom.nodes[cur].parent {
+        match dom.full(cur).parent {
             Some(p) => cur = p,
             None => break,
         }
@@ -1993,35 +2260,44 @@ fn collect_preceding(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
 /// As on Lucee, an `xmlns=""` that undeclares the default namespace is itself
 /// in the set, in place of the declaration it hides.
 fn collect_in_scope_namespaces(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
-    if dom.nodes[idx].kind != NodeKind::Element {
+    if dom.n(idx).kind != NodeKind::Element {
         return;
     }
     let first = out.len();
     let mut cur = Some(idx);
     while let Some(elem) = cur {
-        for &decl in &dom.nodes[elem].ns_decls {
-            let prefix = &dom.nodes[decl].local_name;
+        for &decl in &dom.full(elem).ns_decls {
+            let prefix = &dom.n(decl).local_name;
             if !out[first..]
                 .iter()
-                .any(|&seen| dom.nodes[seen].local_name == *prefix)
+                .any(|&seen| dom.n(seen).local_name == *prefix)
             {
                 out.push(decl);
             }
         }
-        cur = dom.nodes[elem].parent;
+        cur = dom.full(elem).parent;
     }
     if let Some(xml) = dom.xml_ns {
         if !out[first..]
             .iter()
-            .any(|&seen| dom.nodes[seen].local_name == "xml")
+            .any(|&seen| dom.n(seen).local_name == "xml")
         {
             out.push(xml);
         }
     }
 }
 
+/// Text, comment and document nodes have no name: `name()` and `local-name()`
+/// of one are empty.
+fn has_expanded_name(dom: &Dom, idx: usize) -> bool {
+    !matches!(
+        dom.n(idx).kind,
+        NodeKind::Text | NodeKind::Comment | NodeKind::Document
+    )
+}
+
 fn collect_descendants(dom: &Dom, idx: usize, out: &mut Vec<usize>) {
-    for &c in &dom.nodes[idx].children {
+    for &c in &dom.full(idx).children {
         out.push(c);
         collect_descendants(dom, c, out);
     }
@@ -2038,10 +2314,15 @@ fn node_test_matches(
     test: &NodeTest,
     principal: NodeKind,
 ) -> bool {
-    let node = &ctx.dom.nodes[idx];
+    let node = &ctx.dom.named(idx);
     match test {
         NodeTest::Node => true,
         NodeTest::Text => node.kind == NodeKind::Text,
+        NodeTest::Comment => node.kind == NodeKind::Comment,
+        NodeTest::ProcessingInstruction(target) => {
+            node.kind == NodeKind::ProcessingInstruction
+                && target.as_ref().is_none_or(|t| node.local_name == *t)
+        }
         NodeTest::Wildcard => node.kind == principal,
         NodeTest::PrefixWildcard { prefix } => {
             // A namespace node's name is the prefix it binds and has no
@@ -2139,15 +2420,16 @@ fn eval_function(
         "local-name" => {
             let idx = node_arg_or_context(name, args, context_nodes, ctx, ctx_node)?;
             Ok(XPathValue::String(
-                idx.map(|i| ctx.dom.nodes[i].local_name.clone())
+                idx.filter(|&i| has_expanded_name(ctx.dom, i))
+                    .map(|i| ctx.dom.named(i).local_name.clone())
                     .unwrap_or_default(),
             ))
         }
         "name" => {
             let idx = node_arg_or_context(name, args, context_nodes, ctx, ctx_node)?;
             Ok(XPathValue::String(
-                idx.map(|i| {
-                    let node = &ctx.dom.nodes[i];
+                idx.filter(|&i| has_expanded_name(ctx.dom, i)).map(|i| {
+                    let node = &ctx.dom.named(i);
                     // A namespace node is named by the prefix it binds; its
                     // qname is the `xmlns:` attribute it is returned as.
                     match node.kind {
@@ -2161,7 +2443,7 @@ fn eval_function(
         "namespace-uri" => {
             let idx = node_arg_or_context(name, args, context_nodes, ctx, ctx_node)?;
             Ok(XPathValue::String(
-                idx.map(|i| ctx.dom.nodes[i].namespace_uri.clone())
+                idx.map(|i| ctx.dom.named(i).namespace_uri.clone())
                     .unwrap_or_default(),
             ))
         }
@@ -2500,22 +2782,28 @@ mod tests {
     }
 
     #[test]
-    fn axes_above_a_passed_in_element_are_refused() {
+    fn a_passed_in_element_is_searched_in_its_document() {
         let d = ooxml_doc();
-        let body = match xml_search(&d, "//w:body").unwrap() {
+        // Straight from the structs: searching the document would register it.
+        let child = |v: &CfmlValue, key: &str| match v {
+            CfmlValue::Struct(s) => s.get(key).unwrap(),
+            other => panic!("expected struct, got {:?}", other),
+        };
+        let body = match child(&child(&d, "xmlRoot"), "xmlChildren") {
             CfmlValue::Array(a) => a.iter().next().unwrap(),
             other => panic!("expected array, got {:?}", other),
         };
-        for xpath in [
-            "w:p/ancestor::*",
-            "w:p/following::*",
-            "w:p/preceding::*",
-            "following-sibling::*",
-            "namespace::*",
-        ] {
-            let msg = format!("{}", xml_search(&body, xpath).unwrap_err());
-            assert!(msg.contains("does not record its parent"), "{}: {}", xpath, msg);
+        // Not yet registered: the element is the top of its own tree.
+        assert_eq!(array_len(&xml_search(&body, "..").unwrap()), 0);
+        // Registered, as xmlParse and xmlNew do: the whole document is visible.
+        if let CfmlValue::Struct(s) = &d {
+            xml_dom::register_document(s);
         }
+        assert_eq!(names(&xml_search(&body, "..").unwrap()), ["w:document"]);
+        assert_eq!(array_len(&xml_search(&body, "ancestor::node()").unwrap()), 2);
+        assert_eq!(array_len(&xml_search(&body, "/w:document/w:body").unwrap()), 1);
+        // A relative path needs no lookup and stays inside.
+        assert_eq!(array_len(&xml_search(&body, "w:p").unwrap()), 2);
         // Siblings below the passed-in element are all visible.
         assert_eq!(
             array_len(&xml_search(&body, "w:p[2]/preceding-sibling::*").unwrap()),

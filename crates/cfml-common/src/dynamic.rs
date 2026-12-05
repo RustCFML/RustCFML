@@ -965,11 +965,12 @@ fn is_xml_backing(s: &CfmlStruct) -> bool {
 /// XML comparison works. Attribute order is the DOM's insertion order (= source
 /// order from the parser), matching Lucee and keeping equal docs byte-identical.
 pub fn xml_backing_to_markup(s: &CfmlStruct) -> String {
-    // Document node → XML declaration (with `standalone`) + the root element.
-    if let Some(CfmlValue::Struct(root)) = s.get_ci("xmlRoot") {
+    // Document node → XML declaration (with `standalone`), then the root
+    // element with the comments and processing instructions around it.
+    if s.contains_key_ci("xmlRoot") {
         let mut out =
             String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>");
-        xml_serialize_node(&root, &mut out);
+        xml_serialize_children(s, &mut out);
         return out;
     }
     // A document marker with no root element yet (`xmlNew()`): declaration only.
@@ -983,45 +984,88 @@ pub fn xml_backing_to_markup(s: &CfmlStruct) -> String {
 }
 
 fn xml_serialize_node(s: &CfmlStruct, out: &mut String) {
-    let name = s.get_ci("xmlName").map(|v| v.as_string()).unwrap_or_default();
+    let (name, attrs) = s.with_read(|m| {
+        let name = match m.get("xmlName") {
+            Some(CfmlValue::String(n)) => n.clone(),
+            Some(other) => Arc::new(other.as_string()),
+            None => Arc::new(String::new()),
+        };
+        let attrs = match m.get("xmlAttributes") {
+            Some(CfmlValue::Struct(a)) => Some(a.clone()),
+            _ => None,
+        };
+        (name, attrs)
+    });
     if name.is_empty() {
         return;
     }
     out.push('<');
     out.push_str(&name);
-    if let Some(CfmlValue::Struct(attrs)) = s.get_ci("xmlAttributes") {
-        for (k, v) in attrs.iter() {
-            out.push(' ');
-            out.push_str(&k);
-            out.push_str("=\"");
-            xml_escape_into(&v.as_string(), true, out);
-            out.push('"');
-        }
+    if let Some(attrs) = attrs {
+        attrs.with_read(|m| {
+            for (k, v) in m.iter() {
+                out.push(' ');
+                out.push_str(k.as_str());
+                out.push_str("=\"");
+                match v {
+                    CfmlValue::String(sv) => xml_escape_into(sv, true, out),
+                    other => xml_escape_into(&other.as_string(), true, out),
+                }
+                out.push('"');
+            }
+        });
     }
-    let text = s.get_ci("xmlText").map(|v| v.as_string()).unwrap_or_default();
-    let children = match s.get_ci("xmlChildren") {
-        Some(CfmlValue::Array(a)) => Some(a),
-        _ => None,
-    };
-    let no_children = children.as_ref().map(|a| a.is_empty()).unwrap_or(true);
-    if text.is_empty() && no_children {
+    let mark = out.len();
+    out.push('>');
+    xml_serialize_children(s, out);
+    if out.len() == mark + 1 {
+        // Nothing inside: the empty-element form.
+        out.truncate(mark);
         out.push_str("/>");
         return;
-    }
-    out.push('>');
-    if !text.is_empty() {
-        xml_escape_into(&text, false, out);
-    }
-    if let Some(children) = children {
-        for child in children.iter() {
-            if let CfmlValue::Struct(cs) = child {
-                xml_serialize_node(&cs, out);
-            }
-        }
     }
     out.push_str("</");
     out.push_str(&name);
     out.push('>');
+}
+
+/// The children of an element or document, in document order (see
+/// [`crate::xml_dom::ordered_children`]).
+fn xml_serialize_children(s: &CfmlStruct, out: &mut String) {
+    use crate::xml_dom::{self, LeafKind, XmlChild};
+    for child in xml_dom::ordered_children(s) {
+        match child {
+            XmlChild::Element(e) => xml_serialize_node(&e, out),
+            XmlChild::Text(t) => xml_escape_into(&t, false, out),
+            XmlChild::Leaf {
+                kind,
+                value,
+                target,
+                ..
+            } => match kind {
+                LeafKind::Text => xml_escape_into(&value, false, out),
+                LeafKind::CData => {
+                    out.push_str("<![CDATA[");
+                    out.push_str(&value);
+                    out.push_str("]]>");
+                }
+                LeafKind::Comment => {
+                    out.push_str("<!--");
+                    out.push_str(&value);
+                    out.push_str("-->");
+                }
+                LeafKind::ProcessingInstruction => {
+                    out.push_str("<?");
+                    out.push_str(target.as_deref().map(String::as_str).unwrap_or_default());
+                    if !value.is_empty() {
+                        out.push(' ');
+                        out.push_str(&value);
+                    }
+                    out.push_str("?>");
+                }
+            },
+        }
+    }
 }
 
 /// Entity-escape XML character data (`&`, `<`, `>`) — plus `"` when `in_attr`.
@@ -1239,6 +1283,9 @@ impl CfmlValue {
 #[derive(Clone)]
 pub struct CfmlStruct(Arc<PlRwLock<StructInner>>);
 
+/// A non-owning handle to a struct, from [`CfmlStruct::weak_backing`].
+pub type WeakStruct = std::sync::Weak<PlRwLock<StructInner>>;
+
 impl CfmlStruct {
     #[inline]
     #[cfg_attr(feature = "alloc-sizing", track_caller)]
@@ -1395,6 +1442,13 @@ impl CfmlStruct {
     #[inline]
     pub fn weak_backing(&self) -> std::sync::Weak<PlRwLock<StructInner>> {
         Arc::downgrade(&self.0)
+    }
+
+    /// The struct behind a handle from [`Self::weak_backing`], if it is still
+    /// alive.
+    #[inline]
+    pub fn from_weak_backing(weak: &std::sync::Weak<PlRwLock<StructInner>>) -> Option<Self> {
+        weak.upgrade().map(CfmlStruct)
     }
 
     /// Stable identity of the shared backing store, for cycle detection in

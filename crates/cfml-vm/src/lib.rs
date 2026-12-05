@@ -574,7 +574,9 @@ pub(crate) fn xml_group_first(arr: &cfml_common::dynamic::CfmlArray) -> Option<C
     let first = arr.get(0)?;
     match &first {
         CfmlValue::Struct(s)
-            if s.contains_key("xmlName") && s.contains_key("xmlChildren") =>
+            if s.contains_key("xmlName")
+                && s.contains_key("xmlChildren")
+                && !s.contains_key("__xmlDoc") =>
         {
             Some(first)
         }

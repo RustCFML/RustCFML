@@ -8625,7 +8625,16 @@ fn fn_duplicate(args: Vec<CfmlValue>) -> CfmlResult {
         return Ok(CfmlValue::Null);
     };
     let deep = args.get(1).map(|f| f.is_true()).unwrap_or(true);
-    Ok(if deep { v.deep_copy_checked()? } else { v.shallow_copy() })
+    let copy = if deep { v.deep_copy_checked()? } else { v.shallow_copy() };
+    // A copied XML document is a document of its own: register it, so an
+    // XPath search from one of its elements can find it (see `xml_dom`).
+    #[cfg(feature = "xml")]
+    if let CfmlValue::Struct(s) = &copy {
+        if s.contains_key_ci("xmlRoot") || s.contains_key_ci("__xmlDoc") {
+            cfml_common::xml_dom::register_document(s);
+        }
+    }
+    Ok(copy)
 }
 
 fn fn_sleep(args: Vec<CfmlValue>) -> CfmlResult {
@@ -19246,6 +19255,18 @@ fn fn_get_time_zone(_args: Vec<CfmlValue>) -> CfmlResult {
 
 // ==== XML FUNCTIONS ====
 
+/// The keys of an XML node struct that hold its own data; a child element of
+/// the same name must not overwrite one.
+#[cfg(feature = "xml")]
+fn is_reserved_xml_key(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "xmlname" | "xmltype" | "xmltext" | "xmlchildren" | "xmlattributes"
+            | "xmlcomment" | "xmlnsprefix" | "xmlnsuri" | "xmlparent" | "xmlroot"
+            | "xmlcdata" | "xmlvalue" | "xmlnodes"
+    )
+}
+
 /// CFML XML objects expose each distinct child-element tag name as a struct key
 /// whose value is an array of the matching child elements (e.g. `node.fieldset`
 /// returns an array of `<fieldset>` children, and `StructKeyExists(node,"fieldset")`
@@ -19270,13 +19291,7 @@ fn xml_inject_named_children(element: &mut ValueMap) {
     }
     for (name, vals) in groups {
         // Never shadow the reserved XML-node keys.
-        let lname = name.to_ascii_lowercase();
-        if matches!(
-            lname.as_str(),
-            "xmlname" | "xmltype" | "xmltext" | "xmlchildren" | "xmlattributes"
-                | "xmlcomment" | "xmlnsprefix" | "xmlnsuri" | "xmlparent" | "xmlroot"
-                | "xmlcdata" | "xmlvalue"
-        ) {
+        if is_reserved_xml_key(&name) {
             continue;
         }
         element.insert(name, CfmlValue::array(vals));
@@ -19292,13 +19307,44 @@ pub const XML_MAX_DEPTH: usize = 1024;
 #[cfg(feature = "xml")]
 fn fn_xml_parse(args: Vec<CfmlValue>) -> CfmlResult {
     use quick_xml::Reader;
-    use quick_xml::events::Event;
+    use quick_xml::events::{BytesStart, Event};
 
     let xml_str = get_str(&args, 0);
     let mut reader = Reader::from_str(&xml_str);
 
-    let mut stack: Vec<ValueMap> = Vec::new();
-    let mut root: Option<ValueMap> = None;
+    let mut stack: Vec<XmlParseFrame> = Vec::new();
+    let mut root: Option<CfmlValue> = None;
+    // Comments and processing instructions outside the root element, with the
+    // root in its place once it is complete: the document's `xmlNodes`.
+    let mut doc_nodes: Vec<CfmlValue> = Vec::new();
+
+    let parse_err = |err: &dyn std::fmt::Display| CfmlError::runtime(format!("XML parse error: {}", err));
+
+    let keys = &*XML_PARSE_KEYS;
+    let new_element = |e: &BytesStart| -> Result<ValueMap, CfmlError> {
+        let mut element = ValueMap::with_capacity(8);
+        let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+        element.insert(&keys.name, CfmlValue::string(tag_name));
+        element.insert(&keys.ty, keys.element.clone());
+        // Placeholders, filled in when the element closes, so the keys keep
+        // the order they always had.
+        element.insert(&keys.text, keys.empty.clone());
+        element.insert(&keys.children, keys.empty.clone());
+
+        let mut attrs = ValueMap::default();
+        for attr in e.attributes().flatten() {
+            let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
+            // Entity and character references are decoded, as in
+            // element text (`t="a &amp; b"` reads `a & b`) (GH #519).
+            let val = attr
+                .unescape_value()
+                .map(|v| v.into_owned())
+                .map_err(|err| CfmlError::runtime(format!("XML parse error: {}", err)))?;
+            attrs.insert(key, CfmlValue::string(val));
+        }
+        element.insert(&keys.attributes, CfmlValue::strukt(attrs));
+        Ok(element)
+    };
 
     loop {
         match reader.read_event() {
@@ -19314,67 +19360,28 @@ fn fn_xml_parse(args: Vec<CfmlValue>) -> CfmlResult {
                         String::from_utf8_lossy(e.name().as_ref())
                     )));
                 }
-                let mut element = ValueMap::default();
-                let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                element.insert("xmlName".to_string(), CfmlValue::string(tag_name));
-                element.insert("xmlType".to_string(), CfmlValue::string("ELEMENT".to_string()));
-                element.insert("xmlText".to_string(), CfmlValue::string(String::new()));
-                element.insert("xmlChildren".to_string(), CfmlValue::array(Vec::new()));
-
-                let mut attrs = ValueMap::default();
-                for attr in e.attributes().flatten() {
-                    let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    // Entity and character references are decoded, as in
-                    // element text (`t="a &amp; b"` reads `a & b`) (GH #519).
-                    let val = attr
-                        .unescape_value()
-                        .map(|v| v.into_owned())
-                        .map_err(|err| CfmlError::runtime(format!("XML parse error: {}", err)))?;
-                    attrs.insert(key, CfmlValue::string(val));
-                }
-                element.insert("xmlAttributes".to_string(), CfmlValue::strukt(attrs));
-
-                stack.push(element);
+                stack.push(XmlParseFrame::new(new_element(e)?));
             }
             Ok(Event::End(_)) => {
-                if let Some(mut completed) = stack.pop() {
-                    xml_inject_named_children(&mut completed);
-                    if let Some(parent) = stack.last_mut() {
-                        if let Some(children) = parent.get_mut("xmlChildren").and_then(|v| v.as_cfml_array()) {
-                            children.push(CfmlValue::strukt(completed));
+                if let Some(frame) = stack.pop() {
+                    let completed = frame.finish();
+                    match stack.last_mut() {
+                        Some(parent) => parent.push_element(completed),
+                        None => {
+                            doc_nodes.push(completed.clone());
+                            root = Some(completed);
                         }
-                    } else {
-                        root = Some(completed);
                     }
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                let mut element = ValueMap::default();
-                let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                element.insert("xmlName".to_string(), CfmlValue::string(tag_name));
-                element.insert("xmlType".to_string(), CfmlValue::string("ELEMENT".to_string()));
-                element.insert("xmlText".to_string(), CfmlValue::string(String::new()));
-                element.insert("xmlChildren".to_string(), CfmlValue::array(Vec::new()));
-
-                let mut attrs = ValueMap::default();
-                for attr in e.attributes().flatten() {
-                    let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    // Entity and character references are decoded, as in
-                    // element text (`t="a &amp; b"` reads `a & b`) (GH #519).
-                    let val = attr
-                        .unescape_value()
-                        .map(|v| v.into_owned())
-                        .map_err(|err| CfmlError::runtime(format!("XML parse error: {}", err)))?;
-                    attrs.insert(key, CfmlValue::string(val));
-                }
-                element.insert("xmlAttributes".to_string(), CfmlValue::strukt(attrs));
-
-                if let Some(parent) = stack.last_mut() {
-                    if let Some(children) = parent.get_mut("xmlChildren").and_then(|v| v.as_cfml_array()) {
-                        children.push(CfmlValue::strukt(element));
+                let completed = XmlParseFrame::new(new_element(e)?).finish();
+                match stack.last_mut() {
+                    Some(parent) => parent.push_element(completed),
+                    None => {
+                        doc_nodes.push(completed.clone());
+                        root = Some(completed);
                     }
-                } else {
-                    root = Some(element);
                 }
             }
             Ok(Event::Text(ref e)) => {
@@ -19382,30 +19389,36 @@ fn fn_xml_parse(args: Vec<CfmlValue>) -> CfmlResult {
                 let text = e.xml10_content()
                     .map(|cow| cow.into_owned())
                     .unwrap_or_else(|_| String::new());
-                // Don't trim here - preserve internal whitespace. Only check if non-empty.
-                if !text.is_empty() {
-                    if let Some(current) = stack.last_mut() {
-                        if let Some(CfmlValue::String(ref mut s)) = current.get_mut("xmlText") {
-                            let inner = std::sync::Arc::make_mut(s);
-                            inner.push_str(&text);
-                        }
-                    }
+                // Don't trim here - preserve internal whitespace. Only check if
+                // non-empty. Outside the root element only whitespace can occur,
+                // and it is not a node.
+                if let Some(current) = stack.last_mut() {
+                    current.push_text(&text);
                 }
             }
             Ok(Event::CData(ref e)) => {
                 // A CDATA section is character data, verbatim: it is part of
-                // the element's text, with no entity decoding to do.
-                let text = e
-                    .decode()
-                    .map(|cow| cow.into_owned())
-                    .map_err(|err| CfmlError::runtime(format!("XML parse error: {}", err)))?;
-                if !text.is_empty() {
-                    if let Some(current) = stack.last_mut() {
-                        if let Some(CfmlValue::String(ref mut s)) = current.get_mut("xmlText") {
-                            let inner = std::sync::Arc::make_mut(s);
-                            inner.push_str(&text);
-                        }
-                    }
+                // the element's text, with no entity decoding to do. It is a
+                // node of its own in `xmlNodes`, as on Lucee.
+                let text = e.decode().map(|cow| cow.into_owned()).map_err(|err| parse_err(&err))?;
+                if let Some(current) = stack.last_mut() {
+                    current.push_cdata(text);
+                }
+            }
+            Ok(Event::Comment(ref e)) => {
+                let text = e.decode().map(|cow| cow.into_owned()).map_err(|err| parse_err(&err))?;
+                match stack.last_mut() {
+                    Some(current) => current.push_comment(text),
+                    None => doc_nodes.push(xml_leaf_node("#comment", "COMMENT", text, false)),
+                }
+            }
+            Ok(Event::PI(ref e)) => {
+                let target = String::from_utf8_lossy(e.target()).to_string();
+                let data = String::from_utf8_lossy(e.content()).trim_start().to_string();
+                let node = xml_leaf_node(&target, "PROCESSING_INSTRUCTION", data, false);
+                match stack.last_mut() {
+                    Some(current) => current.nodes.push(XmlPending::Done(node)),
+                    None => doc_nodes.push(node),
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
@@ -19436,14 +19449,10 @@ fn fn_xml_parse(args: Vec<CfmlValue>) -> CfmlResult {
                     "apos" => "'",
                     _ => &entity_name, // Unknown entity, keep as is
                 };
-                
-                if !resolved.is_empty() {
-                    if let Some(current) = stack.last_mut() {
-                        if let Some(CfmlValue::String(ref mut s)) = current.get_mut("xmlText") {
-                            let inner = std::sync::Arc::make_mut(s);
-                            inner.push_str(resolved);
-                        }
-                    }
+
+                // Part of the surrounding text node, not a node of its own.
+                if let Some(current) = stack.last_mut() {
+                    current.push_text(resolved);
                 }
             }
             Ok(Event::Eof) => break,
@@ -19453,23 +19462,169 @@ fn fn_xml_parse(args: Vec<CfmlValue>) -> CfmlResult {
     }
 
     match root {
-        Some(root_element) => {
+        Some(root_val) => {
             let mut doc = ValueMap::default();
             // On the document node, the root element is reachable by its tag name
             // as a single element (e.g. `xmlDoc.form`), not wrapped in an array.
-            let root_name = root_element.get("xmlName").map(|v| v.as_string());
-            let root_val = CfmlValue::strukt(root_element);
+            let root_name = match &root_val {
+                CfmlValue::Struct(r) => r.get("xmlName").map(|v| v.as_string()),
+                _ => None,
+            };
             doc.insert("xmlRoot".to_string(), root_val.clone());
+            doc.insert("xmlName".to_string(), CfmlValue::string("#document".to_string()));
+            doc.insert("xmlValue".to_string(), CfmlValue::string(String::new()));
             doc.insert("xmlType".to_string(), CfmlValue::string("DOCUMENT".to_string()));
+            doc.insert("xmlNodes".to_string(), CfmlValue::array(doc_nodes));
             if let Some(name) = root_name {
-                if !name.is_empty() {
+                if !name.is_empty() && !is_reserved_xml_key(&name) {
                     doc.insert(name, root_val);
                 }
             }
-            Ok(CfmlValue::strukt(doc))
+            let doc = CfmlValue::strukt(doc);
+            if let CfmlValue::Struct(d) = &doc {
+                cfml_common::xml_dom::register_document(d);
+            }
+            Ok(doc)
         }
         None => Err(CfmlError::runtime("Empty or invalid XML document".to_string()))
     }
+}
+
+/// A child node `xmlParse` has read but not yet stored: a run of text still
+/// collecting characters and entity references, or a finished node.
+#[cfg(feature = "xml")]
+enum XmlPending {
+    Text(String),
+    Done(CfmlValue),
+}
+
+/// An element `xmlParse` has opened and not yet closed.
+#[cfg(feature = "xml")]
+struct XmlParseFrame {
+    element: ValueMap,
+    /// Every child node in document order, for `xmlNodes`.
+    nodes: Vec<XmlPending>,
+    /// Direct character data, text and CDATA alike, for `xmlText`.
+    text: String,
+    /// Direct comments, concatenated, for `xmlComment`.
+    comment: String,
+    children: Vec<CfmlValue>,
+}
+
+#[cfg(feature = "xml")]
+impl XmlParseFrame {
+    fn new(element: ValueMap) -> Self {
+        XmlParseFrame {
+            element,
+            nodes: Vec::new(),
+            text: String::new(),
+            comment: String::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.text.push_str(text);
+        match self.nodes.last_mut() {
+            Some(XmlPending::Text(run)) => run.push_str(text),
+            _ => self.nodes.push(XmlPending::Text(text.to_string())),
+        }
+    }
+
+    fn push_cdata(&mut self, text: String) {
+        self.text.push_str(&text);
+        self.nodes
+            .push(XmlPending::Done(xml_leaf_node("#cdata-section", "CDATA_SECTION", text, true)));
+    }
+
+    fn push_comment(&mut self, text: String) {
+        self.comment.push_str(&text);
+        self.nodes
+            .push(XmlPending::Done(xml_leaf_node("#comment", "COMMENT", text, false)));
+    }
+
+    fn push_element(&mut self, element: CfmlValue) {
+        self.nodes.push(XmlPending::Done(element.clone()));
+        self.children.push(element);
+    }
+
+    fn finish(self) -> CfmlValue {
+        let k = &*XML_PARSE_KEYS;
+        let mut element = self.element;
+        element.insert(&k.text, CfmlValue::string(self.text));
+        element.insert(
+            &k.comment,
+            if self.comment.is_empty() { k.empty.clone() } else { CfmlValue::string(self.comment) },
+        );
+        element.insert(&k.children, CfmlValue::array(self.children));
+        let nodes = self
+            .nodes
+            .into_iter()
+            .map(|n| match n {
+                XmlPending::Text(t) => xml_leaf_node("#text", "TEXT", t, true),
+                XmlPending::Done(v) => v,
+            })
+            .collect();
+        element.insert(&k.nodes, CfmlValue::array(nodes));
+        xml_inject_named_children(&mut element);
+        CfmlValue::strukt(element)
+    }
+}
+
+/// The keys and fixed values of the structs `xmlParse` builds, made once: a
+/// large document has hundreds of thousands of nodes, and building each key
+/// from a string costs a trip through the key interner.
+#[cfg(feature = "xml")]
+struct XmlParseKeys {
+    name: cfml_common::key::Key,
+    ty: cfml_common::key::Key,
+    value: cfml_common::key::Key,
+    text: cfml_common::key::Key,
+    children: cfml_common::key::Key,
+    attributes: cfml_common::key::Key,
+    comment: cfml_common::key::Key,
+    nodes: cfml_common::key::Key,
+    element: CfmlValue,
+    empty: CfmlValue,
+}
+
+#[cfg(feature = "xml")]
+static XML_PARSE_KEYS: std::sync::LazyLock<XmlParseKeys> = std::sync::LazyLock::new(|| {
+    use cfml_common::key::Key;
+    XmlParseKeys {
+        name: Key::new("xmlName"),
+        ty: Key::new("xmlType"),
+        value: Key::new("xmlValue"),
+        text: Key::new("xmlText"),
+        children: Key::new("xmlChildren"),
+        attributes: Key::new("xmlAttributes"),
+        comment: Key::new("xmlComment"),
+        nodes: Key::new("xmlNodes"),
+        element: CfmlValue::string("ELEMENT".to_string()),
+        empty: CfmlValue::string(String::new()),
+    }
+});
+
+/// A text, CDATA, comment or processing-instruction node, shaped as Lucee
+/// returns one from `xmlNodes` or `XmlSearch`. `text_too` repeats the value as
+/// `xmlText` (text and CDATA nodes); comments and processing instructions have
+/// an empty one.
+///
+/// Built untracked: a leaf node holds only strings, so it can never be part of
+/// a reference cycle for the collector to find.
+#[cfg(feature = "xml")]
+fn xml_leaf_node(name: &str, xml_type: &str, value: String, text_too: bool) -> CfmlValue {
+    let k = &*XML_PARSE_KEYS;
+    let value = CfmlValue::string(value);
+    let mut node = ValueMap::with_capacity(4);
+    node.insert(&k.name, CfmlValue::string(name.to_string()));
+    node.insert(&k.ty, CfmlValue::string(xml_type.to_string()));
+    node.insert(&k.text, if text_too { value.clone() } else { k.empty.clone() });
+    node.insert(&k.value, value);
+    CfmlValue::strukt_untracked(node)
 }
 
 #[cfg(feature = "xml")]
@@ -19540,13 +19695,19 @@ fn fn_xml_new(args: Vec<CfmlValue>) -> CfmlResult {
     // Matches Lucee: structKeyExists(xmlNew(), "xmlRoot") returns false.
     let mut doc = ValueMap::default();
     doc.insert("xmlComment".to_string(), CfmlValue::string(String::new()));
+    doc.insert("xmlName".to_string(), CfmlValue::string("#document".to_string()));
+    doc.insert("xmlValue".to_string(), CfmlValue::string(String::new()));
     doc.insert("__xmlDoc".to_string(), CfmlValue::Bool(true));
     let mut doc_type = ValueMap::default();
     doc_type.insert("type".to_string(), CfmlValue::string(String::new()));
     doc_type.insert("name".to_string(), CfmlValue::string(String::new()));
     doc.insert("xmlDocType".to_string(), CfmlValue::strukt(doc_type));
     doc.insert("xmlChildren".to_string(), CfmlValue::array(Vec::new()));
-    Ok(CfmlValue::strukt(doc))
+    let doc = CfmlValue::strukt(doc);
+    if let CfmlValue::Struct(d) = &doc {
+        cfml_common::xml_dom::register_document(d);
+    }
+    Ok(doc)
 }
 
 #[cfg(feature = "xml")]
@@ -19647,7 +19808,12 @@ fn fn_is_xml_doc(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_is_xml_elem(args: Vec<CfmlValue>) -> CfmlResult {
     let val = args.get(0).cloned().unwrap_or(CfmlValue::Null);
     if let CfmlValue::Struct(ref s) = val {
-        return Ok(CfmlValue::Bool(s.contains_key("xmlName") && s.contains_key("xmlChildren")));
+        // A document has `xmlName` (`#document`) and, from `xmlNew`, an
+        // `xmlChildren` too, but it is not an element.
+        let is_doc = s.contains_key("xmlRoot") || s.contains_key("__xmlDoc");
+        return Ok(CfmlValue::Bool(
+            !is_doc && s.contains_key("xmlName") && s.contains_key("xmlChildren"),
+        ));
     }
     Ok(CfmlValue::Bool(false))
 }

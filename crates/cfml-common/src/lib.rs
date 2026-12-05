@@ -35,3 +35,4 @@ pub mod text;
 pub mod vfs;
 pub mod vm;
 pub mod wildcard;
+pub mod xml_dom;
