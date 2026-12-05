@@ -2229,10 +2229,17 @@ impl CfmlCompiler {
     fn custom_tag_pair_call(expr: &Expression) -> Option<bool> {
         if let Expression::FunctionCall(call) = expr {
             if let Expression::Identifier(ident) = &*call.name {
-                if ident.name.eq_ignore_ascii_case("__cfcustomtag_start") {
+                // `__cftag_start`/`__cftag_end` bracket an extension-provided
+                // tag (GH #560). It shares the VM's custom-tag stack, so a
+                // `break` out of its body must abandon it the same way.
+                if ident.name.eq_ignore_ascii_case("__cfcustomtag_start")
+                    || ident.name.eq_ignore_ascii_case("__cftag_start")
+                {
                     return Some(true);
                 }
-                if ident.name.eq_ignore_ascii_case("__cfcustomtag_end") {
+                if ident.name.eq_ignore_ascii_case("__cfcustomtag_end")
+                    || ident.name.eq_ignore_ascii_case("__cftag_end")
+                {
                     return Some(false);
                 }
             }

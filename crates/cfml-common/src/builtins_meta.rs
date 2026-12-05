@@ -198,6 +198,7 @@ pub const VM_INTERCEPTED: &[&str] = &[
     "__cfloginuser", "__cflogout", "__cfloop_file_close", "__cfloop_file_lines",
     "__cfloop_file_next", "__cfloop_file_open", "__cfmodule", "__cfparam",
     "__cfsavecontent_end", "__cfsavecontent_start", "__cfsetting", "__cfspreadsheet",
+    "__cftag_end", "__cftag_start",
     "__cfthread_join", "__cfthread_run", "__cfthread_terminate", "__cftransaction_action",
     "__cftransaction_commit",
     "__cftransaction_end", "__cftransaction_rollback", "__cftransaction_start",

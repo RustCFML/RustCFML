@@ -352,6 +352,80 @@ pub struct ClassDecl {
     pub vtable: *const NativeClassVtable,
 }
 
+/// Whether a tag takes a body (an end tag), for [`TagDecl::body`].
+pub mod tag_body {
+    /// `<cfx …>` only; a body is refused.
+    pub const NONE: u32 = 0;
+    /// Either form.
+    pub const OPTIONAL: u32 = 1;
+    /// `<cfx …>…</cfx>` only; the bare form is refused.
+    pub const REQUIRED: u32 = 2;
+}
+
+/// One CFML tag a module provides: `<cfpdf>`, its statement form
+/// `pdf action="…";` and its block form `document format="pdf" { … }`.
+///
+/// The engine lowers every tag it does not implement itself the same way,
+/// whatever is loaded, and resolves it here at run time. The handler runs once,
+/// when the tag ENDS, with three arguments:
+///
+/// 1. `attributes` — a struct of the evaluated attributes (`attributeCollection`
+///    merged in);
+/// 2. `body` — the output the body generated, as a string, or NULL when the tag
+///    was written without one. The body's output does not reach the page; the
+///    handler decides what to do with it;
+/// 3. `children` — an array with one struct per child tag that named this tag
+///    as its `parent`, in execution order: `{ tag, attributes, body, offset,
+///    result }`, where `offset` is how many characters of this tag's body had
+///    been generated when the child started, and `result` is what the child's
+///    own handler returned.
+///
+/// The handler returns NULL, or a struct whose keys are attributes listed in
+/// `writeback`. For each one the caller wrote (`name="local.doc"`), the engine
+/// assigns the value to the variable that attribute names, in the caller's
+/// frame, exactly as built-in tags do. A key not in `writeback` is an error.
+///
+/// APPENDED to [`ModuleDecl`] — see its `tags` field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TagDecl {
+    /// The tag name without its `cf` prefix, as `pdf` for `<cfpdf>`.
+    pub name: StrRef,
+    pub handler: Option<ModuleFn>,
+    /// One of [`tag_body`].
+    pub body: u32,
+    /// For a child tag, the parent it must be nested in (no `cf` prefix), and
+    /// on whose `children` it is recorded. Empty for a top-level tag.
+    pub parent: StrRef,
+    /// The attributes that name a caller variable, comma-separated
+    /// (`"name,variable"`). Empty for none.
+    pub writeback: StrRef,
+}
+
+impl TagDecl {
+    pub const fn new(name: StrRef, handler: ModuleFn) -> TagDecl {
+        TagDecl {
+            name,
+            handler: Some(handler),
+            body: tag_body::OPTIONAL,
+            parent: StrRef::EMPTY,
+            writeback: StrRef::EMPTY,
+        }
+    }
+    pub const fn body(mut self, body: u32) -> TagDecl {
+        self.body = body;
+        self
+    }
+    pub const fn parent(mut self, parent: StrRef) -> TagDecl {
+        self.parent = parent;
+        self
+    }
+    pub const fn writeback(mut self, list: StrRef) -> TagDecl {
+        self.writeback = list;
+        self
+    }
+}
+
 /// One QoQ SQL function a module provides.
 ///
 /// **Declared but not yet accepted.** A host that cannot register these refuses
@@ -394,6 +468,10 @@ pub struct ModuleDecl {
     /// shorter struct and these two fields are then past the end of it.
     pub drivers: *const DbDriverDecl,
     pub driver_count: usize,
+    /// Tags. APPENDED after the drivers, under the same rule: a host reads
+    /// these only when `size` says the module's struct reaches them.
+    pub tags: *const TagDecl,
+    pub tag_count: usize,
 }
 
 // A ModuleDecl is built from statics in the module and only ever read by the
@@ -405,6 +483,7 @@ unsafe impl Sync for QoqFnDecl {}
 unsafe impl Sync for NativeClassVtable {}
 unsafe impl Sync for DbDriverDecl {}
 unsafe impl Sync for DbDriverVtable {}
+unsafe impl Sync for TagDecl {}
 
 /// The symbol the loader looks for.
 pub const DECL_SYMBOL: &[u8] = b"rustcfml_module_decl";
@@ -679,6 +758,30 @@ pub struct HostVtable {
         name: StrRef,
         args: ValueHandle,
     ) -> ValueHandle,
+
+    // ---- appended after tier 4: the HTTP response --------------------------
+    //
+    // Gated on [`HostVtable::has`], not on a tier: a host that predates it
+    // simply has a smaller vtable.
+
+    /// Shape the HTTP response, as `<cfheader>` and `<cfcontent>` would:
+    /// `opts` is a struct of any of
+    ///
+    /// - `status` (number) and `statusText` (string, default "OK");
+    /// - `headers`, a struct of header name to value, each added in turn;
+    /// - `type`, the response content type;
+    /// - `reset` (boolean), discarding the output generated so far;
+    /// - `body`, a string or binary that REPLACES the page output as the
+    ///   response body, as `<cfcontent variable=…>` does — and, as that tag
+    ///   does, ENDS THE REQUEST: the call stages a `<cfabort>` and returns
+    ///   non-zero, and `error_take` reports it as not catchable.
+    ///
+    /// The same validation as the tags applies (status 100–599, no CR/LF in a
+    /// header, nothing once the response has been flushed); a refusal, or a
+    /// key not listed above, stages a CFML error and returns non-zero.
+    /// Outside a web request (the CLI) the settings are kept but nothing sends
+    /// them, again as for the tags.
+    pub respond: unsafe extern "C-unwind" fn(*mut Ctx, opts: ValueHandle) -> u32,
 }
 
 impl HostVtable {
@@ -728,9 +831,11 @@ mod tests {
             "a tier-4 entry was inserted before the end of the tier-3 table"
         );
         assert_eq!(
+            offset_of!(HostVtable, respond),
             offset_of!(HostVtable, invoke_method_named) + size_of::<usize>(),
-            size_of::<HostVtable>()
+            "the response entry was inserted before the end of the tier-4 table"
         );
+        assert_eq!(offset_of!(HostVtable, respond) + size_of::<usize>(), size_of::<HostVtable>());
     }
 
     #[test]

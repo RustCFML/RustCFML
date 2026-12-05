@@ -3354,8 +3354,44 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
                     let result = format!("__cfcustomtag({}, {}, {});\n", path_expr, attrs_expr, run_end);
                     (result, tag_end - start)
                 }
+            } else if let Some(bare) = extension_tag_name(&tag_lower) {
+                // A CFML tag the engine does not implement: lowered the same way
+                // whatever is loaded, and resolved at run time against the tags
+                // `.rcx` extensions provide (GH #560). With none providing it,
+                // `__cftag_start` refuses as this lowering used to. The body is
+                // ordinary code in THIS frame, between the two calls, so its
+                // output is captured for the tag and `cfbreak`/`cfreturn`/`local`
+                // inside it behave as they do anywhere else.
+                let mut attr_parts = Vec::new();
+                for (k, v) in &attrs {
+                    attr_parts.push(format!("{}: {}", format_attr_key(k), format_attr_value(v, quoted.contains(k))));
+                }
+                let attrs_expr = format!("{{ {} }}", attr_parts.join(", "));
+                let body = if is_self_closing_tag(chars, tag_end) {
+                    None
+                } else {
+                    find_closing_tag(chars, tag_end, len, &tag_lower)
+                };
+                match body {
+                    Some(body_start) => {
+                        let body_source: String = chars[tag_end..body_start].iter().collect();
+                        let body_script = tags_to_script_inner(&body_source, imports, in_cfoutput);
+                        let close_end = find_tag_end(chars, body_start, len);
+                        (
+                            format!(
+                                "__cftag_start(\"{}\", {}, true);\n{}\n__cftag_end();\n",
+                                bare, attrs_expr, body_script
+                            ),
+                            close_end - start,
+                        )
+                    }
+                    None => (
+                        format!("__cftag_start(\"{}\", {}, false);\n__cftag_end();\n", bare, attrs_expr),
+                        tag_end - start,
+                    ),
+                }
             } else {
-                // Unknown/unsupported CFML tag — emit runtime error
+                // Not a well-formed tag name — emit runtime error
                 (
                     format!("throw(\"Tag <{}> is not implemented.\");\n", tag_name),
                     tag_end - start,
@@ -3363,6 +3399,17 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
             }
         }
     }
+}
+
+/// The bare name (`pdf` for `cfpdf`) of a tag the engine does not implement
+/// itself, if it is shaped like one: `cf` followed by letters, digits and
+/// underscores. Such a tag lowers to `__cftag_start`/`__cftag_end`.
+pub(crate) fn extension_tag_name(tag_lower: &str) -> Option<&str> {
+    let bare = tag_lower.strip_prefix("cf")?;
+    let mut chars = bare.chars();
+    let first = chars.next()?;
+    (first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(bare)
 }
 
 fn find_tag_end(chars: &[char], start: usize, len: usize) -> usize {
@@ -4058,7 +4105,14 @@ fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_name: &str) ->
             if chars.get(i + 1) == Some(&'/') {
                 // Potential closing tag
                 let remaining: String = chars[i..].iter().take(close_target.len() + 1).collect();
-                if remaining.to_lowercase().starts_with(&close_lower) {
+                // The name must END here: `</cfdocument` is a prefix of
+                // `</cfdocumentitem>`, and `</cf_box` of `</cf_boxed>`. Without
+                // this a child tag's end tag closed its parent's body.
+                let name_ends = matches!(
+                    remaining.chars().nth(close_target.chars().count()),
+                    Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('\r') | None
+                );
+                if name_ends && remaining.to_lowercase().starts_with(&close_lower) {
                     if depth == 0 {
                         return Some(i);
                     }
@@ -5857,6 +5911,36 @@ mod tests {
         assert!(format_attr_value("#a#-#b#", true).contains(" & "));
         // Trailing literal after the expression is also interpolation.
         assert!(format_attr_value("#a#x", true).contains(" & "));
+    }
+
+    #[test]
+    fn a_child_end_tag_does_not_close_a_parent_whose_name_it_extends() {
+        // `</cfdocument` is a prefix of `</cfdocumentitem>`: the parent's body
+        // must run to ITS end tag, child included.
+        let out = tags_to_script(
+            r#"<cfdocument format="pdf">A<cfdocumentitem type="header">H</cfdocumentitem>B</cfdocument>"#,
+        );
+        assert_eq!(out.matches("__cftag_start(").count(), 2, "{out}");
+        assert_eq!(out.matches("__cftag_end()").count(), 2, "{out}");
+        let item = out.find("\"documentitem\"").unwrap();
+        let b = out.find("\"B\"").unwrap();
+        let last_end = out.rfind("__cftag_end()").unwrap();
+        assert!(item < b && b < last_end, "B belongs to the document body: {out}");
+
+        // The same for custom tags: `</cf_box` is a prefix of `</cf_boxed>`.
+        let out = tags_to_script(r#"<cf_box>x<cf_boxed>y</cf_boxed>z</cf_box>"#);
+        assert_eq!(out.matches("__cfcustomtag_start(").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn an_unimplemented_tag_lowers_to_the_extension_tag_pair() {
+        let out = tags_to_script(r##"<cfpdf action="merge" name="out"><cfpdfparam source="#f#"/></cfpdf>"##);
+        assert!(out.contains(r#"__cftag_start("pdf", {"#), "{out}");
+        assert!(out.contains(r#"action: "merge""#) && out.contains(r#"name: "out""#), "{out}");
+        assert!(out.contains(r#"}, true);"#), "{out}");
+        assert_eq!(out.matches("__cftag_end()").count(), 2, "{out}");
+        assert!(out.contains(r#"__cftag_start("pdfparam", { source: f }, false);"#), "{out}");
+        assert!(!out.contains("throw("), "{out}");
     }
 
     #[test]

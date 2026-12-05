@@ -1,0 +1,241 @@
+//! Tags provided by `.rcx` extensions (GH #560).
+//!
+//! Every CFML tag the engine does not implement itself — `<cfpdf>`, its
+//! statement form `pdf action="…";`, its block form `document … { … }` — lowers
+//! the same way whatever is loaded:
+//!
+//! ```text
+//! __cftag_start( "pdf", { action: "merge", … }, true );
+//! …body…
+//! __cftag_end();
+//! ```
+//!
+//! so compiled bytecode never depends on the extension set, and the tag is
+//! resolved here at run time. With no extension providing it, `__cftag_start`
+//! refuses exactly as the old lowering did.
+//!
+//! The body runs INLINE, in the caller's frame, between the two calls — not as
+//! a closure — so `cfbreak`, `cfreturn` and `local` writes inside it mean what
+//! they mean anywhere else. The pair rides the custom-tag machinery for that:
+//! each start pushes one `custom_tag_stack` entry and one capture buffer, so
+//! the existing unwinding (`AbandonTagPairs` for break/continue, the frame-exit
+//! backstop for return/abort, the try handler's depths for a throw) already
+//! drops an abandoned extension tag correctly.
+
+use super::*;
+
+/// Names this module handles. Every one returns — there is no fall-through.
+#[inline]
+pub(crate) fn handles(name_lower: &str) -> bool {
+    matches!(name_lower, "__cftag_start" | "__cftag_end")
+}
+
+/// One extension tag between its start and end.
+#[derive(Clone)]
+pub(crate) struct ExtTagRun {
+    pub(crate) tag: foreign::ForeignTag,
+    /// Written with a body (an end tag, or a `{ … }` block).
+    has_body: bool,
+    /// `saved_output_buffers.len()` once this tag's capture buffer was pushed:
+    /// the buffer is current while the stack is exactly this deep, and sits at
+    /// this index once something nested pushes over it.
+    body_depth: usize,
+    /// For a child tag: the `custom_tag_stack` index of the parent it records
+    /// itself on, and how many characters of the parent's body had been
+    /// generated when it started.
+    parent: Option<(usize, usize)>,
+    /// Child records, in execution order.
+    children: Vec<CfmlValue>,
+}
+
+impl CfmlVirtualMachine {
+    pub(crate) fn dispatch_ext_tag(
+        &mut self,
+        name_lower: &str,
+        args: Vec<CfmlValue>,
+        parent_locals: &ValueMap,
+    ) -> CfmlResult {
+        match name_lower {
+            "__cftag_start" => self.ext_tag_start(args),
+            "__cftag_end" => self.ext_tag_end(parent_locals),
+            _ => Err(intercepts_common::unhandled()),
+        }
+    }
+
+    fn ext_tag_start(&mut self, args: Vec<CfmlValue>) -> CfmlResult {
+        let mut args = args.into_iter();
+        let name = args.next().map(|v| v.as_string().to_lowercase()).unwrap_or_default();
+        let attributes = Self::merge_attribute_collection(
+            args.next().unwrap_or_else(|| CfmlValue::strukt(ValueMap::default())),
+        );
+        let has_body = args.next().map(|v| v.is_true()).unwrap_or(false);
+
+        let Some(tag) = self.foreign_tags.get(name.as_str()).copied() else {
+            return Err(CfmlError::runtime(format!(
+                "Tag <cf{}> is not implemented, and no loaded extension provides it.",
+                name
+            )));
+        };
+        match (tag.body, has_body) {
+            (foreign::TagBody::None, true) => {
+                return Err(CfmlError::runtime(format!(
+                    "Tag <cf{}> does not take a body (provided by extension [{}]).",
+                    name, tag.module
+                )))
+            }
+            (foreign::TagBody::Required, false) => {
+                return Err(CfmlError::runtime(format!(
+                    "Tag <cf{}> requires a body: write it with an end tag </cf{}> \
+                     (provided by extension [{}]).",
+                    name, name, tag.module
+                )))
+            }
+            _ => {}
+        }
+
+        // A child records itself on the NEAREST open tag of its declared parent
+        // name — not necessarily the innermost tag, so `<cfpdfparam>` inside a
+        // `<cfif>` or a `<cf_custom>` within `<cfpdf>` still finds it.
+        let parent = match tag.parent {
+            None => None,
+            Some(parent_name) => {
+                let found = self.custom_tag_stack.iter().enumerate().rev().find_map(|(i, s)| {
+                    s.ext_tag
+                        .as_ref()
+                        .filter(|run| run.tag.name == parent_name)
+                        .map(|run| (i, run.body_depth))
+                });
+                let Some((index, parent_depth)) = found else {
+                    return Err(CfmlError::runtime(format!(
+                        "Tag <cf{}> must be nested inside <cf{}>.",
+                        name, parent_name
+                    )));
+                };
+                let parent_body: &str = if self.saved_output_buffers.len() > parent_depth {
+                    &self.saved_output_buffers[parent_depth]
+                } else {
+                    &self.output_buffer
+                };
+                Some((index, parent_body.chars().count()))
+            }
+        };
+
+        self.saved_output_buffers.push(std::mem::take(&mut self.output_buffer));
+        let body_depth = self.saved_output_buffers.len();
+        self.custom_tag_stack.push(CustomTagState {
+            template_path: String::new(),
+            attributes,
+            tag_vars: CfmlStruct::new(ValueMap::default()),
+            exit_tag: false,
+            base_tag_depth: self.base_tag_stack.len(),
+            ext_tag: Some(Box::new(ExtTagRun {
+                tag,
+                has_body,
+                body_depth,
+                parent,
+                children: Vec::new(),
+            })),
+        });
+        Ok(CfmlValue::Null)
+    }
+
+    fn ext_tag_end(&mut self, parent_locals: &ValueMap) -> CfmlResult {
+        let body = std::mem::take(&mut self.output_buffer);
+        self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
+        let state = self.custom_tag_stack.pop();
+        let Some((attributes, run)) = state.and_then(|s| s.ext_tag.map(|r| (s.attributes, r)))
+        else {
+            return Err(CfmlError::runtime(
+                "__cftag_end without a matching extension tag start".to_string(),
+            ));
+        };
+        let run = *run;
+        let tag = run.tag;
+
+        let body_value =
+            if run.has_body { CfmlValue::string(body) } else { CfmlValue::Null };
+        let result = match tag.handler {
+            Some(handler) => {
+                let _vm = foreign::VmScope::new(self, Some(parent_locals));
+                handler.call(vec![
+                    attributes.clone(),
+                    body_value.clone(),
+                    CfmlValue::array(run.children),
+                ])?
+            }
+            None => CfmlValue::Null,
+        };
+
+        // The writes the handler asked for, checked before any is applied so a
+        // refused one leaves the caller untouched.
+        let mut writes: Vec<(String, CfmlValue)> = Vec::new();
+        match &result {
+            CfmlValue::Null => {}
+            CfmlValue::Struct(out) if !tag.writeback.is_empty() => {
+                for (key, value) in out.snapshot().into_iter() {
+                    if !tag.is_writeback(&key) {
+                        return Err(CfmlError::runtime(format!(
+                            "The handler for <cf{}> (extension [{}]) returned [{}], which is \
+                             not one of its write-back attributes ({}).",
+                            tag.name,
+                            tag.module,
+                            key,
+                            tag.writeback.join(", ")
+                        )));
+                    }
+                    let target = match &attributes {
+                        CfmlValue::Struct(a) => a
+                            .snapshot()
+                            .into_iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                            .map(|(_, v)| v.as_string()),
+                        _ => None,
+                    };
+                    // Only an attribute the caller actually wrote names a
+                    // variable; a tag may report every result it has.
+                    if let Some(target) = target.filter(|t| !t.trim().is_empty()) {
+                        writes.push((target.trim().to_string(), value));
+                    }
+                }
+            }
+            _ if !tag.writeback.is_empty() => {
+                return Err(CfmlError::runtime(format!(
+                    "The handler for <cf{}> (extension [{}]) must return null or a struct \
+                     keyed by its write-back attributes ({}).",
+                    tag.name,
+                    tag.module,
+                    tag.writeback.join(", ")
+                )));
+            }
+            // A tag with nothing to write back may return anything; it is kept
+            // only as a child's `result`.
+            _ => {}
+        }
+
+        if let Some((index, offset)) = run.parent {
+            let mut record = ValueMap::default();
+            record.insert("tag".to_string(), CfmlValue::string(tag.name));
+            record.insert("attributes".to_string(), attributes);
+            record.insert("body".to_string(), body_value);
+            record.insert("offset".to_string(), CfmlValue::Int(offset as i64));
+            record.insert("result".to_string(), result);
+            match self.custom_tag_stack.get_mut(index).and_then(|s| s.ext_tag.as_mut()) {
+                Some(parent) => parent.children.push(CfmlValue::strukt(record)),
+                None => {
+                    return Err(CfmlError::runtime(format!(
+                        "Tag <cf{}> lost its parent tag before it ended.",
+                        tag.name
+                    )))
+                }
+            }
+        }
+
+        if !writes.is_empty() {
+            // Delivered into the CALLER's frame by the channel `cfquery name=`
+            // and `setVariable` use, which resolves dotted paths (`local.doc`,
+            // `variables.x`, `arguments.y`) exactly as an assignment would.
+            self.pending_result_writeback.get_or_insert_with(Vec::new).extend(writes);
+        }
+        Ok(CfmlValue::Null)
+    }
+}

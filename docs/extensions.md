@@ -695,6 +695,115 @@ A driver instance is built once and shared by every request, so it is
 scopes or call CFML, which is what you want from something a connection pool
 calls.
 
+## Tags
+
+An extension can provide CFML tags (GH #560), which is how heavy optional tag
+families such as `cfpdf`/`cfdocument`, `cfchart` or `cfldap` can live outside
+the engine binary.
+
+```rust
+module! {
+    name: "pdf",
+    version: "0.1.0",
+    tags: {
+        "pdf"          => pdf_tag      { writeback: ["name"] },
+        "pdfparam"     => pdfparam_tag { parent: "pdf", body: None },
+        "document"     => document_tag { body: Required, writeback: ["name"] },
+        "documentitem" => noop_tag     { parent: "document" },
+    },
+}
+
+fn pdf_tag<'a>(
+    ctx: &'a Ctx,
+    attributes: Value<'a>,     // the evaluated attributes, attributeCollection merged in
+    body: Option<Value<'a>>,   // what the body output, or None if it had no body
+    children: Value<'a>,       // one struct per child tag, in execution order
+) -> Result<Value<'a>> {
+    let merged = /* … */;
+    let out = ctx.strukt();
+    out.put("name", merged)?;  // assigned to the variable the caller's name= names
+    Ok(out)
+}
+```
+
+Names are declared **without** the `cf` prefix. Each tag can declare:
+
+| Option      | Meaning                                                                 |
+|-------------|-------------------------------------------------------------------------|
+| `body`      | `None`, `Optional` (the default) or `Required`. Misuse is refused with a message. |
+| `parent`    | A tag of the same extension this one must be nested in. It is recorded on that tag's `children` rather than doing anything itself. |
+| `writeback` | The attributes that name a caller variable (`name`, `variable`, `result`, …). |
+
+**Every syntax reaches the same handler.** `<cfpdf …>…</cfpdf>`, the statement
+form `pdf action="read" name="doc";`, the block form `document format="pdf" { … }`
+and the function form `cfpdf( action="merge" ) { … }` all lower to the same
+code. The engine lowers every tag it does not implement this way whether or
+not an extension is loaded, so compiled bytecode does not depend on which
+extensions are installed: install one, restart, and cached templates pick up the
+tag without a cache clear. With no extension providing a tag, it refuses as it
+always did: `Tag <cfpdf> is not implemented, and no loaded extension provides it.`
+The statement, block and function forms are recognised for the names on the
+engine's list of known unimplemented CFML tags; the `<cfX>` form works for any
+name.
+
+**The body runs inline, in the caller.** It is not a closure, so `cfbreak`,
+`cfreturn`, `local` writes and `cfcatch` inside it behave exactly as anywhere
+else. Its output is captured and handed to the handler as `body`; it does not
+reach the page unless the handler writes it (`ctx.write_output`). Leaving the
+body early (`break`, `return`, an exception) discards the capture and skips the
+handler.
+
+**Children.** A child tag is recorded on the nearest open tag of its `parent`
+name, so it may sit inside `<cfloop>`, `<cfif>` or a custom tag. Each record is
+`{ tag, attributes, body, offset, result }`: `offset` is how many characters of
+the parent's body had been output when the child started (so a
+`<cfdocumentitem type="pagebreak">` keeps its place in the HTML), and `result`
+is what the child's own handler returned. A child used outside its parent is
+refused.
+
+**Write-back.** The handler returns null, or a struct keyed by `writeback`
+attributes. For each key the caller actually wrote, the value is assigned to
+the variable that attribute names, in the caller's frame, with dotted paths
+(`local.doc`, `variables.x`, `arguments.y`) resolved as an assignment would. A
+key that is not a declared write-back attribute is an error, and so is a
+non-struct return from a tag that declares any.
+
+Two extensions declaring the same tag are **both refused** at load, before
+either library is opened. Unlike a BIF clash, which is reported and resolved by
+load order, a tag decides what a page outputs, so neither wins silently. A
+loose development library (no manifest) is not pre-checked; the last one
+registered wins.
+
+**Sending the response.** A tag that produces a file rather than page output,
+such as `<cfdocument>` with no `name`, streams it with `ctx.respond`, which does
+what `<cfheader>` and `<cfcontent variable=…>` do:
+
+```rust
+use rustcfml_module::Response;
+
+ctx.respond(
+    &Response::new()
+        .content_type( "application/pdf" )
+        .header( "Content-Disposition", "inline; filename=\"report.pdf\"" )
+        .body( &pdf_bytes ),   // replaces the page output; .text( s ) for a string
+)?;
+```
+
+`.status( 404 )` / `.status_text( 201, "Created" )` set the status and
+`.reset()` discards the output generated so far. **A body ends the request**, as
+`<cfcontent variable=…>` does on Lucee (it throws `PostContentAbort`): nothing
+after the tag runs, `onAbort` fires and `onRequestEnd` does not. `ctx.respond`
+then returns `Err`; return it with `?`. The abort cannot be taken with
+`take_error`, so an extension cannot keep the request running. The tags' checks apply (status
+100–599, no CR/LF in a header, nothing once the response is flushed), and every
+part is checked before any is applied, so a refused response changes nothing
+and raises a catchable CFML error. Any extension function may call it, not only
+a tag handler. It needs an engine that has the `respond` host entry; on an
+older one it returns an error saying so.
+
+`getBaseTagList()` does not list extension tags, as it does not list built-in
+ones.
+
 ## Shipping CFML with an extension
 
 A `.rcx` can carry a `cfml/` directory, which the engine mounts as

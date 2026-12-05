@@ -32,6 +32,7 @@ mod s3storageprovider_shim;
 mod lucee_config_shim;
 mod intercepts_common;
 mod intercepts_extensions;
+mod intercepts_tags;
 mod intercepts_deferred;
 mod intercepts_querydir;
 mod intercepts_objectio;
@@ -3388,6 +3389,10 @@ pub struct CfmlVirtualMachine {
     /// bare-name resolution (`is_builtin_name_ci`), and the default SipHash
     /// probe was ~4% of a UDF→UDF frame.
     pub foreign_builtins: HashMap<String, foreign::ForeignBuiltin, cfml_common::dynamic::ValueBuildHasher>,
+    /// Tags provided by loaded `.rcx` extensions, by lowercased name without
+    /// the `cf` prefix. Reached through `__cftag_start` / `__cftag_end`, which
+    /// every tag the engine does not implement itself lowers to.
+    pub foreign_tags: HashMap<&'static str, foreign::ForeignTag>,
     /// Classes provided by loaded `.rcx` extensions, keyed lowercase.
     pub foreign_classes: HashMap<String, foreign::ForeignClass>,
 
@@ -5520,6 +5525,10 @@ struct CustomTagState {
     /// `base_tag_stack` depth to restore when this pair completes or is
     /// abandoned. The pair's own ancestry entry sits at exactly this index.
     base_tag_depth: usize,
+    /// Set for an extension-provided tag (`__cftag_start`), which shares this
+    /// stack — and so all of its unwinding — with template custom tags. The
+    /// template fields above are unused for one.
+    ext_tag: Option<Box<intercepts_tags::ExtTagRun>>,
 }
 
 /// Engine-generated bind-param accumulators that must never escape the frame
@@ -5886,6 +5895,7 @@ impl CfmlVirtualMachine {
             pending_called_name: None,
             native_classes: HashMap::new(),
             foreign_builtins: HashMap::default(),
+            foreign_tags: HashMap::new(),
             foreign_classes: HashMap::new(),
             qoq_registry: QoQFunctionRegistry::new(),
             // Compiled-in runtime defaults. `apply_cfconfig` overlays the
@@ -7873,6 +7883,9 @@ impl CfmlVirtualMachine {
         }
         for (name, class) in &module.classes {
             self.foreign_classes.insert(name.to_lowercase(), *class);
+        }
+        for tag in &module.tags {
+            self.foreign_tags.insert(tag.name, *tag);
         }
         // CFML the extension ships, mounted as `/<name>/`. A SERVER-level
         // mapping (`from_application: false`) deliberately: an application's
@@ -13520,6 +13533,8 @@ impl CfmlVirtualMachine {
                             | "__cfmodule"
                             | "__cfcustomtag_start"
                             | "__cfcustomtag_end"
+                            | "__cftag_start"
+                            | "__cftag_end"
                             | "callstackget"
                             | "callstackdump"
                             | "precisionevaluate"
@@ -18592,6 +18607,116 @@ impl CfmlVirtualMachine {
         self.for_extension(|vm| vm.include_template_for_extension(path))
     }
 
+    /// Shape the HTTP response for an extension: the `respond` host entry.
+    ///
+    /// Everything is checked before anything is applied, so a refused option
+    /// leaves the response as it was; each part is then applied through the
+    /// very intercept `<cfheader>` / `<cfcontent>` lower to, so an extension
+    /// cannot set a response the tags would refuse (status range, CR/LF in a
+    /// header, a response already flushed).
+    pub(crate) fn respond_for_extension(&mut self, opts: CfmlValue) -> Result<(), CfmlError> {
+        let refuse = |msg: String| CfmlError::new(msg, CfmlErrorType::Application);
+        let CfmlValue::Struct(opts) = opts else {
+            return Err(refuse(format!(
+                "respond: the options must be a struct, not {}",
+                opts.type_name()
+            )));
+        };
+        let mut status: Option<i64> = None;
+        let mut status_text: Option<String> = None;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut content = ValueMap::default();
+        for (key, value) in opts.snapshot() {
+            match key.to_ascii_lowercase().as_str() {
+                "status" => {
+                    let code = match &value {
+                        CfmlValue::Int(n) => *n,
+                        CfmlValue::Double(d) if d.fract() == 0.0 => *d as i64,
+                        other => other.as_string().trim().parse::<i64>().map_err(|_| {
+                            refuse(format!(
+                                "respond: status [{}] is not a whole number",
+                                other.as_string()
+                            ))
+                        })?,
+                    };
+                    web::validate_status_code(code, "respond")?;
+                    status = Some(code);
+                }
+                "statustext" => {
+                    let text = value.as_string();
+                    web::validate_header_value("statusText", &text, "respond")?;
+                    status_text = Some(text);
+                }
+                "headers" => {
+                    let CfmlValue::Struct(h) = value else {
+                        return Err(refuse(format!(
+                            "respond: headers must be a struct of name to value, not {}",
+                            value.type_name()
+                        )));
+                    };
+                    for (name, v) in h.snapshot() {
+                        let v = v.as_string();
+                        web::validate_header_name(&name, "respond")?;
+                        web::validate_header_value(&name, &v, "respond")?;
+                        headers.push((name.to_string(), v));
+                    }
+                }
+                "type" => {
+                    let ct = value.as_string();
+                    web::validate_header_value("Content-Type", &ct, "respond")?;
+                    content.insert("type".to_string(), CfmlValue::string(ct));
+                }
+                "reset" => {
+                    content.insert("reset".to_string(), CfmlValue::Bool(value.is_true()));
+                }
+                "body" => {
+                    if !matches!(value, CfmlValue::String(_) | CfmlValue::Binary(_)) {
+                        return Err(refuse(format!(
+                            "respond: body must be a string or binary, not {}",
+                            value.type_name()
+                        )));
+                    }
+                    content.insert("variable".to_string(), value);
+                }
+                _ => {
+                    return Err(refuse(format!(
+                        "respond: unknown option [{}]; expected status, statusText, headers, \
+                         type, reset or body",
+                        key
+                    )))
+                }
+            }
+        }
+        if status.is_none() && status_text.is_some() {
+            return Err(refuse("respond: statusText needs a status".to_string()));
+        }
+
+        let locals = ValueMap::default();
+        self.for_extension(|vm| {
+            let header = Self::builtin_fn_value("__cfheader");
+            if let Some(code) = status {
+                let mut a = ValueMap::default();
+                a.insert("statuscode".to_string(), CfmlValue::Int(code));
+                a.insert(
+                    "statustext".to_string(),
+                    CfmlValue::string(status_text.unwrap_or_else(|| "OK".to_string())),
+                );
+                vm.call_function(&header, vec![CfmlValue::strukt(a)], &locals)?;
+            }
+            for (name, value) in headers {
+                let mut a = ValueMap::default();
+                a.insert("name".to_string(), CfmlValue::string(name));
+                a.insert("value".to_string(), CfmlValue::string(value));
+                vm.call_function(&header, vec![CfmlValue::strukt(a)], &locals)?;
+            }
+            if !content.is_empty() {
+                let callee = Self::builtin_fn_value("__cfcontent");
+                vm.call_function(&callee, vec![CfmlValue::strukt(content)], &locals)?;
+            }
+            Ok(())
+        })
+    }
+
     fn include_template_for_extension(&mut self, path: &str) -> Result<(), CfmlError> {
         let path = if path.starts_with('/') || path.starts_with('\\') {
             format!("/{}", path.trim_start_matches(['/', '\\']))
@@ -19262,6 +19387,10 @@ impl CfmlVirtualMachine {
                     Err(e) if intercepts_common::is_unhandled(&e) => {} // fall through
                     other => return other,
                 }
+            }
+
+            if intercepts_tags::handles(&name_lower) {
+                return self.dispatch_ext_tag(&name_lower, args, parent_locals);
             }
 
             if intercepts_queryscope::handles(&name_lower) {
@@ -22982,6 +23111,22 @@ impl CfmlVirtualMachine {
                                 }
                             }
                         }
+                        // A `variable` or `file` body IS the response, so the
+                        // request ends here. Lucee's Content.doStartTag writes it
+                        // and throws PostContentAbort, a silent request abort the
+                        // listener handles exactly as `<cfabort>`: onAbort fires,
+                        // onRequestEnd does not, and nothing after the tag runs.
+                        // Carrying on let later code add headers, write files or
+                        // redirect after the body had been chosen.
+                        if self.response_body.is_some()
+                            && (opts.data_get("variable").is_some()
+                                || opts.data_get("file").is_some())
+                        {
+                            return Err(CfmlError::new(
+                                "__cfabort".to_string(),
+                                CfmlErrorType::Custom("abort".to_string()),
+                            ));
+                        }
                     }
                     return Ok(CfmlValue::Null);
                 }
@@ -26133,6 +26278,7 @@ impl CfmlVirtualMachine {
                         tag_vars,
                         exit_tag,
                         base_tag_depth: base_depth,
+                        ext_tag: None,
                     });
 
                     // Push output buffer to capture body content (like savecontent)
@@ -26147,8 +26293,8 @@ impl CfmlVirtualMachine {
                     self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
 
                     let state = match self.custom_tag_stack.pop() {
-                        Some(s) => s,
-                        None => {
+                        Some(s) if s.ext_tag.is_none() => s,
+                        _ => {
                             return Err(CfmlError::runtime(
                                 "__cfcustomtag_end without matching start".to_string(),
                             ))

@@ -55,6 +55,10 @@ pub struct Manifest {
     /// Declared here so two extensions claiming the same kind are caught
     /// before either library is opened.
     pub provides_datasources: Vec<String>,
+    /// CFML tags, without their `cf` prefix (`pdf` for `<cfpdf>`). Two
+    /// extensions providing one tag are BOTH refused: which one ran would
+    /// depend on load order.
+    pub provides_tags: Vec<String>,
     /// Exclusive capabilities (e.g. `"v8"`): the host refuses to load a second
     /// provider of the same one, because two extensions each initialising the
     /// same process-global runtime is a crash, not a conflict.
@@ -97,6 +101,7 @@ impl Manifest {
             provides_bifs: list("bifs"),
             provides_classes: list("classes"),
             provides_datasources: list("datasources"),
+            provides_tags: list("tags"),
             exclusive: list("exclusive"),
             libraries,
         })
@@ -122,6 +127,7 @@ impl Manifest {
             "bifs": self.provides_bifs,
             "classes": self.provides_classes,
             "datasources": self.provides_datasources,
+            "tags": self.provides_tags,
             "exclusive": self.exclusive,
             "libraries": libs,
         }))
@@ -438,6 +444,7 @@ pub fn load_all(dirs: &[PathBuf], cfg: &ExtensionsCfg) -> (Vec<Extension>, Vec<S
     let mut owner_of_datasource: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut owner_of_exclusive: HashMap<String, String> = HashMap::new();
+    let mut owner_of_tag: HashMap<String, String> = HashMap::new();
     let mut refused: Vec<String> = Vec::new();
     let mut candidates: Vec<&Candidate> = chosen.values().collect();
     candidates.sort_by(|a, b| a.name.cmp(&b.name));
@@ -477,6 +484,22 @@ pub fn load_all(dirs: &[PathBuf], cfg: &ExtensionsCfg) -> (Vec<Extension>, Vec<S
                 ));
             }
             owner_of_datasource.insert(key, m.name.clone());
+        }
+        // Two providers of one tag are both refused, not resolved by load
+        // order: the tag's handler decides what a page's output IS, and a
+        // silent winner would make it depend on directory listing order.
+        for tag in &m.provides_tags {
+            let key = tag.to_lowercase();
+            if let Some(owner) = owner_of_tag.get(&key) {
+                problems.push(format!(
+                    "tag <cf{}> is provided by both [{}] and [{}]; neither is loaded",
+                    key, owner, m.name
+                ));
+                refused.push(owner.clone());
+                refused.push(m.name.clone());
+            } else {
+                owner_of_tag.insert(key, m.name.clone());
+            }
         }
     }
 
@@ -574,13 +597,57 @@ mod tests {
             provides_bifs: vec!["xOne".into()],
             provides_classes: vec!["X".into()],
             provides_datasources: vec!["xdb".into()],
+            provides_tags: vec!["pdf".into()],
             exclusive: vec![],
             libraries,
         };
         let back = Manifest::parse(&m.to_json(), Path::new("t")).expect("round trip");
         assert_eq!(back.name, "x");
         assert_eq!(back.provides_bifs, vec!["xOne".to_string()]);
+        assert_eq!(back.provides_tags, vec!["pdf".to_string()]);
         assert_eq!(back.libraries.len(), 1);
+    }
+
+    /// A manifest-only `.rcx` — enough for the conflict pre-check, which runs
+    /// before any library is opened.
+    fn write_rcx(dir: &Path, name: &str, tags: &[&str]) {
+        use std::io::Write;
+        let m = Manifest {
+            name: name.into(),
+            version: "1.0.0".into(),
+            abi_major: cfml_module_abi::ABI_MAJOR,
+            tier: 1,
+            description: String::new(),
+            provides_bifs: vec![],
+            provides_classes: vec![],
+            provides_datasources: vec![],
+            provides_tags: tags.iter().map(|t| t.to_string()).collect(),
+            exclusive: vec![],
+            libraries: HashMap::new(),
+        };
+        let file = fs::File::create(dir.join(format!("{name}.rcx"))).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("module.json", zip::write::FileOptions::<()>::default()).unwrap();
+        zip.write_all(m.to_json().as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn two_extensions_providing_one_tag_are_both_refused() {
+        let dir = std::env::temp_dir().join(format!("rcx-tag-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_rcx(&dir, "pdfone", &["pdf", "pdfparam"]);
+        write_rcx(&dir, "pdftwo", &["PDF"]);
+        let (loaded, problems) = load_all(&[dir.clone()], &Default::default());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(loaded.is_empty());
+        let conflict = problems
+            .iter()
+            .find(|p| p.contains("<cfpdf>"))
+            .unwrap_or_else(|| panic!("no tag conflict reported: {problems:?}"));
+        assert!(conflict.contains("[pdfone]") && conflict.contains("[pdftwo]"), "{conflict}");
+        assert!(conflict.contains("neither is loaded"), "{conflict}");
     }
 
     #[test]

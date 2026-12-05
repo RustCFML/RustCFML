@@ -600,11 +600,49 @@ fn a_declaration_from_before_drivers_existed_is_not_read_past_its_end() {
         // these stand in for whatever happens to follow its static.
         drivers: usize::MAX as *const abi::DbDriverDecl,
         driver_count: 99,
+        tags: usize::MAX as *const abi::TagDecl,
+        tag_count: 99,
     };
 
     let m = unsafe { foreign::adopt(&decl, "legacy.rcx", CfmlValue::Null) }
         .expect("a pre-drivers declaration must still load");
     assert!(m.drivers.is_empty(), "fields past `size` must not be read");
+    assert!(m.tags.is_empty(), "fields past `size` must not be read");
+}
+
+/// The same for an extension built after drivers but before tags (GH #560):
+/// its drivers are read, and the tag fields past its end are not.
+#[test]
+fn a_declaration_from_before_tags_existed_is_not_read_past_its_end() {
+    use cfml_module_abi as abi;
+
+    let pre_tags_size = std::mem::offset_of!(abi::ModuleDecl, driver_count)
+        + std::mem::size_of::<usize>();
+    assert!(pre_tags_size < std::mem::size_of::<abi::ModuleDecl>());
+
+    let decl = abi::ModuleDecl {
+        size: pre_tags_size,
+        abi_major: abi::ABI_MAJOR,
+        tier: abi::tier::VALUES,
+        name: abi::StrRef::new("pretags"),
+        version: abi::StrRef::new("0.0.1"),
+        target: abi::StrRef::new(abi::TARGET),
+        on_load: None,
+        bifs: std::ptr::null(),
+        bif_count: 0,
+        classes: std::ptr::null(),
+        class_count: 0,
+        qoq_fns: std::ptr::null(),
+        qoq_fn_count: 0,
+        drivers: std::ptr::null(),
+        driver_count: 0,
+        tags: usize::MAX as *const abi::TagDecl,
+        tag_count: 99,
+    };
+
+    let m = unsafe { foreign::adopt(&decl, "pretags.rcx", CfmlValue::Null) }
+        .expect("a pre-tags declaration must still load");
+    assert!(m.tags.is_empty(), "fields past `size` must not be read");
 }
 
 

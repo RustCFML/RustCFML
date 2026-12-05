@@ -885,6 +885,8 @@ pub static HOST_VTABLE: HostVtable = HostVtable {
     error_restore: h_error_restore,
     call_value_named: h_call_value_named,
     invoke_method_named: h_invoke_method_named,
+    // ---- the HTTP response ----
+    respond: h_respond,
 };
 
 // ---------------------------------------------------------------------------
@@ -1010,6 +1012,35 @@ pub struct ForeignBuiltin {
 // The entry point is module-static code; the Arcs are ordinary shared strings.
 unsafe impl Send for ForeignBuiltin {}
 unsafe impl Sync for ForeignBuiltin {}
+
+/// Whether a tag takes a body — [`abi::tag_body`] as a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagBody {
+    None,
+    Optional,
+    Required,
+}
+
+/// A CFML tag an extension provides. See [`abi::TagDecl`] for the contract.
+#[derive(Clone, Copy)]
+pub struct ForeignTag {
+    /// Lowercased, without the `cf` prefix.
+    pub name: &'static str,
+    pub module: &'static str,
+    /// `None` for a child tag that only records itself on its parent.
+    pub handler: Option<ForeignBuiltin>,
+    pub body: TagBody,
+    /// Lowercased parent tag name, without `cf`.
+    pub parent: Option<&'static str>,
+    /// Lowercased attribute names that name a caller variable.
+    pub writeback: &'static [&'static str],
+}
+
+impl ForeignTag {
+    pub fn is_writeback(&self, attr: &str) -> bool {
+        self.writeback.iter().any(|w| w.eq_ignore_ascii_case(attr))
+    }
+}
 
 impl ForeignBuiltin {
     pub fn call(&self, args: Vec<CfmlValue>) -> CfmlResult {
@@ -1533,6 +1564,8 @@ pub struct LoadedModule {
     /// `cfml_stdlib::DynamicDbDriver` — done in `cli`, not here, because
     /// `cfml-vm`'s dependency on `cfml-stdlib` is optional.
     pub drivers: Vec<(String, ForeignDbDriver)>,
+    /// CFML tags the extension provides.
+    pub tags: Vec<ForeignTag>,
     /// A directory of CFML the extension ships, mounted as `/<name>/`. Set by
     /// the loader after extraction; the ABI knows nothing about it.
     pub cfml_dir: Option<std::path::PathBuf>,
@@ -1678,6 +1711,64 @@ pub unsafe fn adopt(
         }
     }
 
+    // Tags were appended after the drivers, under the same `size` rule.
+    let mut tags: Vec<ForeignTag> = Vec::new();
+    if decl_has(std::mem::offset_of!(abi::ModuleDecl, tag_count)) && !d.tags.is_null() {
+        for i in 0..d.tag_count {
+            let t = &*d.tags.add(i);
+            // Declared WITHOUT the `cf` prefix (`pdf` for `<cfpdf>`), and not
+            // guessed at: `cfoo` is a tag named `<cfcfoo>`.
+            let tname = t.name.as_str().to_lowercase();
+            if tname.is_empty() || !tname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(format!("{}: tag name '{}' is not a valid CFML tag name", source, tname));
+            }
+            let body = match t.body {
+                abi::tag_body::NONE => TagBody::None,
+                abi::tag_body::OPTIONAL => TagBody::Optional,
+                abi::tag_body::REQUIRED => TagBody::Required,
+                other => {
+                    return Err(format!(
+                        "{}: tag '{}' declares an unknown body mode {}",
+                        source, tname, other
+                    ))
+                }
+            };
+            let parent = t.parent.as_str().trim().to_lowercase();
+            let writeback: Vec<&'static str> = t
+                .writeback
+                .as_str()
+                .split(',')
+                .map(|w| w.trim().to_lowercase())
+                .filter(|w| !w.is_empty())
+                .map(|w| leak(&w))
+                .collect();
+            tags.push(ForeignTag {
+                name: leak(&tname),
+                module: leak(&name_str),
+                handler: t.handler.map(|entry| ForeignBuiltin {
+                    entry,
+                    module: leak(&name_str),
+                    name: leak(&format!("cf{}", tname)),
+                }),
+                body,
+                parent: if parent.is_empty() { None } else { Some(leak(&parent)) },
+                writeback: Box::leak(writeback.into_boxed_slice()),
+            });
+        }
+    }
+    // A parent must be one of this module's own tags: a child recorded on
+    // another extension's tag would couple the two in ways neither declared.
+    for t in &tags {
+        if let Some(p) = t.parent {
+            if !tags.iter().any(|o| o.name == p) {
+                return Err(format!(
+                    "{}: tag '{}' names parent '{}', which this extension does not provide",
+                    source, t.name, p
+                ));
+            }
+        }
+    }
+
     // on_load: once per process. Given a real ctx so config can be delivered as
     // an ordinary struct handle rather than a second marshalling scheme.
     if let Some(on_load) = d.on_load {
@@ -1712,6 +1803,7 @@ pub unsafe fn adopt(
         classes,
         qoq_fns,
         drivers,
+        tags,
         cfml_dir: None,
     })
 }
@@ -2382,5 +2474,21 @@ unsafe extern "C-unwind" fn h_invoke_method_named(
     match vm.invoke_method_named_public(&obj, &method, named, &locals) {
         Ok(v) => make(raw, v),
         Err(e) => stage_err(raw, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The HTTP response
+// ---------------------------------------------------------------------------
+
+unsafe extern "C-unwind" fn h_respond(raw: *mut Ctx, opts: ValueHandle) -> u32 {
+    let Some(opts) = value_of(raw, opts) else { return abi::status::BAD_HANDLE };
+    let Some(vm) = vm_of(raw) else { return abi::status::NO_SCOPE };
+    match vm.respond_for_extension(opts) {
+        Ok(()) => abi::status::OK,
+        Err(e) => {
+            stage_err(raw, e);
+            1
+        }
     }
 }

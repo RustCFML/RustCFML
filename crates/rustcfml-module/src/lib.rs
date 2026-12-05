@@ -602,6 +602,18 @@ pub mod internal {
         f(&spilled)
     }
 
+    /// Split a tag handler's three host arguments — attributes, body (NULL
+    /// when the tag had none) and children — tolerating a short list.
+    pub fn tag_args<'a>(
+        ctx: &'a Ctx,
+        args: &[Value<'a>],
+    ) -> (Value<'a>, Option<Value<'a>>, Value<'a>) {
+        let attributes = args.first().copied().unwrap_or_else(|| ctx.strukt());
+        let body = args.get(1).copied().filter(|v| !v.is_null());
+        let children = args.get(2).copied().unwrap_or_else(|| ctx.array());
+        (attributes, body, children)
+    }
+
     /// Wrap a raw handle the host handed us.
     pub fn value_from<'a>(ctx: &'a Ctx, h: ValueHandle) -> Value<'a> {
         Value { h, ctx }
@@ -1086,6 +1098,68 @@ fn host_provides(entry_offset: usize, tier: u32) -> bool {
     host.tier >= tier && host.has(entry_offset)
 }
 
+/// What [`Ctx::respond`] sets on the HTTP response. Every part is optional.
+#[derive(Debug, Default, Clone)]
+pub struct Response<'b> {
+    status: Option<(u16, Option<&'b str>)>,
+    headers: Vec<(&'b str, &'b str)>,
+    content_type: Option<&'b str>,
+    reset: bool,
+    body: Option<ResponseBody<'b>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResponseBody<'b> {
+    Text(&'b str),
+    Bytes(&'b [u8]),
+}
+
+impl<'b> Response<'b> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The status code; its text defaults to "OK".
+    pub fn status(mut self, code: u16) -> Self {
+        self.status = Some((code, None));
+        self
+    }
+
+    pub fn status_text(mut self, code: u16, text: &'b str) -> Self {
+        self.status = Some((code, Some(text)));
+        self
+    }
+
+    /// Add a header. Headers are added in the order given.
+    pub fn header(mut self, name: &'b str, value: &'b str) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    pub fn content_type(mut self, content_type: &'b str) -> Self {
+        self.content_type = Some(content_type);
+        self
+    }
+
+    /// Discard the page output generated so far, as `<cfcontent reset>`.
+    pub fn reset(mut self) -> Self {
+        self.reset = true;
+        self
+    }
+
+    /// Bytes that REPLACE the page output as the response body.
+    pub fn body(mut self, bytes: &'b [u8]) -> Self {
+        self.body = Some(ResponseBody::Bytes(bytes));
+        self
+    }
+
+    /// Text that REPLACES the page output as the response body.
+    pub fn text(mut self, text: &'b str) -> Self {
+        self.body = Some(ResponseBody::Text(text));
+        self
+    }
+}
+
 /// One CFML scope, reached by name.
 ///
 /// Reads take that scope's read lock, so a value can never be read half-written
@@ -1370,6 +1444,68 @@ impl Ctx {
             abi::tier::EXECUTION,
         )?;
         status(unsafe { (host().write_output)(self.raw, StrRef::new(text)) }, "write_output")
+    }
+
+    /// Shape the HTTP response, as `<cfheader>` and `<cfcontent>` would: set
+    /// the status, add headers, set the content type, and replace the page
+    /// output with a body of your own.
+    ///
+    /// This is how a tag like `<cfdocument>` with no `name` sends its PDF to
+    /// the browser:
+    ///
+    /// ```ignore
+    /// ctx.respond(
+    ///     &Response::new()
+    ///         .content_type("application/pdf")
+    ///         .header("Content-Disposition", "inline; filename=\"report.pdf\"")
+    ///         .body(&pdf_bytes),
+    /// )?;
+    /// ```
+    ///
+    /// A body ENDS THE REQUEST, as `<cfcontent variable=…>` does on Lucee:
+    /// this returns `Err` carrying the abort, which you return with `?`;
+    /// nothing after the tag runs and `onRequestEnd` is skipped.
+    ///
+    /// The tags' checks apply: a status outside 100–599, a header carrying
+    /// CR/LF, or a response that has already been flushed is refused, and
+    /// nothing is applied. Needs an engine new enough to provide it.
+    pub fn respond(&self, response: &Response<'_>) -> Result<()> {
+        require_tier(
+            core::mem::offset_of!(HostVtable, respond),
+            "shaping the HTTP response",
+            abi::tier::EXECUTION,
+        )?;
+        let opts = self.strukt();
+        if let Some((code, text)) = response.status {
+            opts.put("status", self.int(i64::from(code)))?;
+            if let Some(text) = text {
+                opts.put("statusText", self.string(text))?;
+            }
+        }
+        if !response.headers.is_empty() {
+            let headers = self.strukt();
+            for (name, value) in &response.headers {
+                headers.put(name, self.string(value))?;
+            }
+            opts.put("headers", headers)?;
+        }
+        if let Some(ct) = response.content_type {
+            opts.put("type", self.string(ct))?;
+        }
+        if response.reset {
+            opts.put("reset", self.bool(true))?;
+        }
+        match response.body {
+            Some(ResponseBody::Text(t)) => opts.put("body", self.string(t))?,
+            Some(ResponseBody::Bytes(b)) => opts.put("body", self.binary(b))?,
+            None => {}
+        }
+        let code = unsafe { (host().respond)(self.raw, opts.h) };
+        if code != abi::status::OK {
+            // The host staged the real CFML error, which is what CFML sees.
+            return Err(self.failure("respond"));
+        }
+        Ok(())
     }
 
     /// Run a template for its output.
@@ -1754,6 +1890,18 @@ impl<'a> Value<'a> {
 // module!
 // ---------------------------------------------------------------------------
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tag_option {
+    (body None) => { $crate::abi::tag_body::NONE };
+    (body Optional) => { $crate::abi::tag_body::OPTIONAL };
+    (body Required) => { $crate::abi::tag_body::REQUIRED };
+    (parent $p:literal) => { $crate::abi::StrRef::new($p) };
+    (writeback [ $( $w:literal ),* $(,)? ]) => {
+        $crate::abi::StrRef::new(concat!( $( $w, "," ),* ))
+    };
+}
+
 /// Declare everything the extension provides and generate the `extern "C"`
 /// layer the host loads.
 ///
@@ -1770,6 +1918,19 @@ impl<'a> Value<'a> {
 /// `classes` lists types implementing [`NativeClass`], whose CFML name comes
 /// from `CLASS_NAME`. `tier` is the capability tier the extension needs (see
 /// [`abi::tier`]); an engine providing less refuses to load it, naming both.
+/// `tags` maps a tag name, without its `cf` prefix, to a handler
+/// `fn(&Ctx, attributes: Value, body: Option<Value>, children: Value) ->
+/// Result<Value>`, optionally followed by `{ body: None | Optional | Required,
+/// parent: "pdf", writeback: ["name"] }` (see [`abi::TagDecl`] for what each
+/// means and what the handler returns):
+///
+/// ```ignore
+/// tags: {
+///     "pdf"      => pdf_tag { writeback: ["name"] },
+///     "pdfparam" => pdfparam_tag { parent: "pdf", body: None },
+/// },
+/// ```
+///
 /// `on_load` names an optional `fn() -> Result<()>` run once per process,
 /// after the host vtable is installed — the place for thread pools and caches,
 /// never per-call work.
@@ -1784,6 +1945,7 @@ macro_rules! module {
         $(, qoq_scalars: { $( $qs_name:literal => $qs_fn:path ),* $(,)? } )?
         $(, qoq_aggregates: { $( $qa_name:literal => $qa_fn:path ),* $(,)? } )?
         $(, drivers: { $( $driver:ty ),* $(,)? } )?
+        $(, tags: { $( $tag_name:literal => $tag_fn:path $( { $( $tag_key:ident : $tag_val:tt ),* $(,)? } )? ),* $(,)? } )?
         $(, on_load: $on_load:path )?
         $(,)?
     ) => {
@@ -1823,6 +1985,31 @@ macro_rules! module {
                         as $crate::abi::ClassCtorFn,
                     vtable: $crate::driver_vtable::<$driver>(),
                 }
+            ),* )?
+        ];
+
+        #[doc(hidden)]
+        static __RUSTCFML_TAGS: &[$crate::abi::TagDecl] = &[
+            $( $(
+                $crate::abi::TagDecl::new(
+                    $crate::abi::StrRef::new($tag_name),
+                    {
+                        struct Shim;
+                        impl $crate::internal::Bif for Shim {
+                            const NAME: &'static str = $tag_name;
+                            fn call<'a>(
+                                ctx: &'a $crate::Ctx,
+                                args: &[$crate::Value<'a>],
+                            ) -> $crate::Result<$crate::Value<'a>> {
+                                let (attributes, body, children) =
+                                    $crate::internal::tag_args(ctx, args);
+                                $tag_fn(ctx, attributes, body, children)
+                            }
+                        }
+                        $crate::internal::bif_shim::<Shim> as $crate::abi::ModuleFn
+                    },
+                )
+                $( $( .$tag_key($crate::__tag_option!($tag_key $tag_val)) )* )?
             ),* )?
         ];
 
@@ -1924,6 +2111,8 @@ macro_rules! module {
             qoq_fn_count: __RUSTCFML_QOQ.len(),
             drivers: __RUSTCFML_DRIVERS.as_ptr(),
             driver_count: __RUSTCFML_DRIVERS.len(),
+            tags: __RUSTCFML_TAGS.as_ptr(),
+            tag_count: __RUSTCFML_TAGS.len(),
         };
 
         /// The symbol the loader resolves.

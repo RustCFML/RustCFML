@@ -38,6 +38,8 @@ const APP: &str = r##"
 component {
     this.name = "cfcontent-binary-test";
     function onRequest(targetPage) { include "#targetPage#"; }
+    function onRequestEnd(targetPage) { cfheader( name="X-RequestEnd", value="ran" ); }
+    function onAbort(targetPage) { cfheader( name="X-Abort", value="ran" ); }
 }
 "##;
 
@@ -45,6 +47,7 @@ struct Served {
     body: Option<CfmlValue>,
     content_type: Option<String>,
     header_ct: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 fn serve(page: &str) -> Served {
@@ -95,6 +98,7 @@ fn serve(page: &str) -> Served {
         body: vm.response_body.take(),
         content_type: vm.response_content_type.take(),
         header_ct,
+        headers: std::mem::take(&mut vm.response_headers),
     }
 }
 
@@ -127,14 +131,56 @@ fn cfcontent_type_survives_a_getcontenttype_setcontenttype_roundtrip() {
     // content type, reset, then re-apply it. Must round-trip as image/png, not
     // decay to the text/html default.
     let s = serve(
-        r##"<cfcontent file="#expandPath('/logo.png')#" type="image/png">
+        r##"<cfcontent type="image/png">
 <cfset resp = getPageContext().getResponse()>
 <cfset ct = resp.getContentType()>
-<cfset resp.setContentType( ct )>"##,
+<cfset resp.setContentType( ct )>
+<cfcontent file="#expandPath('/logo.png')#">"##,
     );
     assert_eq!(
         s.header_ct.as_deref(),
         Some("image/png"),
         "getContentType()->setContentType() round-trip must preserve image/png"
     );
+}
+
+fn has_header(s: &Served, name: &str) -> bool {
+    s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+/// Lucee's Content.doStartTag writes a `variable`/`file` body and throws
+/// PostContentAbort, which its listener treats as `<cfabort>`: nothing after
+/// the tag runs, onAbort fires, onRequestEnd does not.
+#[test]
+fn a_cfcontent_body_ends_the_request_like_cfabort() {
+    for page in [
+        r##"<cfcontent type="text/plain" variable="#charsetDecode('BODY', 'utf-8')#"><cfheader name="X-After" value="ran">"##,
+        r##"<cfcontent file="#expandPath('/logo.png')#" type="image/png"><cfheader name="X-After" value="ran">"##,
+        r##"<cfscript>content type="text/plain" variable=charsetDecode('BODY', 'utf-8'); cfheader( name="X-After", value="ran" );</cfscript>"##,
+    ] {
+        let s = serve(page);
+        assert!(s.body.is_some(), "{page}: the body must still be sent");
+        assert!(!has_header(&s, "X-After"), "{page}: code after the body ran: {:?}", s.headers);
+        assert!(has_header(&s, "X-Abort"), "{page}: onAbort must fire: {:?}", s.headers);
+        assert!(!has_header(&s, "X-RequestEnd"), "{page}: onRequestEnd must not run: {:?}", s.headers);
+    }
+}
+
+#[test]
+fn cfcontent_without_a_body_does_not_end_the_request() {
+    let s = serve(r##"<cfcontent type="text/plain" reset="true"><cfheader name="X-After" value="ran">"##);
+    assert!(has_header(&s, "X-After"), "{:?}", s.headers);
+    assert!(has_header(&s, "X-RequestEnd"), "{:?}", s.headers);
+    assert!(!has_header(&s, "X-Abort"), "{:?}", s.headers);
+}
+
+/// A `<cfabort>` is not an exception: `catch ( any )` cannot keep the request
+/// going after the body was chosen.
+#[test]
+fn a_cfcontent_body_cannot_be_caught() {
+    let s = serve(
+        r##"<cftry><cfcontent type="text/plain" variable="#charsetDecode('BODY', 'utf-8')#"><cfcatch type="any"><cfheader name="X-Caught" value="1"></cfcatch></cftry><cfheader name="X-After" value="ran">"##,
+    );
+    assert!(!has_header(&s, "X-Caught"), "{:?}", s.headers);
+    assert!(!has_header(&s, "X-After"), "{:?}", s.headers);
 }

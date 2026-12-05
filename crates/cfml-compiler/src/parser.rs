@@ -1021,6 +1021,41 @@ impl Parser {
         //   (the VM intercept binds the result query to the `name` variable via
         //    pending_result_writeback, exactly like the cfdbinfo(...)/<cfdbinfo>
         //    forms — issue #172).
+        // Function form of a tag the engine does not implement:
+        // `cfpdf( action="merge", destination=out ) { pdfparam source=f; }` or
+        // without the block. Only the `cf`-prefixed spelling — a bare `pdf(…)`
+        // is an ordinary function call — and only for names on the
+        // unsupported list, with every argument named, so a user function that
+        // happens to share the name is never hijacked by a positional call.
+        if let Token::Identifier(ref s) = self.peek(0) {
+            let lower = s.to_lowercase();
+            if let Some(bare) = lower.strip_prefix("cf") {
+                if UNSUPPORTED_TAG_STATEMENTS.contains(&bare)
+                    && matches!(self.peek(1), Token::LParen)
+                    && (matches!(self.peek(2), Token::RParen)
+                        || (self.is_identifier_like_at(2) && matches!(self.peek(3), Token::Equal)))
+                {
+                    let bare = bare.to_string();
+                    let saved = self.current;
+                    self.advance(); // cfX
+                    self.advance(); // (
+                    match self.parse_tag_call_attrs() {
+                        Ok(attrs) if self.match_token(&Token::RParen) => {
+                            let attrs = attrs.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+                            let body = if self.check(&Token::LBrace) {
+                                Some(self.parse_block()?)
+                            } else {
+                                self.match_token(&Token::Semicolon);
+                                None
+                            };
+                            return Ok(Self::ext_tag_statement(&bare, attrs, body, stmt_loc));
+                        }
+                        _ => self.current = saved,
+                    }
+                }
+            }
+        }
+
         // Statement ("migration") form of tags in cfscript — `tag attr="v" …;`.
         // Recognized for any supported tag with OR without the `cf` prefix, and
         // only when the tag keyword is immediately followed by `attr=` so it can
@@ -1033,13 +1068,15 @@ impl Parser {
             //   StructArg(fn) → fn({ attrs })          (VM intercept takes one struct)
             //   NamedCall(fn) → fn(attr=…, …)          (flows through is_tag_call_builtin)
             //   Dump          → writeDump(attr=…, …)
-            //   Unsupported   → throw("Tag <cfX> is not implemented.")
+            //   Extension     → __cftag_start("x", { attrs }, hasBody) [body] __cftag_end()
             enum TagStmt {
                 StructArg(&'static str),
                 NamedCall(&'static str),
                 Dump,
-                /// Carries the bare (un-prefixed) tag name for the message.
-                Unsupported(String),
+                /// A tag the engine does not implement, resolved at run time
+                /// against the tags extensions provide (GH #560). Carries the
+                /// bare (un-prefixed) tag name.
+                Extension(String),
             }
             let strategy = if let Token::Identifier(ref s) = self.peek(0) {
                 let lower = s.to_lowercase();
@@ -1118,7 +1155,7 @@ impl Parser {
                     // asserted disjoint by
                     // `tests/core/test_script_tag_statement_refusals.cfm`.
                     _ if UNSUPPORTED_TAG_STATEMENTS.contains(&bare) => {
-                        Some(TagStmt::Unsupported(bare.to_string()))
+                        Some(TagStmt::Extension(bare.to_string()))
                     }
                     _ => None,
                 }
@@ -1139,26 +1176,21 @@ impl Parser {
                             break;
                         }
                     }
+                    if let TagStmt::Extension(bare) = strategy {
+                        // The block form, `document format="pdf" { … }`, takes
+                        // a body; the statement form ends at the `;`.
+                        let body = if self.check(&Token::LBrace) {
+                            Some(self.parse_block()?)
+                        } else {
+                            self.match_token(&Token::Semicolon);
+                            None
+                        };
+                        return Ok(Self::ext_tag_statement(&bare, attrs, body, stmt_loc));
+                    }
                     self.match_token(&Token::Semicolon);
 
                     let (func_name, arguments) = match strategy {
-                        TagStmt::Unsupported(ref bare) => {
-                            // The attributes were consumed above, so the whole
-                            // statement is replaced by the same refusal the tag
-                            // form emits. Runtime rather than parse-time so a
-                            // never-executed branch still compiles, matching the
-                            // tag lowering.
-                            (
-                                "throw",
-                                vec![Expression::Literal(Literal {
-                                    value: LiteralValue::String(format!(
-                                        "Tag <cf{}> is not implemented.",
-                                        bare
-                                    )),
-                                    location: stmt_loc.clone(),
-                                })],
-                            )
-                        }
+                        TagStmt::Extension(_) => unreachable!("handled above"),
                         TagStmt::StructArg(func) => {
                             let pairs = attrs
                                 .into_iter()
@@ -3600,6 +3632,46 @@ impl Parser {
     /// script-call-with-body tag invocation, e.g. `variable="x", timeout=10`.
     /// Caller has already consumed the opening `(`; this stops at (but does
     /// not consume) the matching `)`.
+    /// Lower a script-form use of a tag the engine does not implement to the
+    /// same `__cftag_start(…)` [body] `__cftag_end()` sequence the tag
+    /// preprocessor emits for `<cfX>` (GH #560).
+    fn ext_tag_statement(
+        bare: &str,
+        attrs: Vec<(String, Expression)>,
+        body: Option<Vec<Statement>>,
+        loc: SourceLocation,
+    ) -> CfmlNode {
+        let call = |name: &str, arguments: Vec<Expression>| {
+            Statement::Expression(ExpressionStatement {
+                expr: Expression::FunctionCall(Box::new(FunctionCall {
+                    name: Box::new(Expression::Identifier(Identifier {
+                        name: name.to_string(),
+                        location: loc.clone(),
+                    })),
+                    arguments,
+                    location: loc.clone(),
+                })),
+                location: loc.clone(),
+            })
+        };
+        let lit = |value: LiteralValue| Expression::Literal(Literal { value, location: loc.clone() });
+        let pairs = attrs
+            .into_iter()
+            .map(|(k, v)| (lit(LiteralValue::String(k)), v))
+            .collect();
+        let mut stmts = vec![call(
+            "__cftag_start",
+            vec![
+                lit(LiteralValue::String(bare.to_string())),
+                Expression::Struct(Struct { pairs, ordered: false, location: loc.clone() }),
+                lit(LiteralValue::Bool(body.is_some())),
+            ],
+        )];
+        stmts.extend(body.unwrap_or_default());
+        stmts.push(call("__cftag_end", Vec::new()));
+        CfmlNode::Statement(Statement::Output(Output { body: stmts, location: loc }))
+    }
+
     fn parse_tag_call_attrs(&mut self) -> Result<Vec<(String, Expression)>, ParseError> {
         let mut attrs = Vec::new();
         while !self.check(&Token::RParen) && !self.is_at_end() {

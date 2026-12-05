@@ -387,8 +387,8 @@ fn package(dir: &Path, name: &str, version: &str, lib: &Path) -> Result<PathBuf,
     // That includes the NAME — a crate called `rustcfml-typst` may well declare
     // itself as `typst`, and the loader keys on the declared name.
     let decl = introspect(lib)?;
-    let (bifs, classes, datasources, abi_major, tier) =
-        (decl.bifs, decl.classes, decl.datasources, decl.abi_major, decl.tier);
+    let (bifs, classes, datasources, tags, abi_major, tier) =
+        (decl.bifs, decl.classes, decl.datasources, decl.tags, decl.abi_major, decl.tier);
     let name = if decl.name.is_empty() { name } else { &decl.name };
     let version = if decl.version.is_empty() { version } else { &decl.version };
 
@@ -446,6 +446,7 @@ fn package(dir: &Path, name: &str, version: &str, lib: &Path) -> Result<PathBuf,
         provides_bifs: bifs,
         provides_classes: classes,
         provides_datasources: datasources,
+        provides_tags: tags,
         exclusive: Vec::new(),
         libraries,
     };
@@ -576,6 +577,7 @@ struct Decl {
     bifs: Vec<String>,
     classes: Vec<String>,
     datasources: Vec<String>,
+    tags: Vec<String>,
     abi_major: u32,
     tier: u32,
 }
@@ -614,12 +616,22 @@ fn introspect(lib: &Path) -> Result<Decl, String> {
                 datasources.push((*d.drivers.add(i)).name.as_str().to_string());
             }
         }
+        // Tags were appended after the drivers, under the same rule.
+        let mut tags = Vec::new();
+        if d.size >= std::mem::offset_of!(abi::ModuleDecl, tag_count) + std::mem::size_of::<usize>()
+            && !d.tags.is_null()
+        {
+            for i in 0..d.tag_count {
+                tags.push((*d.tags.add(i)).name.as_str().to_lowercase());
+            }
+        }
         let out = Decl {
             name: d.name.as_str().to_string(),
             version: d.version.as_str().to_string(),
             bifs,
             classes,
             datasources,
+            tags,
             abi_major: d.abi_major,
             tier: d.tier,
         };
@@ -750,11 +762,12 @@ fn cmd_list(_args: &[String]) -> i32 {
     }
     for e in loaded {
         println!(
-            "  ok {} {} — {} bif(s), {} class(es)",
+            "  ok {} {} — {} bif(s), {} class(es), {} tag(s)",
             e.name,
             e.version,
             e.module.bifs.len(),
-            e.module.classes.len()
+            e.module.classes.len(),
+            e.module.tags.len()
         );
     }
     0

@@ -925,6 +925,8 @@ fn decl_requiring(tier: u32) -> abi::ModuleDecl {
         qoq_fn_count: 0,
         drivers: std::ptr::null(),
         driver_count: 0,
+        tags: std::ptr::null(),
+        tag_count: 0,
     }
 }
 
