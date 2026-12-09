@@ -846,7 +846,7 @@ pub fn parse(html: &str, body_fragment: bool) -> (Html, JsoupMeta) {
     let tok = Tokenizer::new(JsoupTokens { tb, st: st.clone() }, TokenizerOpts::default());
     let input = BufferQueue::default();
     input.push_back(StrTendril::from_slice(html));
-    while let TokenizerResult::Script(_) = tok.feed(&input) {}
+    while !matches!(tok.feed(&input), TokenizerResult::Done) {}
     tok.end();
     let dom = tok.sink.tb.sink.finish();
     let meta = st.meta.take();
