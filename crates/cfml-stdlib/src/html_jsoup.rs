@@ -846,7 +846,10 @@ pub fn parse(html: &str, body_fragment: bool) -> (Html, JsoupMeta) {
     let tok = Tokenizer::new(JsoupTokens { tb, st: st.clone() }, TokenizerOpts::default());
     let input = BufferQueue::default();
     input.push_back(StrTendril::from_slice(html));
-    while let TokenizerResult::Script(_) = tok.feed(&input) {}
+    // Feed until Done: Script and EncodingIndicator (after a charset <meta>) are
+    // browser pauses (run a script, re-decode bytes) that mean nothing here, as
+    // the shim runs no scripts and parses an already-decoded string (GH #563).
+    while !matches!(tok.feed(&input), TokenizerResult::Done) {}
     tok.end();
     let dom = tok.sink.tb.sink.finish();
     let meta = st.meta.take();

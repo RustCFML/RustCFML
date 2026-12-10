@@ -109,6 +109,28 @@ assertTrue( "a body fragment sits inside the document shell"
           , findNoCase( "<body>", frag.toString() ) > 0 );
 assert( "and body().html() is the fragment", frag.body().html(), '<p class="cell">only me</p>' );
 
+// ---- a charset <meta> does not end the parse --------------------------------
+// html5ever pauses its tokenizer on a charset <meta> (so a browser can re-decode
+// the bytes); the parse loop must carry on, or everything after the tag is lost.
+// Each input is already a complete document, so with prettyPrint off the
+// output must equal the input exactly: head and body, nothing dropped.
+cases = [
+	  { name="meta charset in head"
+	  , html='<html><head><meta charset="utf-8"><title>T</title></head><body><p>Hello</p></body></html>' }
+	, { name="http-equiv charset in head"
+	  , html='<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><style>p{}</style></head><body><p>Hello</p></body></html>' }
+	, { name="meta charset in body"
+	  , html='<html><head></head><body><p>Before</p><meta charset="utf-8"><p>After</p></body></html>' }
+	, { name="script"
+	  , html='<html><head></head><body><p>Before</p><script>var a = 1;</script><p>After</p></body></html>' }
+];
+for ( c in cases ) {
+	mdoc = jsoup.parse( c.html );
+	mdoc.outputSettings().prettyPrint( false );
+	assert( c.name & " keeps the whole document", mdoc.html(), c.html );
+}
+assertTrue( "a charset meta in a body fragment keeps what follows", jsoup.parseBodyFragment( '<meta charset="utf-8"><p>frag</p>' ).body().html() contains "<p>frag</p>" );
+
 // ---- refusals -------------------------------------------------------------
 // Jsoup.clean() is a sanitiser with a Whitelist policy model that has no
 // equivalent here; substituting AntiSamy would silently apply different rules.
