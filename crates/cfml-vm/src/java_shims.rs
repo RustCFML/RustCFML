@@ -7984,6 +7984,48 @@ pub fn java_compare_to(a: &CfmlValue, b: &CfmlValue) -> Option<i32> {
     }
 }
 
+// ---- java.lang.ThreadLocal ----
+// One slot per OS thread, keyed by the thread id inside the shim's shared
+// backing, so a value set on a cfthread is not visible to the request thread
+// (and vice versa) — the property callers rely on. TestBox's BaseSpec keeps its
+// per-spec stats in one. `withInitial(supplier)` is static and not supported.
+pub const THREAD_LOCAL_CLASS: &str = "java.lang.threadlocal";
+
+fn thread_local_key() -> String {
+    format!("{:?}", std::thread::current().id())
+}
+
+pub fn handle_java_threadlocal(
+    method: &str,
+    args: Vec<CfmlValue>,
+    object: &CfmlValue,
+) -> CfmlResult {
+    if method == "init" {
+        return Ok(CfmlValue::strukt(java_shim_map(THREAD_LOCAL_CLASS)));
+    }
+    let CfmlValue::Struct(shim) = object else {
+        return Ok(CfmlValue::Null);
+    };
+    let slot = format!("__tl_{}", thread_local_key());
+    match method {
+        "get" => Ok(shim
+            .with_map(|m| m.get(&slot).cloned())
+            .unwrap_or(CfmlValue::Null)),
+        "set" => {
+            shim.insert(slot, args.into_iter().next().unwrap_or(CfmlValue::Null));
+            Ok(CfmlValue::Null)
+        }
+        "remove" => {
+            shim.remove(&slot);
+            Ok(CfmlValue::Null)
+        }
+        _ => Err(CfmlError::runtime(format!(
+            "ThreadLocal.{}() is not supported by RustCFML's shim.",
+            method
+        ))),
+    }
+}
+
 // ---- java.util.concurrent.atomic.* ----
 // The value lives in the shim struct's shared backing, so every reference sees
 // a write, and compareAndSet/getAndSet/increment* run under the struct's
