@@ -46,6 +46,7 @@ include "harness.cfm";
 <cf_runtest file="core/test_component_output_attribute.cfm" />
 <cf_runtest file="core/test_component_outside_element.cfm" />
 <cf_runtest file="core/test_cfthread_component_method_scope.cfm" />
+<cf_runtest file="core/test_forin_bracket_target.cfm" />
 <cf_runtest file="core/test_bare_call_caller_stack_leak.cfm" />
 <cf_runtest file="core/test_defaulted_param_variables_clobber.cfm" />
 <cf_runtest file="core/test_scope_named_default_param.cfm" />

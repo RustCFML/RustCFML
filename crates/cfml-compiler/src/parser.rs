@@ -2412,6 +2412,49 @@ impl Parser {
         })
     }
 
+    /// True when the tokens ahead are `ident (.name | [expr])* in` with at
+    /// least one `[...]` segment — the bracket form of a for-in loop variable.
+    fn for_in_bracket_target_ahead(&self) -> bool {
+        let mut la = 0;
+        if !(self.is_property_name_at(la) || matches!(self.peek(la), Token::This)) {
+            return false;
+        }
+        la += 1;
+        let mut saw_bracket = false;
+        loop {
+            if matches!(self.peek(la), Token::Dot) && self.is_property_name_at(la + 1) {
+                la += 2;
+            } else if matches!(self.peek(la), Token::LBracket) {
+                let mut depth = 0usize;
+                loop {
+                    match self.peek(la) {
+                        Token::LBracket => depth += 1,
+                        Token::RBracket => {
+                            depth -= 1;
+                            if depth == 0 {
+                                la += 1;
+                                break;
+                            }
+                        }
+                        Token::Eof => return false,
+                        _ => {}
+                    }
+                    la += 1;
+                }
+                saw_bracket = true;
+            } else {
+                break;
+            }
+        }
+        saw_bracket && matches!(self.peek(la), Token::In)
+    }
+
+    /// Parses the `ident (.name | [expr])*` target of a bracket for-in, stopping
+    /// before `in`.
+    fn parse_postfix_target_for_in(&mut self) -> Result<Expression, ParseError> {
+        self.parse_expression()
+    }
+
     fn parse_for_statement(&mut self) -> Result<CfmlNode, ParseError> {
         let loc = self.current_location();
         self.consume(&Token::LParen)?;
@@ -2474,6 +2517,43 @@ impl Parser {
                     }))));
                 }
             }
+        }
+
+        // for-in over an indexed target: `for (var local["key"] in s)`,
+        // `for (x[i].y in s)`. Lucee accepts any assignable expression as the
+        // loop variable. Lowered to a function-local temp plus an assignment at
+        // the top of the body, so the target is written exactly as `t = tmp`
+        // would be.
+        if self.for_in_bracket_target_ahead() {
+            let uniq = self.current;
+            let target = self.parse_postfix_target_for_in()?;
+            self.advance(); // consume 'in'
+            let iterable = self.parse_expression()?;
+            self.consume(&Token::RParen)?;
+            let mut body = self.parse_block_or_statement()?;
+            let tmp = format!("__forin_target_{}", uniq);
+            body.insert(
+                0,
+                Statement::Expression(ExpressionStatement {
+                    expr: Expression::BinaryOp(Box::new(BinaryOp {
+                        left: Box::new(target),
+                        operator: BinaryOpType::Assign,
+                        right: Box::new(Expression::Identifier(Identifier {
+                            name: tmp.clone(),
+                            location: loc,
+                        })),
+                        location: loc,
+                    })),
+                    location: loc,
+                }),
+            );
+            return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+                var_declared: true,
+                variable: tmp,
+                iterable,
+                body,
+                location: loc,
+            }))));
         }
 
         // Standard C-style for loop: for (init; condition; increment)
