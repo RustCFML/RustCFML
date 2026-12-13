@@ -22722,6 +22722,13 @@ impl CfmlVirtualMachine {
                                         &CfmlValue::Null,
                                     )
                                 }
+                                java_shims::THREAD_LOCAL_CLASS => {
+                                    java_shims::handle_java_threadlocal(
+                                        "init",
+                                        empty_args,
+                                        &CfmlValue::Null,
+                                    )
+                                }
                                 java_shims::ATOMIC_BOOLEAN_CLASS => {
                                     java_shims::handle_java_atomicboolean(
                                         "init",
@@ -32459,6 +32466,9 @@ impl CfmlVirtualMachine {
                     }
                     "java.util.concurrent.concurrenthashmap" => {
                         handle_java_concurrenthashmap(&m, all_args, object)
+                    }
+                    java_shims::THREAD_LOCAL_CLASS => {
+                        java_shims::handle_java_threadlocal(&m, all_args, object)
                     }
                     java_shims::ATOMIC_BOOLEAN_CLASS => {
                         java_shims::handle_java_atomicboolean(&m, all_args, object)

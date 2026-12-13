@@ -87,6 +87,7 @@ Unless noted as *(indirect)*, each class is constructible via `createObject("jav
 | `java.util.concurrent.ExecutorCompletionService` | `init(executor)`, `submit(task)`, `poll()`/`take()` (FIFO completed futures) |
 | `java.util.concurrent.TimeUnit` | constant fields `NANOSECONDS`…`DAYS`; `toString()`/`name()` |
 | `java.util.concurrent.ThreadFactory` | `newThread(runnable)` |
+| `java.lang.ThreadLocal` | `init()`, `get()`, `set(v)`, `remove()`. One slot per OS thread (a value set on the request thread is not visible in a `cfthread`, and vice versa); `get()` is `null` until set. Static `withInitial(supplier)` and `initialValue()` are not supported |
 | `java.util.concurrent.ConcurrentHashMap` | `init()`, `put(k, v)`, `putIfAbsent(k, v)`, `get(k)`, `getOrDefault(k, d)`, `replace(k, v)`, `remove(k)`, `containsKey(k)`, `keys()`/`keySet()`/`values()`, `entrySet()` (→ `Map.Entry` array), `size()`, `isEmpty()`, `clear()`. `compute`/`computeIfAbsent`/`computeIfPresent`/`merge` **throw** — they need a remapping function the shim cannot invoke |
 | `java.util.concurrent.ConcurrentLinkedQueue` *(aliases `LinkedQueue`, `LinkedBlockingQueue`, `ArrayBlockingQueue`)* | `init()`, `add(v)`/`offer(v)`, `poll()`, `peek()`, `remove()`, `contains(v)`, `drainTo(sink[, max])`, `iterator()` (→ `Iterator`), `size()`, `isEmpty()`, `clear()`. `take()` **throws** — it would have to block |
 
