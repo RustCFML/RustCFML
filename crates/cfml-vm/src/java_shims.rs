@@ -7985,14 +7985,69 @@ pub fn java_compare_to(a: &CfmlValue, b: &CfmlValue) -> Option<i32> {
 }
 
 // ---- java.lang.ThreadLocal ----
-// One slot per OS thread, keyed by the thread id inside the shim's shared
+// One slot per OS thread, keyed by a per-thread id inside the shim's shared
 // backing, so a value set on a cfthread is not visible to the request thread
-// (and vice versa) — the property callers rely on. TestBox's BaseSpec keeps its
-// per-spec stats in one. `withInitial(supplier)` is static and not supported.
+// (and vice versa) -- the property callers rely on. TestBox's BaseSpec keeps its
+// per-spec stats in one. Static withInitial(supplier) is not supported.
+//
+// Java drops a thread's ThreadLocal values when the thread dies. The shim does
+// the same: each thread remembers (weakly) every ThreadLocal it wrote to, and a
+// thread-local guard removes that thread's slot from each of them when the
+// thread exits. Without this a long-lived ThreadLocal (say, in the application
+// scope) would keep one slot per pool thread that ever touched it, forever.
 pub const THREAD_LOCAL_CLASS: &str = "java.lang.threadlocal";
 
-fn thread_local_key() -> String {
-    format!("{:?}", std::thread::current().id())
+/// Source of per-thread ids for ThreadLocal slots. ThreadId::as_u64 is not
+/// stable and ThreadId's Debug text is not a guaranteed format, so the shim
+/// numbers threads itself. Ids are never reused.
+static NEXT_THREAD_LOCAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// This thread's slot key, plus the ThreadLocal shims it holds a slot in.
+/// Dropped when the thread exits, which clears those slots.
+struct ThreadLocalSlots {
+    key: String,
+    touched: std::cell::RefCell<Vec<cfml_common::dynamic::WeakStruct>>,
+}
+
+impl ThreadLocalSlots {
+    fn new() -> Self {
+        let id = NEXT_THREAD_LOCAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ThreadLocalSlots {
+            key: format!("__tl_{}", id),
+            touched: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Remember the shim weakly, so the ThreadLocal itself can still be freed.
+    fn track(&self, shim: &cfml_common::dynamic::CfmlStruct) {
+        let weak = shim.weak_backing();
+        let mut touched = self.touched.borrow_mut();
+        touched.retain(|w| w.strong_count() > 0);
+        if !touched.iter().any(|w| w.ptr_eq(&weak)) {
+            touched.push(weak);
+        }
+    }
+
+    fn untrack(&self, shim: &cfml_common::dynamic::CfmlStruct) {
+        let weak = shim.weak_backing();
+        self.touched
+            .borrow_mut()
+            .retain(|w| w.strong_count() > 0 && !w.ptr_eq(&weak));
+    }
+}
+
+impl Drop for ThreadLocalSlots {
+    fn drop(&mut self) {
+        for weak in self.touched.get_mut().drain(..) {
+            if let Some(shim) = cfml_common::dynamic::CfmlStruct::from_weak_backing(&weak) {
+                shim.remove(&self.key);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_LOCAL_SLOTS: ThreadLocalSlots = ThreadLocalSlots::new();
 }
 
 pub fn handle_java_threadlocal(
@@ -8006,23 +8061,99 @@ pub fn handle_java_threadlocal(
     let CfmlValue::Struct(shim) = object else {
         return Ok(CfmlValue::Null);
     };
-    let slot = format!("__tl_{}", thread_local_key());
+    // try_with fails only while this thread is being torn down; its slots are
+    // being cleared then anyway, so the call behaves as if nothing were set.
+    let Ok(slot) = THREAD_LOCAL_SLOTS.try_with(|t| t.key.clone()) else {
+        return Ok(CfmlValue::Null);
+    };
     match method {
         "get" => Ok(shim
             .with_map(|m| m.get(&slot).cloned())
             .unwrap_or(CfmlValue::Null)),
         "set" => {
+            let _ = THREAD_LOCAL_SLOTS.try_with(|t| t.track(shim));
             shim.insert(slot, args.into_iter().next().unwrap_or(CfmlValue::Null));
             Ok(CfmlValue::Null)
         }
         "remove" => {
             shim.remove(&slot);
+            let _ = THREAD_LOCAL_SLOTS.try_with(|t| t.untrack(shim));
             Ok(CfmlValue::Null)
         }
         _ => Err(CfmlError::runtime(format!(
             "ThreadLocal.{}() is not supported by RustCFML's shim.",
             method
         ))),
+    }
+}
+
+#[cfg(test)]
+mod thread_local_tests {
+    use super::*;
+
+    fn slot_count(tl: &CfmlValue) -> usize {
+        let CfmlValue::Struct(s) = tl else { panic!("not a struct") };
+        s.with_map(|m| m.keys().filter(|k| k.starts_with("__tl_")).count())
+    }
+
+    fn new_tl() -> CfmlValue {
+        handle_java_threadlocal("init", vec![], &CfmlValue::Null).unwrap()
+    }
+
+    fn set(tl: &CfmlValue, v: &str) {
+        handle_java_threadlocal("set", vec![CfmlValue::string(v.to_string())], tl).unwrap();
+    }
+
+    #[test]
+    fn a_finished_threads_slot_is_freed() {
+        let tl = new_tl();
+        set(&tl, "main");
+        let tl2 = tl.clone();
+        std::thread::spawn(move || {
+            set(&tl2, "worker");
+            assert_eq!(slot_count(&tl2), 2);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(slot_count(&tl), 1, "the worker's slot outlived the worker");
+        let v = handle_java_threadlocal("get", vec![], &tl).unwrap();
+        assert_eq!(v.as_string(), "main");
+    }
+
+    #[test]
+    fn many_short_threads_do_not_accumulate_slots() {
+        let tl = new_tl();
+        for i in 0..50 {
+            let t = tl.clone();
+            std::thread::spawn(move || set(&t, &i.to_string())).join().unwrap();
+        }
+        assert_eq!(slot_count(&tl), 0);
+    }
+
+    #[test]
+    fn the_thread_does_not_keep_a_threadlocal_alive() {
+        let tl = new_tl();
+        set(&tl, "x");
+        let CfmlValue::Struct(s) = &tl else { unreachable!() };
+        let weak = s.weak_backing();
+        drop(tl);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn remove_untracks_and_threads_get_distinct_keys() {
+        let tl = new_tl();
+        set(&tl, "x");
+        handle_java_threadlocal("remove", vec![], &tl).unwrap();
+        assert_eq!(slot_count(&tl), 0);
+        let CfmlValue::Struct(s) = &tl else { unreachable!() };
+        let w = s.weak_backing();
+        THREAD_LOCAL_SLOTS.with(|t| assert!(!t.touched.borrow().iter().any(|x| x.ptr_eq(&w))));
+        let here = THREAD_LOCAL_SLOTS.with(|t| t.key.clone());
+        let there = std::thread::spawn(|| THREAD_LOCAL_SLOTS.with(|t| t.key.clone()))
+            .join()
+            .unwrap();
+        assert_ne!(here, there);
     }
 }
 
