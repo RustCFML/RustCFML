@@ -191,6 +191,12 @@ pub trait VmObserver: Send + Sync {
     /// Symmetric with [`Self::on_fn_enter`]; also fires on exception unwind.
     fn on_fn_exit(&self, _f: &FnExit) {}
     fn on_transaction(&self, _t: &TxnEvent) {}
+    /// The id of the span a new child should hang under right now, for observers
+    /// that build a span tree (`otelTraceContext().currentSpanId`). `None` when
+    /// this observer keeps no span stack.
+    fn current_span_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Fans a single VM observer slot out to several subscribers (e.g. the debug
@@ -250,6 +256,9 @@ impl VmObserver for Composite {
         for o in &self.observers {
             o.on_fn_exit(f);
         }
+    }
+    fn current_span_id(&self) -> Option<String> {
+        self.observers.iter().find_map(|o| o.current_span_id())
     }
     fn on_transaction(&self, t: &TxnEvent) {
         for o in &self.observers {

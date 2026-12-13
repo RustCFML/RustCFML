@@ -329,6 +329,36 @@ Semantic conventions emitted: HTTP server (`http.request.method`, `http.route`,
 DB client (`db.system.name`, `db.query.text`, `db.operation.name`,
 `db.namespace`, `db.response.returned_rows`) on query spans.
 
+### Hanging your own spans under the request span
+
+The engine spans the request, its queries and (within `spanDepthCap`) its
+functions. Code that reports spans of its own, such as an APM facade or an
+[extension](extensions.md), should parent them under the request span, or each
+one starts a trace of its own. `otelTraceContext()` returns the request's root
+span and the span currently open:
+
+```cfml
+ctx = otelTraceContext();
+if (ctx.enabled) {
+    // ctx.traceId        32 hex characters
+    // ctx.spanId         16 hex characters, the request root span (stable)
+    // ctx.currentSpanId  the innermost open engine span, or spanId when none is
+    // ctx.sampled        whether the trace is being recorded
+    // ctx.traceparent    W3C traceparent for currentSpanId
+}
+```
+
+It returns `{ enabled: false }` when OpenTelemetry tracing is not configured
+(including metrics-only mode, where there is no root span), so the call is also
+the "is tracing on" test. Parent your span under `currentSpanId` to nest it
+under the engine's own function span; use `spanId` when you need an identifier
+that stays the same for the whole request.
+
+A `cfthread` body sees its request's trace: the same `traceId` and `spanId`, with
+`currentSpanId` fixed to the span that was current where the thread was spawned
+(the thread has no engine spans of its own). Scheduled and async tasks start
+without a trace context, since they outlive the request that submitted them.
+
 > **Metrics-export note.** RustCFML exposes metrics via the standalone
 > `prometheus` crate rather than `opentelemetry-prometheus` (whose release lags
 > the core OTel line and would fork the dependency tree). **Traces** push over

@@ -379,6 +379,14 @@ pub fn begin_request(vm: &mut cfml_vm::CfmlVirtualMachine) -> Option<(Context, S
         (!ts.is_empty()).then_some(ts.as_str()),
     );
     let root = start_root_span(&method, &route, scheme, &route, &server_addr, &client_addr, &parent);
+    {
+        let sc = root.span().span_context().clone();
+        vm.set_otel_trace_context(
+            sc.trace_id().to_string(),
+            sc.span_id().to_string(),
+            sc.is_sampled(),
+        );
+    }
     let observer = std::sync::Arc::new(OtelObserver::new(root.clone(), rt));
     vm.install_observer(observer);
     Some((root, route))
@@ -537,6 +545,13 @@ impl OtelObserver {
 }
 
 impl VmObserver for OtelObserver {
+    fn current_span_id(&self) -> Option<String> {
+        let stack = self.stack.lock().unwrap();
+        let cx = self.parent_cx(&stack);
+        let sc = cx.span().span_context().clone();
+        sc.is_valid().then(|| sc.span_id().to_string())
+    }
+
     fn interest(&self) -> Interest {
         // Functions (span tree), queries (DB spans + metrics), errors (exception
         // events). Templates too — cheap, and they show the include tree.
