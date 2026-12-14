@@ -39,6 +39,7 @@ mod intercepts_objectio;
 mod intercepts_upload;
 mod intercepts_varpath;
 mod intercepts_queryscope;
+mod intercepts_otel;
 mod intercepts_output;
 mod intercepts_realtime;
 mod intercepts_mcp;
@@ -2680,6 +2681,10 @@ pub struct CfmlVirtualMachine {
     /// a `finally`). Nothing is written to `variables`, so a component's shared
     /// scope is never touched.
     query_scope: Vec<cfml_common::dynamic::CfmlQuery>,
+    /// The request's root trace context, set by the CLI when OpenTelemetry is
+    /// on. Read by `otelTraceContext()`, so CFML (or an extension) can parent
+    /// its own spans under the engine's request span.
+    otel_trace: Option<intercepts_otel::TraceContext>,
     /// Is the frame currently executing a custom-tag / `cfmodule` template (or
     /// a template included from one)? Its `arguments` scope is the CALLING
     /// function's, bridged in by [`Self::custom_tag_frame`] so an explicit
@@ -4423,6 +4428,9 @@ pub struct ThreadSeed {
     /// `page_thread_scope` so `run_thread_body` can seed the body's `thread`
     /// scope with them (issue #217).
     pub page_thread_scope: ValueMap,
+    /// The parent's OpenTelemetry trace context at spawn, so the body's
+    /// `otelTraceContext()` continues the request's trace.
+    pub otel_trace: Option<intercepts_otel::TraceContext>,
     /// The thread body (a `function(){...}` closure) to invoke.
     pub closure: CfmlValue,
     /// Passed `cfthread` attributes, exposed as the `attributes` scope.
@@ -5753,6 +5761,7 @@ impl CfmlVirtualMachine {
             frame_ctx: Vec::new(),
             frame_has_local_scope: false,
             query_scope: Vec::new(),
+            otel_trace: None,
             frame_args_explicit_only: false,
             pending_custom_tag_frame: false,
             escaped_local: None,
@@ -7107,6 +7116,7 @@ impl CfmlVirtualMachine {
                 vars
             },
             page_thread_scope: self.page_thread_scope.snapshot(),
+            otel_trace: self.otel_trace_for_spawn(),
             vfs: self.vfs.clone(),
             server_state: self.server_state.clone(),
             application_scope: self.application_scope.clone(),
@@ -7226,6 +7236,7 @@ impl CfmlVirtualMachine {
         // Carry the parent's pre-seeded `thread.*` values so run_thread_body
         // can seed the body's `thread` scope with them (issue #217).
         self.page_thread_scope = CfmlStruct::new(seed.page_thread_scope);
+        self.otel_trace = seed.otel_trace;
         (seed.closure, seed.attributes)
     }
 
@@ -19399,6 +19410,15 @@ impl CfmlVirtualMachine {
                 return self.dispatch_query_scope(&name_lower, args);
             }
 
+            if intercepts_otel::handles(&name_lower) {
+                // A function the application defines under this name wins: a
+                // new, non-standard built-in must not change existing code.
+                if let Some(user_func) = self.user_defined_otel_trace_context(parent_locals) {
+                    return self.execute_function_with_args(&user_func, args, Some(parent_locals));
+                }
+                return Ok(self.otel_trace_context_value());
+            }
+
             if intercepts_varpath::handles(&name_lower) {
                 match self.dispatch_varpath(&name_lower, args.clone(), parent_locals) {
                     Err(e) if intercepts_common::is_unhandled(&e) => {} // fall through
@@ -30469,6 +30489,9 @@ impl CfmlVirtualMachine {
         own_request_scope: bool,
     ) -> ThreadSeed {
         let mut seed = self.build_thread_seed(body, None);
+        // A task outlives the request that submitted it (a schedule runs for
+        // days): it must not claim that request's trace.
+        seed.otel_trace = None;
         if own_request_scope {
             seed.own_request_scope = true;
             // Don't keep the submitting request's scope alive for the life of

@@ -934,6 +934,7 @@ pub fn get_builtin_functions() -> HashMap<String, BuiltinFunction> {
     f.insert("__querySetRow".to_string(), fn_query_move_cursor as BuiltinFunction);
     f.insert("__queryScopePush".to_string(), fn_query_scope_stub as BuiltinFunction);
     f.insert("__queryScopePop".to_string(), fn_query_scope_stub as BuiltinFunction);
+    f.insert("otelTraceContext".to_string(), fn_otel_trace_context_stub as BuiltinFunction);
     // QoQ custom-function registration (VM-intercepted).
     f.insert("queryRegisterFunction".to_string(), fn_query_register_function_stub as BuiltinFunction);
 
@@ -20813,6 +20814,14 @@ fn fn_query_current_row(args: Vec<CfmlValue>) -> CfmlResult {
 /// stack lives in the VM, so outside it there is nothing to push onto.
 fn fn_query_scope_stub(_args: Vec<CfmlValue>) -> CfmlResult {
     Err(CfmlError::runtime("__queryScopePush/__queryScopePop require the VM".into()))
+}
+
+/// `otelTraceContext()`: the VM answers it from the request's root span (see
+/// `intercepts_otel.rs`). Without a VM (a bare builtin call) tracing is off.
+fn fn_otel_trace_context_stub(_args: Vec<CfmlValue>) -> CfmlResult {
+    let mut s = ValueMap::default();
+    s.insert("enabled".to_string(), CfmlValue::Bool(false));
+    Ok(CfmlValue::strukt(s))
 }
 
 fn fn_query_move_cursor(args: Vec<CfmlValue>) -> CfmlResult {
