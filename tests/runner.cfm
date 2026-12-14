@@ -1285,6 +1285,7 @@ include "harness.cfm";
 <cf_runtest file="observe/test_debug_footer.cfm" rustcfmlOnly="true" />
 <cf_runtest file="observe/test_profiler.cfm" />
 <cf_runtest file="observe/test_otel_trace_context.cfm" rustcfmlOnly="true" why="otelTraceContext() is a RustCFML function; Lucee has no such BIF" />
+<cf_runtest file="observe/test_otel_trace_context_udf_wins.cfm" />
 
 <!--- Declared parameter/return types are enforced (docs/known-issues.md §29). --->
 <cf_runtest file="functions/test_fn_type_enforcement.cfm" />

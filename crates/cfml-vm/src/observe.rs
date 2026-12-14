@@ -194,6 +194,11 @@ pub trait VmObserver: Send + Sync {
     /// The id of the span a new child should hang under right now, for observers
     /// that build a span tree (`otelTraceContext().currentSpanId`). `None` when
     /// this observer keeps no span stack.
+    ///
+    /// Called from CFML (`otelTraceContext()`) and when a `cfthread` is spawned,
+    /// never from inside another hook callback. An implementation that guards
+    /// its span stack with a lock takes that lock here, so calling this from a
+    /// callback that already holds it would deadlock.
     fn current_span_id(&self) -> Option<String> {
         None
     }

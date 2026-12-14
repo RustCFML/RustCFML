@@ -19411,6 +19411,11 @@ impl CfmlVirtualMachine {
             }
 
             if intercepts_otel::handles(&name_lower) {
+                // A function the application defines under this name wins: a
+                // new, non-standard built-in must not change existing code.
+                if let Some(user_func) = self.user_defined_otel_trace_context(parent_locals) {
+                    return self.execute_function_with_args(&user_func, args, Some(parent_locals));
+                }
                 return Ok(self.otel_trace_context_value());
             }
 

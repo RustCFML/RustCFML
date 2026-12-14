@@ -889,6 +889,7 @@ mod tests {
     #[test]
     fn observer_builds_span_tree() {
         use opentelemetry_sdk::trace::InMemorySpanExporter;
+        let _tracer = GLOBAL_TRACER.lock().unwrap_or_else(|e| e.into_inner());
 
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
@@ -964,5 +965,70 @@ mod tests {
             "inner span should carry an exception event"
         );
         assert!(matches!(inner.status, Status::Error { .. }), "inner status = Error");
+    }
+
+    /// Both observer tests replace the global tracer provider, so they take turns.
+    static GLOBAL_TRACER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `current_span_id()` (what `otelTraceContext().currentSpanId` reports) tracks
+    /// the innermost open span the observer recorded, exported through an in-memory
+    /// exporter so the ids can be compared with the real spans.
+    #[test]
+    fn current_span_id_follows_the_open_span_stack() {
+        use opentelemetry_sdk::trace::InMemorySpanExporter;
+        let _tracer = GLOBAL_TRACER.lock().unwrap_or_else(|e| e.into_inner());
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        global::set_tracer_provider(provider.clone());
+        let rt = OtelRuntime {
+            depth_cap: 8,
+            allow: vec!["*".to_string()],
+            metrics: None,
+            traces: true,
+            metrics_path: "/__rustcfml/metrics".to_string(),
+            jvm_compat: false,
+        };
+
+        let root = start_root_span(
+            "GET", "/ctx", "http", "/ctx", "localhost", "127.0.0.1",
+            &parent_context(None, None),
+        );
+        let root_sc = root.span().span_context().clone();
+        let hex = |s: &str, n: usize| s.len() == n && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        // The formats the CFML side reports: 32 and 16 lowercase hex characters.
+        assert!(hex(&root_sc.trace_id().to_string(), 32));
+        assert!(hex(&root_sc.span_id().to_string(), 16));
+
+        let obs = OtelObserver::new(root.clone(), &rt);
+        // No engine span open: the request root.
+        assert_eq!(obs.current_span_id(), Some(root_sc.span_id().to_string()));
+
+        obs.on_fn_enter(&FnEnter { name: "outer", called_name: "outer", depth: 0 });
+        let outer_id = obs.current_span_id().unwrap();
+        assert_ne!(outer_id, root_sc.span_id().to_string());
+        obs.on_fn_enter(&FnEnter { name: "inner", called_name: "inner", depth: 1 });
+        let inner_id = obs.current_span_id().unwrap();
+        assert_ne!(inner_id, outer_id);
+
+        // A function that is not spanned (over the depth cap) leaves the top alone.
+        obs.on_fn_enter(&FnEnter { name: "tooDeep", called_name: "tooDeep", depth: 99 });
+        assert_eq!(obs.current_span_id().as_deref(), Some(inner_id.as_str()));
+        obs.on_fn_exit(&FnExit { name: "tooDeep", depth: 99, is_error: false });
+
+        obs.on_fn_exit(&FnExit { name: "inner", depth: 1, is_error: false });
+        assert_eq!(obs.current_span_id().as_deref(), Some(outer_id.as_str()));
+        obs.on_fn_exit(&FnExit { name: "outer", depth: 0, is_error: false });
+        assert_eq!(obs.current_span_id(), Some(root_sc.span_id().to_string()));
+        end_root_span(&root, 200);
+
+        // The ids reported were the ids of the exported spans.
+        provider.force_flush().ok();
+        let spans = exporter.get_finished_spans().unwrap();
+        let id_of = |n: &str| spans.iter().find(|s| s.name == n).unwrap().span_context.span_id().to_string();
+        assert_eq!(id_of("outer"), outer_id);
+        assert_eq!(id_of("inner"), inner_id);
     }
 }
