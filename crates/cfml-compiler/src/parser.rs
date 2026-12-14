@@ -2449,12 +2449,6 @@ impl Parser {
         saw_bracket && matches!(self.peek(la), Token::In)
     }
 
-    /// Parses the `ident (.name | [expr])*` target of a bracket for-in, stopping
-    /// before `in`.
-    fn parse_postfix_target_for_in(&mut self) -> Result<Expression, ParseError> {
-        self.parse_expression()
-    }
-
     fn parse_for_statement(&mut self) -> Result<CfmlNode, ParseError> {
         let loc = self.current_location();
         self.consume(&Token::LParen)?;
@@ -2526,8 +2520,8 @@ impl Parser {
         // would be.
         if self.for_in_bracket_target_ahead() {
             let uniq = self.current;
-            let target = self.parse_postfix_target_for_in()?;
-            self.advance(); // consume 'in'
+            let target = self.parse_expression()?;
+            self.consume(&Token::In)?;
             let iterable = self.parse_expression()?;
             self.consume(&Token::RParen)?;
             let mut body = self.parse_block_or_statement()?;

@@ -70,5 +70,74 @@ function plain() {
 }
 assert("plain var loop variable", plain(), "Q7");
 
+// an array-index target, then a member of the struct it holds
+function viaArrayIndexTarget() {
+    var x = [{}, {}];
+    var i = 2;
+    for (x[i].y in [10, 20, 30]) { }
+    return x[2].y & "|" & structCount(x[1]) & "|" & structCount(x[2]);
+}
+assert("x[i].y writes the member of the indexed element", viaArrayIndexTarget(), "30|0|1");
+
+function viaArrayIndexNoVar() {
+    var x = [{}, {}, {}];
+    var seen = [];
+    for (var x[1].y in ["p", "q"]) { arrayAppend(seen, x[1].y); }
+    return arrayToList(seen) & "|" & structCount(x[2]) & "|" & structCount(x[3]);
+}
+assert("x[1].y with var iterates and leaves other elements alone", viaArrayIndexNoVar(), "p,q|0|0");
+
+function viaArrayElementItself() {
+    var x = [0, 0];
+    for (x[2] in [7, 8, 9]) { }
+    return arrayToList(x);
+}
+assert("an array element itself is a valid target", viaArrayElementItself(), "0,9");
+
+// nested bracket loops and two loops in one function use distinct temps
+function nestedBracketLoops() {
+    var h = {};
+    var out = "";
+    for (h["a"] in [1, 2]) {
+        for (h["b"] in [10, 20]) {
+            out &= (h.a + h.b) & ",";
+        }
+    }
+    for (h["c"] in [5]) { out &= h.c; }
+    return out;
+}
+assert("nested and sequential bracket loops do not collide", nestedBracketLoops(), "11,21,12,22,5");
+
+// the hidden loop helper is not part of the local scope listing
+function localListing() {
+    var holder = {};
+    for (holder["v"] in [1, 2]) { }
+    return uCase(structKeyList(local)) & "|" & findNoCase("forin", serializeJSON(local));
+}
+assert("local scope lists only real locals", localListing(), "HOLDER|0");
+
+// template top level (no function, no local scope)
+topLevel = {};
+for (topLevel["v"] in [1, 2, 3]) { }
+assert("top level: struct member target", topLevel.v, 3);
+
+topArr = [{}, {}];
+topI = 2;
+for (topArr[topI].y in [10, 20, 30]) { }
+assert("top level: x[i].y target", topArr[2].y & "|" & structCount(topArr[1]), "30|0");
+
+// (`var` with a bracket target outside a function is not tested: on Lucee a
+// top-level `var` means the local scope, which does not exist there.)
+
+assert("top level: no helper leaks into variables", findNoCase("forin", structKeyList(variables)), 0);
+
+// component method
+fx = new ForInBracketTargetFixture();
+assert("method: variables-scope target", fx.fillVariables(), 3);
+assert("method: this-scope target", fx.fillThis(), "b");
+assert("method: this scope holds the result", fx.bag.cur, "b");
+assert("method: local scope lists only real locals", uCase(fx.localKeys()), "HOLDER");
+assert("method: local scope serialization has no helper", fx.localJson(), 0);
+
 suiteEnd();
 </cfscript>
