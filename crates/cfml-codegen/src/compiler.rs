@@ -3212,7 +3212,8 @@ impl CfmlCompiler {
     }
 
     fn stmt_line(stmt: &Statement) -> Option<usize> {
-        Self::stmt_line_u32(stmt).map(|l| l as usize)
+        // Line 0 is `SourceLocation::SYNTHETIC`: generated code has no line.
+        Self::stmt_line_u32(stmt).filter(|&l| l != 0).map(|l| l as usize)
     }
 
     fn stmt_line_u32(stmt: &Statement) -> Option<u32> {
@@ -3891,6 +3892,12 @@ impl CfmlCompiler {
             let mut end_jumps = vec![jump_end_idx];
 
             for (_i, else_if) in if_stmt.else_if.iter().enumerate() {
+                // An `else if` condition runs on a line of its own; without this
+                // an error in it, or a sample taken there, reports the last
+                // statement of the arm before it.
+                if !else_if.location.is_synthetic() {
+                    instructions.push(BytecodeOp::LineInfo(else_if.location.start.line as usize, 0));
+                }
                 let jf_idx = self.emit_cond_jump_false(&else_if.condition, instructions);
 
                 for s in &else_if.body {
@@ -4592,6 +4599,7 @@ impl CfmlCompiler {
                 then_branch: vec![Statement::Break(Break { label: None, location: loc })],
                 else_if: Vec::new(),
                 else_branch: None,
+                else_location: None,
                 location: loc,
             })),
             // The loop variable is assigned exactly as the source spells it, so
@@ -4619,6 +4627,7 @@ impl CfmlCompiler {
                     expr: call("__cfloop_file_close", vec![ident(&handle)]),
                     location: loc,
                 })]),
+                finally_location: Some(cfml_common::position::SourceLocation::SYNTHETIC),
                 location: loc,
             }),
             instructions,

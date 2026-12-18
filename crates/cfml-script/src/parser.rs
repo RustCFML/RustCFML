@@ -2545,6 +2545,7 @@ impl Parser {
 
         let mut else_if = Vec::new();
         let mut else_branch = None;
+        let mut else_location = None;
 
         // Handle any interleaving of `else if`, `else elseif`, standalone
         // `elseif` (one keyword, no leading `else`), and a terminal `else`.
@@ -2561,13 +2562,14 @@ impl Parser {
             }
         };
         loop {
+            let arm_loc = self.current_location();
             if self.match_token(&Token::ElseIf) {
                 // standalone `elseif (…) {…}`
                 self.consume(&Token::LParen)?;
                 let cond = self.parse_expression()?;
                 self.consume(&Token::RParen)?;
                 let body = parse_branch_body(self)?;
-                else_if.push(ElseIf { condition: cond, body });
+                else_if.push(ElseIf { condition: cond, body, location: arm_loc });
             } else if self.match_token(&Token::Else) {
                 if self.match_token(&Token::If) || self.match_token(&Token::ElseIf) {
                     // `else if (…)` / `else elseif (…)`
@@ -2575,9 +2577,10 @@ impl Parser {
                     let cond = self.parse_expression()?;
                     self.consume(&Token::RParen)?;
                     let body = parse_branch_body(self)?;
-                    else_if.push(ElseIf { condition: cond, body });
+                    else_if.push(ElseIf { condition: cond, body, location: arm_loc });
                 } else {
                     // terminal `else`
+                    else_location = Some(arm_loc);
                     else_branch = Some(parse_branch_body(self)?);
                     break;
                 }
@@ -2591,6 +2594,7 @@ impl Parser {
             then_branch,
             else_if,
             else_branch,
+            else_location,
             location: loc,
         })
     }
@@ -3258,6 +3262,7 @@ impl Parser {
                     }),
                     set_row(ident(&cur_tmp)),
                 ]),
+                finally_location: Some(SourceLocation::SYNTHETIC),
                 location: loc,
             });
             // Run [hoist…, loop] exactly once via a one-shot `for`.
@@ -3437,8 +3442,10 @@ impl Parser {
 
         let mut cases = Vec::new();
         let mut default_case = None;
+        let mut default_location = None;
 
         while !self.check(&Token::RBrace) && !self.is_at_end() {
+            let arm_loc = self.current_location();
             if self.match_token(&Token::Case) {
                 let mut values = vec![self.parse_expression()?];
                 while self.match_token(&Token::Comma) {
@@ -3466,8 +3473,9 @@ impl Parser {
                     }
                 }
 
-                cases.push(SwitchCase { values, body });
+                cases.push(SwitchCase { values, body, location: arm_loc });
             } else if self.match_token(&Token::Default) {
+                default_location = Some(arm_loc);
                 self.consume(&Token::Colon)?;
 
                 let mut body = Vec::new();
@@ -3499,6 +3507,7 @@ impl Parser {
             expression,
             cases,
             default_case,
+            default_location,
             location: loc,
         })
     }
@@ -3508,8 +3517,13 @@ impl Parser {
         let body = self.parse_block()?;
         let mut catches = Vec::new();
         let mut finally_body = None;
+        let mut finally_location = None;
 
-        while self.match_token(&Token::Catch) {
+        loop {
+            let catch_loc = self.current_location();
+            if !self.match_token(&Token::Catch) {
+                break;
+            }
             self.consume(&Token::LParen)?;
 
             // catch (type varname) or catch (varname) or catch (any e)
@@ -3547,10 +3561,13 @@ impl Parser {
                 var_type,
                 var_name,
                 body: catch_body,
+                location: catch_loc,
             });
         }
 
+        let finally_loc = self.current_location();
         if self.match_token(&Token::Finally) {
+            finally_location = Some(finally_loc);
             finally_body = Some(self.parse_block()?);
         }
 
@@ -3558,6 +3575,7 @@ impl Parser {
             body,
             catches,
             finally_body,
+            finally_location,
             location: loc,
         })
     }
@@ -3642,6 +3660,7 @@ impl Parser {
             then_branch: vec![assign_stmt],
             else_if: vec![],
             else_branch: None,
+            else_location: None,
             location: loc,
         })))
     }
@@ -3883,6 +3902,7 @@ impl Parser {
             then_branch: vec![base_stmt, validate_stmt],
             else_if: vec![],
             else_branch: None,
+            else_location: None,
             location: loc,
         })))
     }
@@ -4708,6 +4728,7 @@ impl Parser {
                                 })))],
                                 else_if: vec![],
                                 else_branch: None,
+                                else_location: None,
                                 location: loc,
                             })));
                         }
@@ -4721,6 +4742,7 @@ impl Parser {
                             then_branch,
                             else_if: vec![],
                             else_branch: None,
+                            else_location: None,
                             location: loc,
                         })));
                     }
@@ -4928,6 +4950,7 @@ impl Parser {
                     body,
                     catches: vec![],
                     finally_body: Some(vec![lock_end]),
+                    finally_location: Some(SourceLocation::SYNTHETIC),
                     location: loc,
                 });
                 // if (__cflock_start(attrs)) { try { body } finally { __cflock_end } } —
@@ -4937,6 +4960,7 @@ impl Parser {
                     then_branch: vec![try_stmt],
                     else_if: vec![],
                     else_branch: None,
+                    else_location: None,
                     location: loc,
                 }));
                 CfmlNode::Statement(Statement::Output(Output {
@@ -5046,8 +5070,10 @@ impl Parser {
                         var_type: Some("any".to_string()),
                         var_name: "__txn_e".to_string(),
                         body: vec![rollback, rethrow],
+                        location: SourceLocation::SYNTHETIC,
                     }],
                     finally_body: Some(vec![end]),
+                    finally_location: Some(SourceLocation::SYNTHETIC),
                     location: loc,
                 });
                 CfmlNode::Statement(Statement::Output(Output {
@@ -5298,6 +5324,7 @@ impl Parser {
             body,
             catches: vec![],
             finally_body: Some(vec![lock_end]),
+            finally_location: Some(SourceLocation::SYNTHETIC),
             location: loc,
         });
 
@@ -5309,6 +5336,7 @@ impl Parser {
                 then_branch: vec![try_stmt],
                 else_if: vec![],
                 else_branch: None,
+                else_location: None,
                 location: loc,
             }))],
             location: loc,
@@ -8887,6 +8915,7 @@ fn try_lower_dynamic_param(
             then_branch: vec![assign],
             else_if: vec![],
             else_branch: None,
+            else_location: None,
             location: loc,
         })))
     } else {
@@ -8937,6 +8966,7 @@ fn try_lower_dynamic_param(
             then_branch: vec![assign],
             else_if: vec![],
             else_branch: None,
+            else_location: None,
             location: loc,
         })))
     }

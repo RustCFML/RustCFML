@@ -170,6 +170,8 @@ pub struct If {
     pub then_branch: Vec<Statement>,
     pub else_if: Vec<ElseIf>,
     pub else_branch: Option<Vec<Statement>>,
+    /// The `else` keyword of the terminal `else`, when there is one.
+    pub else_location: Option<SourceLocation>,
     pub location: SourceLocation,
 }
 
@@ -177,6 +179,9 @@ pub struct If {
 pub struct ElseIf {
     pub condition: Expression,
     pub body: Vec<Statement>,
+    /// From the `else if` / `elseif` keyword. Each arm of a decision has a
+    /// location of its own, so a consumer can attribute execution to the arm.
+    pub location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +189,8 @@ pub struct Switch {
     pub expression: Expression,
     pub cases: Vec<SwitchCase>,
     pub default_case: Option<Vec<Statement>>,
+    /// The `default` label, when there is one.
+    pub default_location: Option<SourceLocation>,
     pub location: SourceLocation,
 }
 
@@ -191,6 +198,8 @@ pub struct Switch {
 pub struct SwitchCase {
     pub values: Vec<Expression>,
     pub body: Vec<Statement>,
+    /// From the `case` keyword.
+    pub location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +254,8 @@ pub struct Try {
     pub body: Vec<Statement>,
     pub catches: Vec<Catch>,
     pub finally_body: Option<Vec<Statement>>,
+    /// The `finally` keyword, when there is one.
+    pub finally_location: Option<SourceLocation>,
     pub location: SourceLocation,
 }
 
@@ -253,6 +264,8 @@ pub struct Catch {
     pub var_type: Option<String>,
     pub var_name: String,
     pub body: Vec<Statement>,
+    /// From the `catch` keyword.
+    pub location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
