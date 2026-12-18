@@ -2290,7 +2290,9 @@ the line otherwise flaps 503/200 on alternate requests). Shedding is rate-limite
 to one pass per 2 s.
 
 **What it measures.** The number the OS or container kills on: cgroup
-`memory.current` when a cgroup limit exists, else `/proc/self/statm` resident
+working set (`memory.current` minus inactive file cache, the Kubernetes
+definition; raw `memory.current` includes page cache and drifts to the limit on
+a healthy server) when a cgroup limit exists, else `/proc/self/statm` resident
 (Linux), `proc_pid_rusage` `ri_phys_footprint` (macOS), mimalloc's `current_rss`
 as the last resort. ⚠️ mimalloc's RSS was tried first and is WRONG on macOS: it
 counts pages already released with `MADV_FREE` (reclaimed lazily), read 763 M
