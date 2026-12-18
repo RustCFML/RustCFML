@@ -48618,8 +48618,15 @@ pub(crate) fn arith_operand(v: &CfmlValue) -> Result<f64, CfmlError> {
 /// are all true while `2 == "true"` is false (2 ≠ 1). `None` for anything else,
 /// including the empty string (`isBoolean("")` is false → `"" == "false"` false).
 fn bool_literal_to_num(s: &str) -> Option<f64> {
+    // Arithmetic path: Lucee's toDoubleValue trims all whitespace first.
+    bool_literal_strict(s.trim())
+}
+
+/// Like [`bool_literal_to_num`] but WITHOUT trimming, as Lucee's
+/// `Decision.isBoolean` / `OpUtil.compare`: `"true " == "true"` is false
+/// (GH #576). Used by equality; arithmetic keeps the trimming variant.
+fn bool_literal_strict(s: &str) -> Option<f64> {
     // No lowercased copy: this runs on every string `==`, mostly to say "no".
-    let s = s.trim();
     if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") {
         Some(1.0)
     } else if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
@@ -48680,9 +48687,9 @@ pub(crate) fn cfml_equal(a: &CfmlValue, b: &CfmlValue) -> bool {
             // numerically (the bool literal → 1/0): `"yes" == "true"` and
             // `"1" == "true"` are true, `"yes" == "no"` is false. Otherwise a
             // plain case-insensitive string compare.
-            if bool_literal_to_num(x).is_some() || bool_literal_to_num(y).is_some() {
-                let nx = bool_literal_to_num(x).or_else(|| x.trim().parse::<f64>().ok());
-                let ny = bool_literal_to_num(y).or_else(|| y.trim().parse::<f64>().ok());
+            if bool_literal_strict(x).is_some() || bool_literal_strict(y).is_some() {
+                let nx = bool_literal_strict(x).or_else(|| x.trim().parse::<f64>().ok());
+                let ny = bool_literal_strict(y).or_else(|| y.trim().parse::<f64>().ok());
                 if let (Some(a), Some(b)) = (nx, ny) {
                     return a == b;
                 }
@@ -48726,7 +48733,7 @@ pub(crate) fn cfml_equal(a: &CfmlValue, b: &CfmlValue) -> bool {
         // both true. An integer spelling still compares exactly, so i64 values
         // beyond f64's 2^53 keep matching themselves.
         (CfmlValue::String(s), CfmlValue::Int(i)) | (CfmlValue::Int(i), CfmlValue::String(s)) => {
-            if let Some(n) = bool_literal_to_num(s) {
+            if let Some(n) = bool_literal_strict(s) {
                 return n == *i as f64;
             }
             if let Ok(n) = s.trim().parse::<i64>() {
@@ -48736,7 +48743,7 @@ pub(crate) fn cfml_equal(a: &CfmlValue, b: &CfmlValue) -> bool {
         }
         (CfmlValue::String(s), CfmlValue::Double(d))
         | (CfmlValue::Double(d), CfmlValue::String(s)) => {
-            if let Some(n) = bool_literal_to_num(s) {
+            if let Some(n) = bool_literal_strict(s) {
                 return n == *d;
             }
             cfml_common::numeric::numeric_string_value(s).map_or(false, |n| n == *d)
@@ -48744,7 +48751,7 @@ pub(crate) fn cfml_equal(a: &CfmlValue, b: &CfmlValue) -> bool {
         (CfmlValue::String(s), CfmlValue::Bool(b)) | (CfmlValue::Bool(b), CfmlValue::String(s)) => {
             // Empty string is NOT a boolean (isBoolean("") is false), so comparison fails.
             // Matches Lucee/ACF: "" == false returns false.
-            match s.to_lowercase().trim() {
+            match s.to_lowercase().as_str() {
                 "true" | "yes" => *b,
                 "false" | "no" => !*b,
                 _ => {
