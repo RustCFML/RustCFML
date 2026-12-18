@@ -7,6 +7,14 @@ suiteBegin("CFScript Tag Statements");
 
 setting requesttimeout="60";
 assertTrue("setting requesttimeout parsed", true);
+// The request timeout clock runs from the START of the request and this file is
+// included into the one-request runner. Disarm it (0 = no timeout, both engines)
+// so a slow run (debug build, loaded box) isn't aborted mid-suite.
+setting requesttimeout="0";
+setting requesttimeout="1";
+setting requesttimeout="0";
+sleep(1300); // would abort the request here if 0 had not disarmed the 1s limit
+assertTrue("setting requesttimeout=0 disarms a previously armed limit", true);
 
 setting showdebugoutput="false";
 assertTrue("setting showdebugoutput parsed", true);
