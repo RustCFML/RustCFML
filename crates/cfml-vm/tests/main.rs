@@ -60,6 +60,7 @@ mod session_store_read_amplification;
 mod session_writeback;
 mod static_block_throws;
 mod string_member_regex;
+mod tag_positions;
 mod web_scopes_golden;
 mod xreq_appscope_dispatch;
 mod xreq_exists_cache;
