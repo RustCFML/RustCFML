@@ -40,5 +40,24 @@ myFn = function() { return 1; };
 assertTrue("isCustomFunction(fn)", isCustomFunction(myFn));
 assertFalse("isCustomFunction('nope')", isCustomFunction("nope"));
 
+// --- GH #576: boolean literals are NOT trimmed (Lucee parity) ---
+assertFalse("isBoolean('true ')", isBoolean("true "));
+assertFalse("isBoolean(' true')", isBoolean(" true"));
+assertTrue("isBoolean('true')", isBoolean("true"));
+assertTrue("isBoolean('12 ') numeric still trims", isBoolean("12 "));
+assertFalse("'true  ' == 'true'", "true  " == "true");
+assertFalse("' true' == 'true'", " true" == "true");
+assertFalse("'yes ' == 'yes'", "yes " == "yes");
+assertFalse("'false ' == 'false'", "false " == "false");
+assertFalse("'true ' == 'TRUE'", "true " == "TRUE");
+assertFalse("'true  ' eq 'true'", "true  " eq "true");
+assertFalse("'true ' == true", "true " == true);
+assertTrue("'TRUE' == 'true'", "TRUE" == "true");
+assertTrue("'yes' == 'true'", "yes" == "true");
+assertFalse("'abc ' == 'abc'", "abc " == "abc");
+assertTrue("'12 ' == '12'", "12 " == "12");
+assertEquals_576 = "yes " + 1;
+assert("'yes ' + 1 trims in arithmetic", assertEquals_576, 2);
+
 suiteEnd();
 </cfscript>

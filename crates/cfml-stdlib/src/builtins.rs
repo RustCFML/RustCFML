@@ -5342,7 +5342,9 @@ fn fn_is_boolean(args: Vec<CfmlValue>) -> CfmlResult {
         Some(CfmlValue::Bool(_)) => Ok(CfmlValue::Bool(true)),
         Some(CfmlValue::Int(_)) | Some(CfmlValue::Double(_)) => Ok(CfmlValue::Bool(true)),
         Some(CfmlValue::String(s)) => {
-            let lower = s.trim().to_lowercase();
+            // Lucee's literal check (Decision.isBoolean) does NOT trim:
+            // isBoolean("true ") is false. Only the numeric fallback trims.
+            let lower = s.to_lowercase();
             Ok(CfmlValue::Bool(
                 matches!(lower.as_str(), "true" | "false" | "yes" | "no")
                 || s.trim().parse::<f64>().is_ok()
