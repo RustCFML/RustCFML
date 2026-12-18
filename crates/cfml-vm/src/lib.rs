@@ -24653,9 +24653,14 @@ impl CfmlVirtualMachine {
                         // getPageContext().getRequestTimeout() reports Lucee-style ms.
                         if let Some(v) = opts.data_get("requesttimeout")
                         {
-                            let secs = v.as_string().trim().parse::<f64>().unwrap_or(0.0);
-                            if secs > 0.0 {
-                                self.request_timeout_ms = (secs * 1000.0) as i64;
+                            // 0 disarms the timeout (Lucee parity); the
+                            // clock still runs from request start, so only
+                            // 0 or a limit above elapsed time keeps a long
+                            // request alive.
+                            if let Ok(secs) = v.as_string().trim().parse::<f64>() {
+                                if secs >= 0.0 {
+                                    self.request_timeout_ms = (secs * 1000.0) as i64;
+                                }
                             }
                         }
                         // showDebugOutput — page-level suppress-only gate for the
