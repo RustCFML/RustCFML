@@ -7,15 +7,26 @@ pub struct Position {
     /// compile-time allocation. No source file reaches 4 billion lines.
     pub line: u32,
     pub column: u32,
+    /// 0-based index of the character in the lexed source (a Unicode scalar
+    /// index, not a byte offset: the lexer works on `Vec<char>`). It is
+    /// relative to the text the lexer was given, so until the tag front-end
+    /// parses templates directly it is an offset into the *preprocessed*
+    /// script for tag files. Convert with a source index to get byte or
+    /// UTF-16 offsets. `u32` for the same reason as `line`.
+    pub offset: u32,
 }
 
 impl Position {
     pub fn new(line: usize, column: usize) -> Self {
-        Self { line: line as u32, column: column as u32 }
+        Self { line: line as u32, column: column as u32, offset: 0 }
+    }
+
+    pub fn at(line: usize, column: usize, offset: usize) -> Self {
+        Self { line: line as u32, column: column as u32, offset: offset as u32 }
     }
 
     pub fn start() -> Self {
-        Self { line: 1, column: 1 }
+        Self { line: 1, column: 1, offset: 0 }
     }
 }
 
