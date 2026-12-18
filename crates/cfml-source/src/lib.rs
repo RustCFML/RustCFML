@@ -4,6 +4,7 @@
 //! No dependencies, so it compiles first.
 
 pub mod lowering;
+pub mod marks;
 pub mod position;
 pub mod query_options;
 pub mod scan;
