@@ -37,6 +37,39 @@ jobs:
       - name: cargo test -p cfml-vm
         run: cargo test -p cfml-vm
 
+  # Every other job builds on the newest stable (and releases on the PGO-pinned
+  # toolchain), so nothing proved `rust-version` was true: code or a lockfile
+  # bump that needs a newer compiler got in unnoticed. This compiles on exactly
+  # the declared minimum. The version is read from Cargo.toml, so raising the
+  # MSRV is a one-line change there and this job follows.
+  msrv:
+    name: MSRV build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          set -euo pipefail
+          v=$(sed -nE 's/^rust-version = "([0-9.]+)"/\1/p' Cargo.toml | head -1)
+          [ -n "$v" ] || { echo "::error::no rust-version in Cargo.toml"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "MSRV: $v"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+          targets: wasm32-unknown-unknown
+
+      # --locked: the lockfile is what ships, so a dependency update that
+      # raised its own MSRV must fail here, not be re-resolved around.
+      - name: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
+
+      - name: cargo check (wasm members)
+        run: cargo check --locked -p cfml-worker -p rustcfml-wasm --target wasm32-unknown-unknown
+
   cfml:
     name: CFML suite (CLI + serve)
     runs-on: ubuntu-latest
