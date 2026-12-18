@@ -1895,13 +1895,13 @@ fn compile_and_run(
         // Pre-process: convert CFML tags to script if needed
         let source = if tag_parser::has_cfml_tags(source) {
             let converted = match source_file.as_deref() {
-                Some(f) => tag_parser::tags_to_script_checked_at(source, f),
-                None => tag_parser::tags_to_script_checked(source),
+                Some(f) => tag_parser::tags_to_script_marked_at(source, f),
+                None => tag_parser::tags_to_script_marked(source),
             }
             .map_err(|msg| CfmlRunError { output: String::new(), message: msg })?;
             if debug {
                 println!("=== TAG CONVERSION ===");
-                println!("{}", converted);
+                println!("{}", tag_parser::strip_source_marks(&converted));
                 println!();
             }
             converted

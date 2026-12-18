@@ -1608,17 +1608,18 @@ fn load_or_compile(
     let needs_tag_parse =
         cfml_compiler::tag_parser::has_cfml_tags(&source_code) || is_template_ext;
     let source_code = if needs_tag_parse {
-        let converted = cfml_compiler::tag_parser::tags_to_script_checked_at(&source_code, path)
+        let converted = cfml_compiler::tag_parser::tags_to_script_marked_at(&source_code, path)
             .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?;
         if std::env::var("RUSTCFML_DUMP_TAGS").is_ok() {
             eprintln!(
                 "=== TAG CONVERTED: {} ===\n{}\n=== END ===",
-                path, converted
+                path,
+                cfml_compiler::tag_parser::strip_source_marks(&converted)
             );
         }
         converted
     } else if source_code.contains(cfml_compiler::tag_parser::FENCE) {
-        cfml_compiler::tag_parser::script_islands_checked_at(&source_code, path)
+        cfml_compiler::tag_parser::script_islands_marked_at(&source_code, path)
             .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?
     } else {
         source_code
