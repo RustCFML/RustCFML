@@ -19388,6 +19388,45 @@ impl CfmlVirtualMachine {
         result
     }
 
+    /// Coerce a sort-comparator result to a sign-bearing integer.
+    fn sort_cmp_value(r: &CfmlValue) -> i64 {
+        match r {
+            CfmlValue::Int(v) => *v,
+            CfmlValue::Double(d) => *d as i64,
+            CfmlValue::Bool(b) => *b as i64,
+            CfmlValue::String(s) => s.trim().parse::<f64>().unwrap_or(0.0) as i64,
+            _ => 0,
+        }
+    }
+
+    /// Stable top-down merge sort calling `cmp(left, right)`; the result is
+    /// the comparator's value for `cmp(right_item, left_item)` as seen by the
+    /// callback, and the right item is emitted first only when it is `< 0`.
+    fn stable_merge_sort(
+        items: Vec<CfmlValue>,
+        cmp: &mut dyn FnMut(&CfmlValue, &CfmlValue) -> Result<i64, CfmlError>,
+    ) -> Result<Vec<CfmlValue>, CfmlError> {
+        if items.len() < 2 {
+            return Ok(items);
+        }
+        let mut right = items;
+        let left = right.drain(..right.len() / 2).collect::<Vec<_>>();
+        let left = Self::stable_merge_sort(left, cmp)?;
+        let right = Self::stable_merge_sort(right, cmp)?;
+        let mut out = Vec::with_capacity(left.len() + right.len());
+        let (mut li, mut ri) = (left.into_iter().peekable(), right.into_iter().peekable());
+        while let (Some(l), Some(r)) = (li.peek(), ri.peek()) {
+            if cmp(l, r)? < 0 {
+                out.push(ri.next().unwrap());
+            } else {
+                out.push(li.next().unwrap());
+            }
+        }
+        out.extend(li);
+        out.extend(ri);
+        Ok(out)
+    }
+
     /// Call a function value. Only the user-function fast path lives here; the
     /// builtin matching and the VM intercept chain are in
     /// [`Self::call_function_slow`], kept out of line on purpose. LLVM gives a
@@ -19629,46 +19668,24 @@ impl CfmlVirtualMachine {
                 "arraysort" if matches!(args.get(1), Some(CfmlValue::Function(_))) => {
                     if let Some(CfmlValue::Array(arr)) = args.first() {
                         let callback = args[1].clone();
-                        let mut items = arr.snapshot();
-                        // Stable insertion sort matching Lucee: move each element
-                        // left past its neighbour while cmp(item, leftNeighbour) < 0.
-                        // For any consistent (antisymmetric) comparator this is
-                        // identical to "swap left,right while cmp(left,right) > 0";
-                        // it only differs for the degenerate always-negative
-                        // comparator TestBox uses to REVERSE an array (a `()=>-1`
-                        // comparator fully reverses on Lucee, was a no-op here —
-                        // GH #233 nested-beforeEach ordering). Mirrors the
-                        // `arr.sort(fn)` member handler.
-                        let n = items.len();
-                        let mut i = 1;
-                        while i < n {
-                            let mut j = i;
-                            while j > 0 {
-                                let cb_args = vec![items[j].clone(), items[j - 1].clone()];
-                                self.closure_parent_writeback = None;
-                                self.closure_parent_deletes = None;
-                                let r = self.call_function(&callback, cb_args, parent_locals)?;
-                                if let Some(ref wb) = self.closure_parent_writeback {
-                                    Self::write_back_to_captured_scope(&callback, wb);
-                                }
-                                let cmp = match r {
-                                    CfmlValue::Int(v) => v,
-                                    CfmlValue::Double(d) => d as i64,
-                                    CfmlValue::Bool(b) => if b { 1 } else { 0 },
-                                    CfmlValue::String(ref s) => {
-                                        s.trim().parse::<f64>().unwrap_or(0.0) as i64
-                                    }
-                                    _ => 0,
-                                };
-                                if cmp < 0 {
-                                    items.swap(j - 1, j);
-                                    j -= 1;
-                                } else {
-                                    break;
-                                }
+                        let items = arr.snapshot();
+                        // Stable merge sort, O(n log n) comparator calls (GH #574;
+                        // this was an insertion sort, n^2/4 calls). The right
+                        // element is taken first only when cmp(right, left) < 0,
+                        // which reproduces the old insertion sort's result for any
+                        // consistent comparator AND for the degenerate always-
+                        // negative comparator TestBox uses to REVERSE an array
+                        // (GH #233). Mirrors the `arr.sort(fn)` member handler.
+                        let items = Self::stable_merge_sort(items, &mut |l, r| {
+                            let cb_args = vec![r.clone(), l.clone()];
+                            self.closure_parent_writeback = None;
+                            self.closure_parent_deletes = None;
+                            let res = self.call_function(&callback, cb_args, parent_locals)?;
+                            if let Some(ref wb) = self.closure_parent_writeback {
+                                Self::write_back_to_captured_scope(&callback, wb);
                             }
-                            i += 1;
-                        }
+                            Ok(Self::sort_cmp_value(&res))
+                        })?;
                         arr.with_write(|v| *v = items);
                         // GH #430: the STANDALONE BIF reports `true`, like its
                         // sort-type twin. (The `arr.sort(fn)` member handler
@@ -33673,50 +33690,23 @@ impl CfmlVirtualMachine {
                     // fall through to arraySort for the string sort-type form.
                     if matches!(extra_args.first(), Some(CfmlValue::Function(_))) {
                         let callback = extra_args.first().cloned().unwrap();
-                        let mut items = arr.snapshot();
-                        let n = items.len();
-                        // Stable insertion sort matching Lucee: move each element
-                        // left while cmp(item, leftNeighbour) < 0. Identical to the
-                        // old "cmp(left,right) > 0" test for any consistent
-                        // comparator; differs only for a degenerate always-negative
-                        // comparator (which fully reverses on Lucee). See GH #233
-                        // and the standalone arraySort handler for the full note.
-                        let mut i = 1;
-                        while i < n {
-                            let mut j = i;
-                            while j > 0 {
-                                let cb_args = vec![items[j].clone(), items[j - 1].clone()];
-                                self.closure_parent_writeback = None;
-                                self.closure_parent_deletes = None;
-                                let r =
-                                    self.call_function(&callback, cb_args, &self.callback_scope(&callback, caller_locals))?;
-                                if let Some(ref wb) = self.closure_parent_writeback {
-                                    Self::write_back_to_captured_scope(&callback, wb);
-                                }
-                                let cmp = match r {
-                                    CfmlValue::Int(v) => v,
-                                    CfmlValue::Double(d) => d as i64,
-                                    CfmlValue::Bool(b) => {
-                                        if b {
-                                            1
-                                        } else {
-                                            0
-                                        }
-                                    }
-                                    CfmlValue::String(ref s) => {
-                                        s.trim().parse::<f64>().unwrap_or(0.0) as i64
-                                    }
-                                    _ => 0,
-                                };
-                                if cmp < 0 {
-                                    items.swap(j - 1, j);
-                                    j -= 1;
-                                } else {
-                                    break;
-                                }
+                        let items = arr.snapshot();
+                        // Stable merge sort (GH #574) — see the standalone
+                        // arraySort handler for why cmp(right, left) < 0.
+                        let items = Self::stable_merge_sort(items, &mut |l, r| {
+                            let cb_args = vec![r.clone(), l.clone()];
+                            self.closure_parent_writeback = None;
+                            self.closure_parent_deletes = None;
+                            let res = self.call_function(
+                                &callback,
+                                cb_args,
+                                &self.callback_scope(&callback, caller_locals),
+                            )?;
+                            if let Some(ref wb) = self.closure_parent_writeback {
+                                Self::write_back_to_captured_scope(&callback, wb);
                             }
-                            i += 1;
-                        }
+                            Ok(Self::sort_cmp_value(&res))
+                        })?;
                         arr.with_write(|v| *v = items);
                         return Ok(object.clone());
                     }
