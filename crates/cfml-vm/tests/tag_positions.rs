@@ -12,7 +12,7 @@
 //!   * a probe that drifts and is NOT listed fails the test (new regression);
 //!   * a probe that is listed but now reports the right line fails the test
 //!     (delete it from the list — progress must be locked in).
-//! `BLESS=1 cargo test -p cfml-vm --test tag_positions` rewrites the list.
+//! `BLESS=1 cargo test -p cfml-vm --test integration tag_positions` rewrites the list.
 
 use cfml_codegen::{compiler::CfmlCompiler, BytecodeOp};
 use cfml_compiler::{parser::Parser, tag_parser};
@@ -28,9 +28,9 @@ fn to_script(source: &str, path: &str) -> String {
     let lower = path.to_lowercase();
     let template_ext = lower.ends_with(".cfm");
     if tag_parser::has_cfml_tags(source) || template_ext {
-        tag_parser::tags_to_script_checked_at(source, path).expect("tag preprocess")
+        tag_parser::tags_to_script_marked_at(source, path).expect("tag preprocess")
     } else if source.contains(tag_parser::FENCE) {
-        tag_parser::script_islands_checked_at(source, path).expect("tag islands")
+        tag_parser::script_islands_marked_at(source, path).expect("tag islands")
     } else {
         source.to_string()
     }
