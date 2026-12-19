@@ -13071,6 +13071,15 @@ impl CfmlVirtualMachine {
                         ip = self.route_call_error(e, &mut stack)?;
                     }
                 }
+                BytecodeOp::UnsetPath(path) if self.null_keeps_key(path) => {
+                    // `nullSupport = true`: a null assignment is a real store, not a
+                    // delete. The guard is `JumpIfNotNull; Pop; UnsetPath; Jump(end);
+                    // <store>`: put the null back and step over the `Jump`, so the
+                    // ordinary store op (slot, closure env, scope routing and all)
+                    // runs with a null value.
+                    stack.push(CfmlValue::Null);
+                    ip += 1;
+                }
                 BytecodeOp::UnsetPath(path) => {
                     if let Err(e) = ops::locals::op_unset_path(self, func, &mut locals, &mut slots, &closure_env, &mut inherited_or_param_keys, effective_local_mode_modern, path) {
                         ip = self.route_call_error(e, &mut stack)?;
