@@ -367,6 +367,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_nesting_limits.cfm" rustcfmlOnly="true" why="Lucee has no fixed JSON/XML depth limit (it runs until the JVM stack overflows), so inputs just over RustCFML's 512/1024 limits do not throw there" />
 <cf_runtest file="stdlib/test_utility.cfm" />
 <cf_runtest file="stdlib/test_encoding_functions.cfm" />
+<cf_runtest file="stdlib/test_charsetencode_bom.cfm" />
 <cf_runtest file="stdlib/test_url_encoder_policies.cfm" />
 <cf_runtest file="stdlib/test_binarydecode_excess_padding.cfm" />
 <cf_runtest file="stdlib/test_base64_hex_codec.cfm" />
