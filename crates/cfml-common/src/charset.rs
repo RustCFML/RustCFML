@@ -75,6 +75,9 @@ pub fn resolve(name: &str) -> Option<Charset> {
 /// Encode text. A character the target cannot represent becomes `?`, which is
 /// what Java's encoders (and therefore Lucee) substitute.
 pub fn encode(text: &str, cs: Charset) -> Vec<u8> {
+    // A lone surrogate (held as a private-use marker, see `utf16`) is `?`.
+    let text_lossy = crate::utf16::lossy_java(text);
+    let text: &str = &text_lossy;
     match cs {
         Charset::Utf8 => text.as_bytes().to_vec(),
         Charset::Utf16Bom => {

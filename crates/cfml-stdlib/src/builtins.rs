@@ -1420,7 +1420,7 @@ fn get_bytes(args: &[CfmlValue], idx: usize) -> Vec<u8> {
                 other => other.as_string().trim().parse::<i64>().unwrap_or(0) as u8,
             })
             .collect(),
-        Some(other) => other.as_string().into_bytes(),
+        Some(other) => cfml_common::utf16::lossy_java(&other.as_string()).into_owned().into_bytes(),
         None => Vec::new(),
     }
 }
@@ -1606,10 +1606,10 @@ fn fn_len(args: Vec<CfmlValue>) -> CfmlResult {
         // byte gap of every multibyte char — the `▾` twisties in a writeDump —
         // and re-appended the tail of the delayed-Sticker `<!--ds:…:ds-->` marker
         // into the response).
-        Some(CfmlValue::String(s)) => Ok(CfmlValue::Int(s.chars().count() as i64)),
+        Some(CfmlValue::String(s)) => Ok(CfmlValue::Int(cfml_common::utf16::unit_len(s) as i64)),
         Some(CfmlValue::Bool(_)) | Some(CfmlValue::Int(_)) | Some(CfmlValue::Double(_))
         | Some(CfmlValue::DateTime(_)) => Ok(
-            CfmlValue::Int(args.first().unwrap().as_string().chars().count() as i64),
+            CfmlValue::Int(cfml_common::utf16::unit_len(&args.first().unwrap().as_string()) as i64),
         ),
         Some(CfmlValue::Array(a)) => Ok(CfmlValue::Int(a.len() as i64)),
         Some(CfmlValue::Struct(s)) => Ok(CfmlValue::Int(s.len() as i64)),
@@ -1617,7 +1617,7 @@ fn fn_len(args: Vec<CfmlValue>) -> CfmlResult {
         // Lucee@7 parity: len(q.col) treats the column as a string and returns
         // the first row's stringified length. This deliberately disagrees with
         // arrayLen() — which errors instead, matching Lucee's stricter rules.
-        Some(v @ CfmlValue::QueryColumn(..)) => Ok(CfmlValue::Int(v.as_string().chars().count() as i64)),
+        Some(v @ CfmlValue::QueryColumn(..)) => Ok(CfmlValue::Int(cfml_common::utf16::unit_len(&v.as_string()) as i64)),
         _ => Ok(CfmlValue::Int(0)),
     }
 }
@@ -1761,12 +1761,30 @@ fn replace_nocase_str(string: &str, find: &str, replace_with: &str, all: bool) -
 /// Byte offset in `s` for the given 0-based CHARACTER index. Returns `s.len()`
 /// when the index is at or past the end (usable directly as a search start).
 fn char_index_to_byte(s: &str, char_idx: usize) -> usize {
+    if cfml_common::utf16::has_wide(s) {
+        // The index counts UTF-16 units: an astral char takes two. An index
+        // that lands inside one rounds up to the next char boundary.
+        let mut units = 0usize;
+        for (b, c) in s.char_indices() {
+            if units >= char_idx {
+                return b;
+            }
+            units += wide_units(c);
+        }
+        return s.len();
+    }
     s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or_else(|| s.len())
+}
+
+/// UTF-16 units one char of a string occupies (a lone-surrogate marker is one).
+#[inline]
+fn wide_units(c: char) -> usize {
+    if (c as u32) >= 0x10000 && cfml_common::utf16::marker_unit(c).is_none() { 2 } else { 1 }
 }
 
 /// 0-based CHARACTER count preceding the given byte offset in `s`.
 fn byte_to_char_index(s: &str, byte_idx: usize) -> usize {
-    s[..byte_idx.min(s.len())].chars().count()
+    cfml_common::utf16::unit_len(&s[..byte_idx.min(s.len())])
 }
 
 /// Argument `idx` as a shared string handle: the caller's own `Arc` when it is
@@ -1804,6 +1822,9 @@ fn substr_value(s: Arc<String>, from: usize, to: usize) -> CfmlValue {
 struct CharIndexMemo {
     string: std::sync::Weak<String>,
     ascii: bool,
+    /// Has a 4-byte char (astral or lone-surrogate marker): positions are
+    /// UTF-16 units, not chars, so the unit-aware slow paths apply.
+    wide: bool,
     char_idx: usize,
     byte_off: usize,
 }
@@ -1836,6 +1857,7 @@ fn char_to_byte_memo(s: &Arc<String>, char_idx: usize) -> Option<usize> {
             *memo = Some(CharIndexMemo {
                 string: Arc::downgrade(s),
                 ascii: text.is_ascii(),
+                wide: cfml_common::utf16::has_wide(text),
                 char_idx: 0,
                 byte_off: 0,
             });
@@ -1863,6 +1885,43 @@ fn char_to_byte_memo(s: &Arc<String>, char_idx: usize) -> Option<usize> {
         m.byte_off = bo;
         Some(bo)
     })
+}
+
+/// Whether `s` holds a 4-byte char, so positions are UTF-16 code units rather
+/// than chars. Short strings are scanned; long ones go through the memo so a
+/// scan loop (`mid(s, i, 1)` over a big string) does not rescan per call.
+fn is_wide_arc(s: &Arc<String>) -> bool {
+    let text: &str = s.as_str();
+    if text.len() < CHAR_INDEX_MEMO_MIN_LEN {
+        return cfml_common::utf16::has_wide(text);
+    }
+    CHAR_INDEX_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let hit = matches!(&*memo, Some(m) if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)));
+        if !hit {
+            *memo = Some(CharIndexMemo {
+                string: Arc::downgrade(s),
+                ascii: text.is_ascii(),
+                wide: cfml_common::utf16::has_wide(text),
+                char_idx: 0,
+                byte_off: 0,
+            });
+        }
+        memo.as_ref().map_or(false, |m| m.wide)
+    })
+}
+
+/// Unit-aware `mid` on a string holding astral chars / lone surrogates.
+/// `start` is a 0-based unit index; a cut inside an astral char yields the
+/// surrogate half (Java semantics).
+fn wide_mid(s: &str, start: usize, len: Option<usize>) -> String {
+    let units = cfml_common::utf16::to_units(s);
+    let from = start.min(units.len());
+    let to = match len {
+        Some(n) => from.saturating_add(n).min(units.len()),
+        None => units.len(),
+    };
+    cfml_common::utf16::from_units(&units[from..to])
 }
 
 /// Whether the memo (filled by [`char_to_byte_memo`]) knows `s` to be ASCII.
@@ -1896,6 +1955,9 @@ fn byte_to_char_memo(s: &Arc<String>, from_char: usize, from_byte: usize, byte_o
 /// Find must be too — a byte-based position desynced with Mid on any non-ASCII
 /// string (GitHub #248).
 fn find_substr_char(haystack: &Arc<String>, needle: &str, start_char: usize) -> i64 {
+    if is_wide_arc(haystack) || cfml_common::utf16::has_wide(needle) {
+        return wide_find(haystack, needle, start_char, false);
+    }
     let Some(byte_start) = char_to_byte_memo(haystack, start_char) else {
         return 0;
     };
@@ -1903,6 +1965,32 @@ fn find_substr_char(haystack: &Arc<String>, needle: &str, start_char: usize) -> 
         Some(bpos) => (byte_to_char_memo(haystack, start_char, byte_start, byte_start + bpos) + 1) as i64,
         None => 0,
     }
+}
+
+/// Unit-wise substring search for strings with astral chars / lone surrogates.
+/// `start` is a 0-based unit index; returns a 1-based unit position or 0.
+fn wide_find(haystack: &str, needle: &str, start: usize, nocase: bool) -> i64 {
+    let fold = |u: u16| -> u16 {
+        if !nocase {
+            return u;
+        }
+        match char::from_u32(u as u32) {
+            Some(c) => {
+                let f = simple_upper(c) as u32;
+                if f <= 0xFFFF { f as u16 } else { u }
+            }
+            None => u,
+        }
+    };
+    let h: Vec<u16> = cfml_common::utf16::to_units(haystack).into_iter().map(fold).collect();
+    let n: Vec<u16> = cfml_common::utf16::to_units(needle).into_iter().map(fold).collect();
+    if start > h.len() {
+        return 0;
+    }
+    if n.is_empty() {
+        return 0;
+    }
+    h[start..].windows(n.len()).position(|w| w == n.as_slice()).map_or(0, |p| (start + p + 1) as i64)
 }
 
 fn fn_find(args: Vec<CfmlValue>) -> CfmlResult {
@@ -1921,6 +2009,9 @@ fn fn_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
         let substring = get_str(&args, 0);
         let string = arc_str_arg(&args, 1);
         let start = if args.len() >= 3 { get_int(&args, 2)?.max(1) as usize - 1 } else { 0 };
+        if is_wide_arc(&string) || cfml_common::utf16::has_wide(&substring) {
+            return Ok(CfmlValue::Int(wide_find(&string, &substring, start, true)));
+        }
         // ASCII on both sides: fold bytes in place of lowercasing two whole
         // copies per call (offsets are unchanged by ASCII folding).
         if substring.is_ascii() && string.len() >= CHAR_INDEX_MEMO_MIN_LEN {
@@ -1959,6 +2050,16 @@ fn fn_find_one_of(args: Vec<CfmlValue>) -> CfmlResult {
         let chars = get_str(&args, 0);
         let string = get_str(&args, 1);
         let start = if args.len() >= 3 { (get_int(&args, 2)? as usize).saturating_sub(1) } else { 0 };
+        if cfml_common::utf16::has_wide(&string) || cfml_common::utf16::has_wide(&chars) {
+            let set = cfml_common::utf16::to_units(&chars);
+            let hay = cfml_common::utf16::to_units(&string);
+            for (i, u) in hay.iter().enumerate().skip(start) {
+                if set.contains(u) {
+                    return Ok(CfmlValue::Int((i + 1) as i64));
+                }
+            }
+            return Ok(CfmlValue::Int(0));
+        }
         for (i, c) in string.chars().enumerate().skip(start) {
             if chars.contains(c) {
                 return Ok(CfmlValue::Int((i + 1) as i64));
@@ -2005,6 +2106,20 @@ fn fn_mid(args: Vec<CfmlValue>) -> CfmlResult {
     if args.len() >= 2 {
         let string = arc_str_arg(&args, 0);
         let start = (get_int(&args, 1)?.max(1) as usize).saturating_sub(1);
+        if is_wide_arc(&string) {
+            let len = if args.len() >= 3 {
+                let length = get_int(&args, 2)?;
+                if length < -1 {
+                    return Err(CfmlError::expression(format!(
+                        "Parameter 3 of function mid which is now [{length}] must be a non-negative integer or -1 (for string length)"
+                    )));
+                }
+                if length == -1 { None } else { Some(length as usize) }
+            } else {
+                None
+            };
+            return Ok(CfmlValue::string(wide_mid(&string, start, len)));
+        }
         let from = char_to_byte_memo(&string, start).unwrap_or(string.len());
         let rest = &string[from..];
         let slice = if args.len() >= 3 {
@@ -2034,6 +2149,16 @@ fn fn_left(args: Vec<CfmlValue>) -> CfmlResult {
         return Err(CfmlError::runtime("Parameter 2 of function left which is now 0 must be a positive integer".to_string()));
     }
     
+    if is_wide_arc(&string) {
+        let char_count = cfml_common::utf16::unit_len(&string);
+        let take = if count < 0 {
+            let abs_count = count.unsigned_abs() as usize;
+            if abs_count >= char_count { char_count } else { char_count - abs_count }
+        } else {
+            count.min(char_count as i64) as usize
+        };
+        return Ok(CfmlValue::string(wide_mid(&string, 0, Some(take))));
+    }
     // A positive count never needs the total length: `char_offset` already
     // clamps to the end of the string, so `left(big, 5)` is O(5), not O(len).
     if count > 0 {
@@ -2056,6 +2181,16 @@ fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
         return Err(CfmlError::runtime("Parameter 2 of function right which is now 0 must be a positive integer".to_string()));
     }
     
+    if is_wide_arc(&string) {
+        let char_count = cfml_common::utf16::unit_len(&string);
+        let take = if count < 0 {
+            let abs_count = count.unsigned_abs() as usize;
+            if abs_count >= char_count { char_count } else { char_count - abs_count }
+        } else {
+            count.min(char_count as i64) as usize
+        };
+        return Ok(CfmlValue::string(wide_mid(&string, char_count - take, None)));
+    }
     // Positive count: walk back from the end, no full-length count needed.
     if count > 0 {
         let from = char_offset_from_end(&string, count as usize);
@@ -2095,6 +2230,14 @@ fn fn_insert(args: Vec<CfmlValue>) -> CfmlResult {
         // insert_str desynced with the char-based Find/Mid family and could panic
         // on a non-char-boundary offset for non-ASCII input (GitHub #248).
         let pos_char = get_int(&args, 2)?.max(0) as usize;
+        if cfml_common::utf16::has_wide(&string) || cfml_common::utf16::has_wide(&substring) {
+            let mut units = cfml_common::utf16::to_units(&string);
+            if pos_char <= units.len() {
+                let ins = cfml_common::utf16::to_units(&substring);
+                units.splice(pos_char..pos_char, ins);
+            }
+            return Ok(CfmlValue::string(cfml_common::utf16::from_units(&units)));
+        }
         let char_count = string.chars().count();
         let mut result = string.clone();
         if pos_char <= char_count {
@@ -2110,6 +2253,25 @@ fn fn_insert(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_remove_chars(args: Vec<CfmlValue>) -> CfmlResult {
     if args.len() >= 3 {
         let string = get_str(&args, 0);
+        if cfml_common::utf16::has_wide(&string) {
+            let mut units = cfml_common::utf16::to_units(&string);
+            let start = get_int(&args, 1)?;
+            if start < 1 || start > units.len() as i64 {
+                return Err(CfmlError::expression(format!(
+                    "Parameter 2 of function removeChars which is now [{start}] must be a greater 0 and less than the length of the first parameter"
+                )));
+            }
+            let count = get_int(&args, 2)?;
+            if count < 0 {
+                return Err(CfmlError::expression(format!(
+                    "Parameter 3 of function removeChars which is now [{count}] must be a non-negative integer"
+                )));
+            }
+            let start = (start - 1) as usize;
+            let end = start.saturating_add(count as usize).min(units.len());
+            units.drain(start..end);
+            return Ok(CfmlValue::string(cfml_common::utf16::from_units(&units)));
+        }
         let mut chars: Vec<char> = string.chars().collect();
         // Lucee's checks and messages. An unchecked start reached
         // `drain(start..end)` with start > end and panicked the request.
@@ -2151,7 +2313,7 @@ fn fn_span_excluding(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_compare(args: Vec<CfmlValue>) -> CfmlResult {
     let a = args.first().map(|v| v.as_str_cow()).unwrap_or_default();
     let b = args.get(1).map(|v| v.as_str_cow()).unwrap_or_default();
-    Ok(CfmlValue::Int(match a.cmp(&b) {
+    Ok(CfmlValue::Int(match cfml_common::utf16::cmp_units(&a, &b) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -2170,11 +2332,17 @@ fn fn_compare_no_case(args: Vec<CfmlValue>) -> CfmlResult {
 
 fn fn_asc(args: Vec<CfmlValue>) -> CfmlResult {
     let s = get_str(&args, 0);
-    Ok(CfmlValue::Int(s.chars().next().map_or(0, |c| c as i64)))
+    // Java `charAt(0)`: the first UTF-16 unit (an astral char gives its high
+    // surrogate), so a BMP char keeps its code point as before.
+    Ok(CfmlValue::Int(cfml_common::utf16::first_unit(&s) as i64))
 }
 
 fn fn_chr(args: Vec<CfmlValue>) -> CfmlResult {
     let code = get_int(&args, 0)? as u32;
+    // 0xD800..=0xDFFF is one lone surrogate unit (see cfml_common::utf16).
+    if (0xD800..=0xDFFF).contains(&code) {
+        return Ok(CfmlValue::string(cfml_common::utf16::lone_marker(code as u16).to_string()));
+    }
     Ok(CfmlValue::string(
         char::from_u32(code).map_or(String::new(), |c| c.to_string()),
     ))
@@ -2230,7 +2398,7 @@ fn re_find_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
         for cap in caps {
             if let Some((m_start, m_str)) = cap {
                 pos_arr.push(CfmlValue::Int((byte_to_char_index(&string, *m_start) + 1) as i64));
-                len_arr.push(CfmlValue::Int(m_str.chars().count() as i64));
+                len_arr.push(CfmlValue::Int(cfml_common::utf16::unit_len(m_str) as i64));
                 match_arr.push(CfmlValue::string(m_str.clone()));
             } else {
                 pos_arr.push(CfmlValue::Int(0));
@@ -2479,7 +2647,7 @@ fn fn_to_base64(args: Vec<CfmlValue>) -> CfmlResult {
             input_bytes.as_slice()
         }
         _ => {
-            input_string = get_str(&args, 0);
+            input_string = cfml_common::utf16::lossy_java(&get_str(&args, 0)).into_owned();
             input_string.as_bytes()
         }
     };
@@ -2738,6 +2906,8 @@ fn url_encode_impl(s: &str, encoding: UrlEncoding) -> String {
     // escape grow it. The escape path writes the character's UTF-8 into a stack
     // buffer and indexes a hex table: the previous version allocated a `String`
     // per character (`c.to_string()`) plus another per byte (`format!`).
+    let s_lossy = cfml_common::utf16::lossy_java(s);
+    let s: &str = &s_lossy;
     let mut result = String::with_capacity(s.len());
     let mut buf = [0u8; 4];
     for c in s.chars() {
@@ -2920,14 +3090,14 @@ fn pad_spaces(s: &str, left: usize, right: usize) -> String {
 fn fn_ljustify(args: Vec<CfmlValue>) -> CfmlResult {
     let s = get_str(&args, 0);
     let length = justify_length("lJustify", &args, "a positive integer")?;
-    let pad = length.saturating_sub(s.chars().count());
+    let pad = length.saturating_sub(cfml_common::utf16::unit_len(&s));
     Ok(CfmlValue::string(pad_spaces(&s, 0, pad)))
 }
 
 fn fn_rjustify(args: Vec<CfmlValue>) -> CfmlResult {
     let s = get_str(&args, 0);
     let length = justify_length("rJustify", &args, "a positive integer")?;
-    let pad = length.saturating_sub(s.chars().count());
+    let pad = length.saturating_sub(cfml_common::utf16::unit_len(&s));
     Ok(CfmlValue::string(pad_spaces(&s, pad, 0)))
 }
 
@@ -3175,7 +3345,7 @@ fn fn_cjustify(args: Vec<CfmlValue>) -> CfmlResult {
     let length = justify_length("cJustify", &args, "a non-negative integer")?;
     // Characters, not bytes: `cJustify("é", 5)` padded to 4 characters because
     // "é" is two bytes.
-    let chars = s.chars().count();
+    let chars = cfml_common::utf16::unit_len(&s);
     if chars >= length {
         return Ok(CfmlValue::string(s));
     }
@@ -7426,11 +7596,26 @@ fn serialize_value(
 fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
     // Fast path: nothing to escape, one memcpy.
-    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+    // Lucee writes DEL and every UTF-16 surrogate (so an astral char is a
+    // `\ud83d\ude00` pair, a lone surrogate a single escape) as `\uXXXX`;
+    // other non-ASCII text is written raw.
+    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7f || b >= 0xF0) {
         out.push_str(s);
     } else {
         for c in s.chars() {
             match c {
+                c if (c as u32) >= 0x10000 => {
+                    use std::fmt::Write as _;
+                    let mut buf = [0u16; 2];
+                    if let Some(u) = cfml_common::utf16::marker_unit(c) {
+                        let _ = write!(out, "\\u{:04x}", u);
+                    } else {
+                        for u in c.encode_utf16(&mut buf) {
+                            let _ = write!(out, "\\u{:04x}", u);
+                        }
+                    }
+                }
+                '\u{7f}' => out.push_str("\\u007f"),
                 '"' => out.push_str("\\\""),
                 '\\' => out.push_str("\\\\"),
                 '\u{08}' => out.push_str("\\b"),
@@ -8125,19 +8310,26 @@ fn parse_lenient_string(chars: &[char], pos: &mut usize) -> Result<String, Strin
                 'f' => s.push('\u{000C}'),
                 'u' => {
                     let code = parse_lenient_hex4(chars, pos)?;
-                    // Combine a UTF-16 surrogate pair when present.
+                    // Combine a UTF-16 surrogate pair when present; an
+                    // unpaired half is kept as a lone surrogate (Java keeps it).
                     if (0xD800..=0xDBFF).contains(&code)
-                        && *pos + 2 < chars.len()
+                        && *pos + 6 < chars.len()
                         && chars[*pos + 1] == '\\'
                         && chars[*pos + 2] == 'u'
                     {
+                        let save = *pos;
                         *pos += 2; // move onto the second '\uXXXX'
                         let low = parse_lenient_hex4(chars, pos)?;
-                        let combined =
-                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                        if let Some(ch) = char::from_u32(combined) {
-                            s.push(ch);
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            s.push_str(&cfml_common::utf16::from_units(&[code as u16, low as u16]));
+                        } else {
+                            // Not a pair: the high half stands alone and the
+                            // second escape is read again on its own.
+                            *pos = save;
+                            s.push(cfml_common::utf16::lone_marker(code as u16));
                         }
+                    } else if (0xD800..=0xDFFF).contains(&code) {
+                        s.push(cfml_common::utf16::lone_marker(code as u16));
                     } else if let Some(ch) = char::from_u32(code) {
                         s.push(ch);
                     }

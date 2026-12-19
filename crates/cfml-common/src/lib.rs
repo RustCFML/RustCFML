@@ -34,6 +34,7 @@ pub mod session_cookie;
 pub mod sql_colons;
 pub mod stack_guard;
 pub mod text;
+pub mod utf16;
 pub mod vfs;
 pub mod vm;
 pub mod wildcard;
