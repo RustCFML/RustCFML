@@ -26,8 +26,9 @@ rustcfml --serve ./mywebroot --production --max-memory auto   # 75% of the cgrou
 RUSTCFML_MAX_MEMORY=1.5G rustcfml --serve ./mywebroot --production
 ```
 
-It measures real physical footprint: cgroup `memory.current` inside a container,
-the process's resident footprint otherwise, and enforces the limit in two tiers.
+It measures real physical footprint: the cgroup working set inside a container
+(`memory.current` minus inactive file cache, as Kubernetes counts it, so page
+cache from reading files is not mistaken for pressure), the process's resident footprint otherwise, and enforces the limit in two tiers.
 
 **At 85% — back-pressure.** The server stops admitting new requests: they get
 **503 + `Retry-After: 2`**, which a load balancer or orchestrator treats as

@@ -37,7 +37,7 @@ RUSTCFML_MAX_MEMORY=1.5G rustcfml --serve ./webroot --production
 The startup banner says what is being measured and its current value:
 
 ```
-Memory limit: 1.50G (new requests refused with 503 above 1.27G, largest in-flight request aborted above 1.42G; cgroup memory.current now 412M)
+Memory limit: 1.50G (new requests refused with 503 above 1.27G, largest in-flight request aborted above 1.42G; cgroup working set now 412M)
 ```
 
 ### What is measured
@@ -47,7 +47,7 @@ internal count:
 
 | Platform | Measurement |
 |---|---|
-| Linux in a container with a memory limit | cgroup `memory.current` (v2) or `memory.usage_in_bytes` (v1), the number the OOM killer uses |
+| Linux in a container with a memory limit | cgroup working set: `memory.current` (v2) or `memory.usage_in_bytes` (v1) minus inactive file cache (the Kubernetes definition). Raw usage includes page cache, which the kernel keeps until the limit and reclaims before OOM-killing, so it would read as pressure on a healthy server |
 | Linux otherwise | resident set size (`/proc/self/statm`) |
 | macOS | physical footprint (`proc_pid_rusage`, the figure Activity Monitor shows) |
 | anything else | mimalloc's own process statistics |

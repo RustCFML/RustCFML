@@ -10,7 +10,8 @@
 //!
 //! What it measures: the **real physical footprint** — the number the
 //! container's OOM killer uses — not our own tracked-node count. That is the
-//! cgroup's `memory.current` in a limited container, otherwise the resident set
+//! cgroup's `memory.current` minus its inactive file cache (the working set;
+//! see `cgroup_working_set`) in a limited container, otherwise the resident set
 //! on Linux and `phys_footprint` on macOS, with mimalloc's process statistics as
 //! the fallback elsewhere (`footprint_bytes`).
 //!
@@ -146,8 +147,8 @@ pub fn cgroup_limit_bytes() -> Option<u64> {
 /// Current physical footprint in bytes — the number the OS or container acts
 /// on, in this order of preference:
 ///
-/// * Linux in a cgroup: `memory.current` (v2) / `memory.usage_in_bytes` (v1),
-///   exactly what the OOM killer compares against the limit.
+/// * Linux in a cgroup: `memory.current` (v2) / `memory.usage_in_bytes` (v1)
+///   minus the inactive file cache, i.e. what the OOM killer cannot reclaim.
 /// * Linux otherwise: resident pages from `/proc/self/statm`.
 /// * macOS: `proc_pid_rusage` → `ri_phys_footprint`, the figure Activity
 ///   Monitor and `vmmap -summary` report.
@@ -167,7 +168,7 @@ pub fn footprint_source() -> &'static str {
     #[cfg(target_os = "linux")]
     {
         if cgroup_limit_bytes().is_some() {
-            return "cgroup memory.current";
+            return "cgroup working set (memory.current - inactive_file)";
         }
         return "/proc/self/statm resident";
     }
@@ -179,12 +180,42 @@ pub fn footprint_source() -> &'static str {
     "mimalloc rss"
 }
 
+/// A cgroup's usage minus its inactive file cache: the "working set".
+///
+/// `memory.current` / `memory.usage_in_bytes` count page cache — every template,
+/// log and upload the process has read or written — and the kernel keeps that
+/// cache until the limit is reached, so in a container that does any file I/O
+/// the raw figure drifts up to the limit while the process holds almost nothing
+/// (400 MB of cache read as 443 MB "used" with 0.3 MB of anonymous memory).
+/// Compared against the limit that closes admission (503) on a healthy server.
+/// The OOM killer reclaims inactive cache before it kills anything, so it is
+/// not pressure. This is what Kubernetes reports as the working set.
+fn cgroup_working_set(usage: u64, stat: &str, inactive_file_key: &str) -> u64 {
+    let inactive = stat
+        .lines()
+        .find_map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next() == Some(inactive_file_key)).then(|| it.next()?.parse::<u64>().ok()).flatten()
+        })
+        .unwrap_or(0);
+    usage.saturating_sub(inactive)
+}
+
 #[cfg(target_os = "linux")]
 fn os_footprint() -> Option<u64> {
     if cgroup_limit_bytes().is_some() {
-        for path in ["/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"] {
-            if let Some(n) = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
-                return Some(n);
+        // (usage file, stat file, inactive-file key) for cgroup v2 then v1.
+        for (usage, stat, key) in [
+            ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat", "inactive_file"),
+            (
+                "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+                "/sys/fs/cgroup/memory/memory.stat",
+                "total_inactive_file",
+            ),
+        ] {
+            if let Some(n) = std::fs::read_to_string(usage).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+                let stat = std::fs::read_to_string(stat).unwrap_or_default();
+                return Some(cgroup_working_set(n, &stat, key));
             }
         }
     }
@@ -513,6 +544,18 @@ mod tests {
         assert!(matches!(parse_max_memory("0"), Ok(None)));
         assert!(parse_max_memory("nope").is_err());
         assert_eq!(parse_max_memory("1G").unwrap().unwrap().max, 1 << 30);
+    }
+
+    #[test]
+    fn cgroup_working_set_excludes_inactive_file_cache() {
+        let v2 = "anon 278528\nfile 441548800\ninactive_file 439951360\nactive_file 1515520\n";
+        assert_eq!(cgroup_working_set(443_699_200, v2, "inactive_file"), 443_699_200 - 439_951_360);
+        // v1 spells it total_inactive_file; `inactive_file` there is the per-cgroup subset.
+        let v1 = "cache 100\ninactive_file 5\ntotal_inactive_file 40\n";
+        assert_eq!(cgroup_working_set(100, v1, "total_inactive_file"), 60);
+        // No stat / no key / more cache than usage: never underflows.
+        assert_eq!(cgroup_working_set(100, "", "inactive_file"), 100);
+        assert_eq!(cgroup_working_set(10, "inactive_file 50\n", "inactive_file"), 0);
     }
 
     #[test]
