@@ -951,6 +951,11 @@ pub(crate) fn op_unset_path(
     effective_local_mode_modern: bool,
     path: &str,
 ) -> Result<(), cfml_common::vm::CfmlError> {
+    // `nullSupport = true`: the assignment is a real null variable, not a delete.
+    // Cold path — only reached when the RHS actually evaluated to null.
+    if vm.null_support {
+        return op_store_null_path(vm, func, locals, slots, closure_env, inherited_or_param_keys, effective_local_mode_modern, path);
+    }
     // CFML null-assignment: `x = voidFn()` (Null RHS) must DELETE
     // the target rather than materialize a null-valued key. The
     // value (Null) was already popped by the guard's `Pop`.
@@ -995,6 +1000,48 @@ pub(crate) fn op_unset_path(
     // A `var x` / `local.x` that resolved to Null leaves no key,
     // but the name was still claimed for this frame's `local`
     // view — keep it shadowing any inherited caller key.
+    let leaf = path.rsplit('.').next().unwrap_or(path);
+    inherited_or_param_keys.remove(leaf);
+    Ok(())
+}
+
+/// `nullSupport = true` twin of the delete in [`op_unset_path`]: keep `path` as a
+/// variable that holds null (`structKeyExists` true, `isNull` true, reads null).
+#[cold]
+fn op_store_null_path(
+    vm: &mut CfmlVirtualMachine,
+    func: &BytecodeFunction,
+    locals: &mut ValueMap,
+    slots: &mut [Option<CfmlValue>],
+    closure_env: &Option<Arc<RwLock<ValueMap>>>,
+    inherited_or_param_keys: &mut InheritedKeys,
+    effective_local_mode_modern: bool,
+    path: &str,
+) -> Result<(), cfml_common::vm::CfmlError> {
+    if !slots.is_empty() {
+        let mut segs = path.split('.');
+        let first = segs.next().unwrap_or("");
+        let second = segs.next();
+        let target = match (second, segs.next()) {
+            (None, _) => Some(first),
+            (Some(s), None) if first.eq_ignore_ascii_case("local") => Some(s),
+            _ => None,
+        };
+        if let Some(t) = target {
+            if let Some(i) = func.slot_names.iter().position(|n| n.eq_ci(t)) {
+                slots[i] = Some(CfmlValue::Null);
+            }
+        }
+    }
+    vm.check_scope_path_writable(path, locals)?;
+    vm.store_runtime_path(path, CfmlValue::Null, locals, effective_local_mode_modern)?;
+    if let Some(ref env) = closure_env {
+        let mut m = env.write().unwrap();
+        let found = m.keys().find(|k| k.eq_ignore_ascii_case(path)).cloned();
+        if let Some(k) = found {
+            m.insert(k, CfmlValue::Null);
+        }
+    }
     let leaf = path.rsplit('.').next().unwrap_or(path);
     inherited_or_param_keys.remove(leaf);
     Ok(())

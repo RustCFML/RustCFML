@@ -4304,7 +4304,11 @@ fn fn_struct_key_exists(args: Vec<CfmlValue>) -> CfmlResult {
                 // enters the block for a null property then throws reading the null `value`.
                 let found = match s.get(&key) {
                     None => false,
-                    Some(CfmlValue::Null) => return Ok(CfmlValue::Bool(false)),
+                    // ...unless `nullSupport` is on: then a null is a real value
+                    // and the key exists (Lucee 7.1 with nullSupport=true).
+                    Some(CfmlValue::Null) if !cfml_common::null_support::enabled() => {
+                        return Ok(CfmlValue::Bool(false))
+                    }
                     Some(_) => true,
                 };
                 if !found {
