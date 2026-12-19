@@ -6882,12 +6882,12 @@ fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
     let sort_order = if args.len() > 2 { get_str(&args, 2).to_lowercase() } else { "asc".to_string() };
     let delimiter = if args.len() > 3 { get_str(&args, 3) } else { ",".to_string() };
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
-    let mut items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| s.trim().to_string()).collect();
+    let mut items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| list_item(s).to_string()).collect();
     match sort_type.as_str() {
         "numeric" => {
             items.sort_by(|a, b| {
-                let fa: f64 = a.parse().unwrap_or(0.0);
-                let fb: f64 = b.parse().unwrap_or(0.0);
+                let fa: f64 = a.trim().parse().unwrap_or(0.0);
+                let fb: f64 = b.trim().parse().unwrap_or(0.0);
                 fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
             });
         }
