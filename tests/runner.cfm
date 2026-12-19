@@ -281,6 +281,7 @@ include "harness.cfm";
 <cf_runtest file="functions/test_encodeforhtmlattribute_space_equals.cfm" />
 <cf_runtest file="stdlib/test_array_functions.cfm" />
 <cf_runtest file="stdlib/test_array_mutator_return_values.cfm" />
+<cf_runtest file="stdlib/test_array_sort_comparator_nlogn.cfm" />
 <cf_runtest file="stdlib/test_cfadmin_shim.cfm" rustcfmlOnly="true" />
 <cf_runtest file="stdlib/test_cbjgroups_shim.cfm" rustcfmlOnly="true" />
 <cf_runtest file="stdlib/test_cbehcache_shim.cfm" rustcfmlOnly="true" />
