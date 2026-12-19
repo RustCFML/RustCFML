@@ -1051,9 +1051,14 @@ op** (slot, closure env, scope routing) runs with a null value. Nothing is added
 variable read or a non-null store; false mode pays one `bool` test on the (cold)
 null-assignment arm and one on the omitted-parameter arm of a call.
 
+A null handed to a `required` parameter counts as passed in true mode (Lucee): the
+named-argument rebinder pads omitted slots with `Null`, so in true mode only it records
+which declared slots the call site filled (`REBIND_FILLED`, taken by the next parameter
+bind), and the required check treats a `Null` in a filled or positional slot as passed.
+False mode never reads or writes the record.
+
 **Not done** (each differs from Lucee `true`, called out rather than guessed):
-`required` argument given an explicit null (still "not passed in": a positional null is
-indistinguishable from the named-argument rebinder's padding); `if (nullVar)` and
+`if (nullVar)` and
 `arrayLen(nullVar)` / `nullVar.y` messages (we return false / a different message);
 `structKeyExists(variables, k)` *inside a CFC* is false in Lucee for a null (we say true);
 `cfloop query` + `isNull(q.col)`; `cfthread` bodies run on a VM seeded with the flag, but

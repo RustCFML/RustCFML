@@ -54,6 +54,20 @@ function nullSupportCases( required box ) {
     // A null handed to a `required` parameter counts as passed under nullSupport=true.
     r[ "required arg null" ]           = nsT( function() { return ( function( required a ) { return nsB( isNull( a ) ); } )( nsNull() ); } );
     r[ "required arg missing" ]        = nsT( function() { return ( function( required a ) { return "ran"; } )(); } );
+    r[ "required named a=null" ] = nsT( function() { return ( function( required a ) { return nsB( isNull( a ) ); } )( a = nsNull() ); } );
+    r[ "required argColl a=null" ] = nsT( function() { return ( function( required a ) { return nsB( isNull( a ) ); } )( argumentCollection = { a: nsNull() } ); } );
+    r[ "required 2nd positional null" ] = nsT( function() { return ( function( required a, required b ) { return nsB( isNull( b ) ); } )( 1, nsNull() ); } );
+    r[ "required 2nd named null" ] = nsT( function() { return ( function( required a, required b ) { return nsB( isNull( b ) ); } )( a = 1, b = nsNull() ); } );
+    r[ "required named null + omitted" ] = nsT( function() { return ( function( required a, required b ) { return nsB( isNull( a ) ); } )( a = nsNull() ); } );
+    r[ "required named omitted first" ] = nsT( function() { return ( function( required a, required b ) { return nsB( isNull( b ) ); } )( b = nsNull() ); } );
+    r[ "required argColl null + omitted" ] = nsT( function() { return ( function( required a, required b ) { return nsB( isNull( a ) ); } )( argumentCollection = { a: nsNull() } ); } );
+    r[ "required gap omitted (a,c named)" ] = nsT( function() { return ( function( required a, required b, required c ) { return nsB( isNull( a ) ); } )( a = nsNull(), c = 3 ); } );
+    r[ "required cfc positional null" ] = nsT( function() { return box.reqA( nsNull() ); } );
+    r[ "required cfc named null" ] = nsT( function() { return box.reqA( a = nsNull() ); } );
+    r[ "required cfc missing" ] = nsT( function() { return box.reqA(); } );
+    r[ "required cfc 2nd omitted named" ] = nsT( function() { return box.reqAB( b = nsNull() ); } );
+    r[ "required invoke struct null" ] = nsT( function() { return nsB( invoke( box, 'reqA', { a: nsNull() } ) ); } );
+    r[ "required after named call (no leak)" ] = nsT( function() { try { ( function( required a, required b ) { return 1; } )( a = nsNull(), b = 1 ); } catch ( any e ) {} return ( function( required a, required b ) { return 1; } )( b = 1 ); } );
     // ---- queries
     r[ "query for-in null cell" ]      = nsT( function() { var q = queryNew( "a", "varchar", [ { a: nsNull() } ] ); for ( var row in q ) { return nsB( isNull( row.a ) ); } } );
     r[ "query for-in row ske" ]        = nsT( function() { var q = queryNew( "a", "varchar", [ { a: nsNull() } ] ); for ( var row in q ) { return nsB( structKeyExists( row, "a" ) ); } } );
