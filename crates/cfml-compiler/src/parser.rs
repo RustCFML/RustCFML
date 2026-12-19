@@ -8202,6 +8202,19 @@ impl Parser {
     fn parse_array_literal(&mut self) -> Result<Expression, ParseError> {
         let mut elements = Vec::new();
 
+        // `[:]` / `[=]` is the empty ordered struct literal (Lucee/BoxLang).
+        if matches!(self.peek(0), Token::Colon | Token::Equal)
+            && matches!(self.peek(1), Token::RBracket)
+        {
+            self.advance();
+            self.consume(&Token::RBracket)?;
+            return Ok(Expression::Struct(Struct {
+                pairs: Vec::new(),
+                ordered: true,
+                location: self.current_location(),
+            }));
+        }
+
         if !self.check(&Token::RBracket) {
             loop {
                 if self.check(&Token::RBracket) {
