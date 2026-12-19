@@ -4676,8 +4676,9 @@ fn struct_find_value_recursive_inner(
 ) -> Result<(), CfmlError> {
     let search_lower = search_value.to_lowercase();
     for (k, v) in s.iter() {
+        // Lucee paths start with a dot (".A", ".B.D[1].E"); only the root is empty.
         let current_path =
-            if path.is_empty() { k.as_str().to_string() } else { format!("{}.{}", path, k) };
+            if path.is_empty() { format!(".{}", k) } else { format!("{}.{}", path, k) };
         if v.as_string().to_lowercase() == search_lower {
             let mut result_struct = ValueMap::default();
             result_struct.insert("owner".to_string(), CfmlValue::Struct(s.clone()));
