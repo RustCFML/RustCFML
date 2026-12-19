@@ -15,7 +15,7 @@
 //! - System functions
 
 use cfml_common::dynamic::{build_implements_meta, CfmlAccess, CfmlClosureBody, CfmlFunction, CfmlQuery, CfmlQueryData, CfmlStruct, CfmlValue, ValueMap};
-use cfml_common::cfmstr::CfmStr;
+use cfml_common::cfmstr::{CfmStr, Enc};
 use cfml_common::vm::{CfmlError, CfmlErrorType, CfmlResult};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1607,7 +1607,12 @@ fn fn_len(args: Vec<CfmlValue>) -> CfmlResult {
         // byte gap of every multibyte char — the `▾` twisties in a writeDump —
         // and re-appended the tail of the delayed-Sticker `<!--ds:…:ds-->` marker
         // into the response).
-        Some(CfmlValue::String(s)) => Ok(CfmlValue::Int(cfml_common::utf16::unit_len(s) as i64)),
+        Some(CfmlValue::String(s)) => Ok(CfmlValue::Int(match s.enc() {
+            // ASCII: bytes are units. BMP: chars are units (no wide scan needed).
+            Enc::Ascii => s.len(),
+            Enc::Bmp => cfml_common::utf16::char_count(s),
+            _ => cfml_common::utf16::unit_len(s),
+        } as i64)),
         Some(CfmlValue::Bool(_)) | Some(CfmlValue::Int(_)) | Some(CfmlValue::Double(_))
         | Some(CfmlValue::DateTime(_)) => Ok(
             CfmlValue::Int(cfml_common::utf16::unit_len(&args.first().unwrap().as_string()) as i64),
@@ -1623,24 +1628,47 @@ fn fn_len(args: Vec<CfmlValue>) -> CfmlResult {
     }
 }
 
+/// A string cut from a parent of known class: the substring rules of
+/// [`Enc::substring_of`] (ASCII stays ASCII, BMP stays non-wide, wide is unknown).
+#[inline]
+fn sub_value(text: String, parent: Enc) -> CfmlValue {
+    CfmlValue::string_with_enc(text, parent.substring_of())
+}
+
+/// Argument `idx` as a string handle together with its (cached) class; the
+/// handle is the caller's own `Arc` when it already is a string.
+#[inline]
+fn arc_str_enc(args: &[CfmlValue], idx: usize) -> (Arc<CfmStr>, Enc) {
+    let a = arc_str_arg(args, idx);
+    let e = a.enc();
+    (a, e)
+}
+
 fn fn_ucase(args: Vec<CfmlValue>) -> CfmlResult {
-    Ok(CfmlValue::string(get_str(&args, 0).to_uppercase()))
+    let (s, e) = arc_str_enc(&args, 0);
+    let out = if e == Enc::Ascii { s.to_ascii_uppercase() } else { s.to_uppercase() };
+    Ok(CfmlValue::string_with_enc(out, e.case_mapped()))
 }
 
 fn fn_lcase(args: Vec<CfmlValue>) -> CfmlResult {
-    Ok(CfmlValue::string(get_str(&args, 0).to_lowercase()))
+    let (s, e) = arc_str_enc(&args, 0);
+    let out = if e == Enc::Ascii { s.to_ascii_lowercase() } else { s.to_lowercase() };
+    Ok(CfmlValue::string_with_enc(out, e.case_mapped()))
 }
 
 fn fn_trim(args: Vec<CfmlValue>) -> CfmlResult {
-    Ok(CfmlValue::string(get_str(&args, 0).trim().to_string()))
+    let (s, e) = arc_str_enc(&args, 0);
+    Ok(sub_value(s.trim().to_string(), e))
 }
 
 fn fn_ltrim(args: Vec<CfmlValue>) -> CfmlResult {
-    Ok(CfmlValue::string(get_str(&args, 0).trim_start().to_string()))
+    let (s, e) = arc_str_enc(&args, 0);
+    Ok(sub_value(s.trim_start().to_string(), e))
 }
 
 fn fn_rtrim(args: Vec<CfmlValue>) -> CfmlResult {
-    Ok(CfmlValue::string(get_str(&args, 0).trim_end().to_string()))
+    let (s, e) = arc_str_enc(&args, 0);
+    Ok(sub_value(s.trim_end().to_string(), e))
 }
 
 fn fn_replace(args: Vec<CfmlValue>) -> CfmlResult {
@@ -1802,11 +1830,11 @@ fn arc_str_arg(args: &[CfmlValue], idx: usize) -> Arc<CfmStr> {
 /// `left(s, n)` with `n` >= the length) the caller's own `Arc` is returned —
 /// a refcount bump — instead of copying the text; strings are copy-on-write
 /// (`Arc::make_mut` on mutation), so sharing is safe.
-fn substr_value(s: Arc<String>, from: usize, to: usize) -> CfmlValue {
+fn substr_value(s: Arc<CfmStr>, from: usize, to: usize, parent: Enc) -> CfmlValue {
     if from == 0 && to == s.len() {
         CfmlValue::String(s)
     } else {
-        CfmlValue::string(s[from..to].to_string())
+        sub_value(s[from..to].to_string(), parent)
     }
 }
 
@@ -1822,10 +1850,6 @@ fn substr_value(s: Arc<String>, from: usize, to: usize) -> CfmlValue {
 /// `Arc` first (`try_unwrap`), so it comes back under a new pointer and misses.
 struct CharIndexMemo {
     string: std::sync::Weak<CfmStr>,
-    ascii: bool,
-    /// Has a 4-byte char (astral or lone-surrogate marker): positions are
-    /// UTF-16 units, not chars, so the unit-aware slow paths apply.
-    wide: bool,
     char_idx: usize,
     byte_off: usize,
 }
@@ -1839,8 +1863,14 @@ const CHAR_INDEX_MEMO_MIN_LEN: usize = 256;
 
 /// Byte offset of the 0-based character `char_idx` of `s`; `Some(s.len())` when
 /// `char_idx` is exactly the character count, `None` past that.
+///
+/// ASCII is answered from the string's cached class with no walk at all; the
+/// memo only serves long non-ASCII strings (a char-index cursor).
 fn char_to_byte_memo(s: &Arc<CfmStr>, char_idx: usize) -> Option<usize> {
     let text: &str = s.as_str();
+    if s.enc() == Enc::Ascii {
+        return if char_idx <= text.len() { Some(char_idx) } else { None };
+    }
     if text.len() < CHAR_INDEX_MEMO_MIN_LEN {
         if char_idx > text.len() {
             return None;
@@ -1855,18 +1885,9 @@ fn char_to_byte_memo(s: &Arc<CfmStr>, char_idx: usize) -> Option<usize> {
         let mut memo = memo.borrow_mut();
         let hit = matches!(&*memo, Some(m) if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)));
         if !hit {
-            *memo = Some(CharIndexMemo {
-                string: Arc::downgrade(s),
-                ascii: text.is_ascii(),
-                wide: cfml_common::utf16::has_wide(text),
-                char_idx: 0,
-                byte_off: 0,
-            });
+            *memo = Some(CharIndexMemo { string: Arc::downgrade(s), char_idx: 0, byte_off: 0 });
         }
         let m = memo.as_mut().expect("memo set above");
-        if m.ascii {
-            return if char_idx <= text.len() { Some(char_idx) } else { None };
-        }
         // Walk forward from the memoised position when the target is at or
         // after it, otherwise from the start.
         let (from_ci, from_bo) = if char_idx >= m.char_idx { (m.char_idx, m.byte_off) } else { (0, 0) };
@@ -1889,27 +1910,10 @@ fn char_to_byte_memo(s: &Arc<CfmStr>, char_idx: usize) -> Option<usize> {
 }
 
 /// Whether `s` holds a 4-byte char, so positions are UTF-16 code units rather
-/// than chars. Short strings are scanned; long ones go through the memo so a
-/// scan loop (`mid(s, i, 1)` over a big string) does not rescan per call.
+/// than chars. Read from the string's cached class (one scan per string, ever).
+#[inline]
 fn is_wide_arc(s: &Arc<CfmStr>) -> bool {
-    let text: &str = s.as_str();
-    if text.len() < CHAR_INDEX_MEMO_MIN_LEN {
-        return cfml_common::utf16::has_wide(text);
-    }
-    CHAR_INDEX_MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        let hit = matches!(&*memo, Some(m) if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)));
-        if !hit {
-            *memo = Some(CharIndexMemo {
-                string: Arc::downgrade(s),
-                ascii: text.is_ascii(),
-                wide: cfml_common::utf16::has_wide(text),
-                char_idx: 0,
-                byte_off: 0,
-            });
-        }
-        memo.as_ref().map_or(false, |m| m.wide)
-    })
+    s.enc() == Enc::Wide
 }
 
 /// Unit-aware `mid` on a string holding astral chars / lone surrogates.
@@ -1925,22 +1929,18 @@ fn wide_mid(s: &str, start: usize, len: Option<usize>) -> String {
     cfml_common::utf16::from_units(&units[from..to])
 }
 
-/// Whether the memo (filled by [`char_to_byte_memo`]) knows `s` to be ASCII.
-fn memo_is_ascii(s: &Arc<CfmStr>) -> bool {
-    CHAR_INDEX_MEMO.with(|memo| {
-        matches!(&*memo.borrow(), Some(m) if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)) && m.ascii)
-    })
-}
-
 /// Character index of byte offset `byte_off` in `s`, given a known
 /// (character, byte) position at or before it. Records the result in the memo.
 fn byte_to_char_memo(s: &Arc<CfmStr>, from_char: usize, from_byte: usize, byte_off: usize) -> usize {
     let text: &str = s.as_str();
+    if s.enc() == Enc::Ascii {
+        return from_char + (byte_off - from_byte);
+    }
     let ci = from_char + text[from_byte..byte_off].chars().count();
     if text.len() >= CHAR_INDEX_MEMO_MIN_LEN {
         CHAR_INDEX_MEMO.with(|memo| {
             if let Some(m) = memo.borrow_mut().as_mut() {
-                if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)) && !m.ascii {
+                if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)) {
                     m.char_idx = ci;
                     m.byte_off = byte_off;
                 }
@@ -2021,7 +2021,7 @@ fn fn_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
             let Some(byte_start) = char_to_byte_memo(&string, start) else {
                 return Ok(CfmlValue::Int(0));
             };
-            if !memo_is_ascii(&string) {
+            if string.enc() != Enc::Ascii {
                 // Unicode case folding can match a non-ASCII haystack char to
                 // an ASCII needle (the Kelvin sign); keep the general path.
                 let string = Arc::new(CfmStr::new(string.to_lowercase()));
@@ -2107,9 +2107,9 @@ fn char_offset_from_end(s: &str, n: usize) -> usize {
 
 fn fn_mid(args: Vec<CfmlValue>) -> CfmlResult {
     if args.len() >= 2 {
-        let string = arc_str_arg(&args, 0);
+        let (string, enc) = arc_str_enc(&args, 0);
         let start = (get_int(&args, 1)?.max(1) as usize).saturating_sub(1);
-        if is_wide_arc(&string) {
+        if enc == Enc::Wide {
             let len = if args.len() >= 3 {
                 let length = get_int(&args, 2)?;
                 if length < -1 {
@@ -2133,12 +2133,18 @@ fn fn_mid(args: Vec<CfmlValue>) -> CfmlResult {
                     "Parameter 3 of function mid which is now [{length}] must be a non-negative integer or -1 (for string length)"
                 )));
             }
-            if length == -1 { rest } else { &rest[..char_offset(rest, length as usize)] }
+            if length == -1 {
+                rest
+            } else if enc == Enc::Ascii {
+                &rest[..(length as usize).min(rest.len())]
+            } else {
+                &rest[..char_offset(rest, length as usize)]
+            }
         } else {
             rest
         };
         let to = from + slice.len();
-        Ok(substr_value(string, from, to))
+        Ok(substr_value(string, from, to, enc))
     } else {
         Ok(CfmlValue::string(String::new()))
     }
@@ -2147,12 +2153,13 @@ fn fn_mid(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_left(args: Vec<CfmlValue>) -> CfmlResult {
     let string = arc_str_arg(&args, 0);
     let count = get_int(&args, 1)?;
-    
+
     if count == 0 {
         return Err(CfmlError::runtime("Parameter 2 of function left which is now 0 must be a positive integer".to_string()));
     }
-    
-    if is_wide_arc(&string) {
+
+    let enc = string.enc();
+    if enc == Enc::Wide {
         let char_count = cfml_common::utf16::unit_len(&string);
         let take = if count < 0 {
             let abs_count = count.unsigned_abs() as usize;
@@ -2162,29 +2169,30 @@ fn fn_left(args: Vec<CfmlValue>) -> CfmlResult {
         };
         return Ok(CfmlValue::string(wide_mid(&string, 0, Some(take))));
     }
-    // A positive count never needs the total length: `char_offset` already
-    // clamps to the end of the string, so `left(big, 5)` is O(5), not O(len).
+    // A positive count never needs the total length: it clamps to the end of
+    // the string, so `left(big, 5)` is O(5), not O(len).
     if count > 0 {
-        let end = char_offset(&string, count as usize);
-        return Ok(substr_value(string, 0, end));
+        let end = if enc == Enc::Ascii { (count as usize).min(string.len()) } else { char_offset(&string, count as usize) };
+        return Ok(substr_value(string, 0, end, enc));
     }
-    let char_count = string.chars().count();
+    let char_count = if enc == Enc::Ascii { string.len() } else { cfml_common::utf16::char_count(&string) };
     let abs_count = count.unsigned_abs() as usize;
     let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
 
-    let end = char_offset(&string, take);
-    Ok(substr_value(string, 0, end))
+    let end = if enc == Enc::Ascii { take } else { char_offset(&string, take) };
+    Ok(substr_value(string, 0, end, enc))
 }
 
 fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
     let string = arc_str_arg(&args, 0);
     let count = get_int(&args, 1)?;
-    
+
     if count == 0 {
         return Err(CfmlError::runtime("Parameter 2 of function right which is now 0 must be a positive integer".to_string()));
     }
-    
-    if is_wide_arc(&string) {
+
+    let enc = string.enc();
+    if enc == Enc::Wide {
         let char_count = cfml_common::utf16::unit_len(&string);
         let take = if count < 0 {
             let abs_count = count.unsigned_abs() as usize;
@@ -2196,17 +2204,17 @@ fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
     }
     // Positive count: walk back from the end, no full-length count needed.
     if count > 0 {
-        let from = char_offset_from_end(&string, count as usize);
+        let from = if enc == Enc::Ascii { string.len().saturating_sub(count as usize) } else { char_offset_from_end(&string, count as usize) };
         let end = string.len();
-        return Ok(substr_value(string, from, end));
+        return Ok(substr_value(string, from, end, enc));
     }
-    let char_count = string.chars().count();
+    let char_count = if enc == Enc::Ascii { string.len() } else { cfml_common::utf16::char_count(&string) };
     let abs_count = count.unsigned_abs() as usize;
     let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
 
-    let from = char_offset_from_end(&string, take);
+    let from = if enc == Enc::Ascii { string.len() - take } else { char_offset_from_end(&string, take) };
     let end = string.len();
-    Ok(substr_value(string, from, end))
+    Ok(substr_value(string, from, end, enc))
 }
 
 fn fn_reverse(args: Vec<CfmlValue>) -> CfmlResult {
@@ -2228,12 +2236,13 @@ fn fn_repeat_string(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_insert(args: Vec<CfmlValue>) -> CfmlResult {
     if args.len() >= 3 {
         let substring = get_str(&args, 0);
-        let string = get_str(&args, 1);
+        let (sarc, senc) = arc_str_enc(&args, 1);
+        let string: &str = sarc.as_str();
         // `pos` is a CHARACTER offset (insert AFTER this many chars). Byte-based
         // insert_str desynced with the char-based Find/Mid family and could panic
         // on a non-char-boundary offset for non-ASCII input (GitHub #248).
         let pos_char = get_int(&args, 2)?.max(0) as usize;
-        if cfml_common::utf16::has_wide(&string) || cfml_common::utf16::has_wide(&substring) {
+        if senc == Enc::Wide || cfml_common::utf16::has_wide(&substring) {
             let mut units = cfml_common::utf16::to_units(&string);
             if pos_char <= units.len() {
                 let ins = cfml_common::utf16::to_units(&substring);
@@ -2241,12 +2250,13 @@ fn fn_insert(args: Vec<CfmlValue>) -> CfmlResult {
             }
             return Ok(CfmlValue::string(cfml_common::utf16::from_units(&units)));
         }
-        let char_count = string.chars().count();
-        let mut result = string.clone();
+        let char_count = if senc == Enc::Ascii { string.len() } else { cfml_common::utf16::char_count(string) };
+        let mut result = string.to_string();
         if pos_char <= char_count {
-            let byte_pos = char_index_to_byte(&string, pos_char);
+            let byte_pos = if senc == Enc::Ascii { pos_char } else { char_index_to_byte(string, pos_char) };
             result.insert_str(byte_pos, &substring);
         }
+        // The inserted text's class is not known here: leave the result lazy.
         Ok(CfmlValue::string(result))
     } else {
         Ok(CfmlValue::string(get_str(&args, 0)))
@@ -8504,7 +8514,7 @@ fn serde_json_to_cfml_strict(value: serde_json::Value, strict: bool) -> CfmlValu
                 CfmlValue::Int(0)
             }
         }
-        serde_json::Value::String(s) => CfmlValue::string(s),
+        serde_json::Value::String(s) => CfmlValue::string_scanned(s),
         serde_json::Value::Array(arr) => {
             CfmlValue::array(arr.into_iter().map(|v| serde_json_to_cfml_strict(v, strict)).collect())
         }
@@ -10016,7 +10026,7 @@ fn fn_file_read(args: Vec<CfmlValue>) -> CfmlResult {
     }
     // Regular files only: `fileRead("/dev/zero")` read until the process died.
     match cfml_common::vfs::read_regular_file(&path) {
-        Ok(bytes) => Ok(CfmlValue::string(cfml_common::charset::decode_vec(bytes, cs))),
+        Ok(bytes) => Ok(CfmlValue::string_scanned(cfml_common::charset::decode_vec(bytes, cs))),
         // Lucee surfaces a missing file from fileRead() as an `expression` error
         // (only fileReadBinary uses FileNotFoundException) — match that asymmetry.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
