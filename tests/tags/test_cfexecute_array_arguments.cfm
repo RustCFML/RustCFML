@@ -1,0 +1,36 @@
+<cfscript>
+// cfexecute( arguments = [ ... ] ): each array element is exactly ONE argv
+// entry -- no quote processing, no whitespace splitting (Lucee parity, GH #581).
+// printf reuses its format, so every argument prints as [entry] and the argv
+// boundaries are visible. POSIX-only, like the other cfexecute suites.
+suiteBegin("cfexecute arguments: array form passes one argument per element");
+
+a = "";
+cfexecute( name = "/usr/bin/printf", arguments = [ "[%s]|", "one", "two words" ], variable = "a", timeout = 10 );
+assert( "element with a space stays one argument", a, "[one]|[two words]|" );
+
+q = "";
+cfexecute( name = "/usr/bin/printf", arguments = [ "[%s]|", 'say "hi"', "it's" ], variable = "q", timeout = 10 );
+assert( "quotes are passed literally", q, '[say "hi"]|[it''s]|' );
+
+e = "";
+cfexecute( name = "/usr/bin/printf", arguments = [ "[%s]|", "", "x" ], variable = "e", timeout = 10 );
+assert( "empty-string element is an argument", e, "[]|[x]|" );
+
+r = ""; err = "";
+cfexecute( name = "/bin/sh", arguments = [ "-c", "echo out; echo bad >&2" ], variable = "r", errorVariable = "err", timeout = 10 );
+assert( "sh -c command runs", trim( r ), "out" );
+assert( "sh -c stderr captured", trim( err ), "bad" );
+
+s = "";
+cfexecute( name = "/usr/bin/printf", arguments = "[%s]|[%s]| one two", variable = "s", timeout = 10 );
+assert( "string form still tokenizes", s, "[one]|[two]|" );
+
+argArr = [ "[%s]|", "a b" ];
+</cfscript>
+<cfset t = "" />
+<cfexecute name="/usr/bin/printf" arguments="#argArr#" variable="t" timeout="10" />
+<cfscript>
+assert( "tag form with an array expression", t, "[a b]|" );
+suiteEnd();
+</cfscript>
