@@ -71,8 +71,22 @@ pub fn has_wide(s: &str) -> bool {
 
 /// Length in UTF-16 code units.
 pub fn unit_len(s: &str) -> usize {
-    let n = s.chars().count();
-    if n == s.len() || !has_wide(s) {
+    // One SIMD-friendly pass: count chars (bytes that are not UTF-8 continuation
+    // bytes) and 4-byte lead bytes together, with u8 accumulators over blocks of
+    // 255 bytes so they cannot overflow and the compiler vectorises the inner loop.
+    let mut n = 0usize;
+    let mut lead4 = 0usize;
+    for block in s.as_bytes().chunks(255) {
+        let mut c = 0u8;
+        let mut l = 0u8;
+        for &b in block {
+            c += ((b as i8) >= -0x40) as u8;
+            l += (b >= 0xF0) as u8;
+        }
+        n += c as usize;
+        lead4 += l as usize;
+    }
+    if lead4 == 0 {
         return n;
     }
     n + s.chars().filter(|c| (*c as u32) >= 0x10000 && marker_unit(*c).is_none()).count()
