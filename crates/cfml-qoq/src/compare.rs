@@ -22,7 +22,7 @@ fn classify(v: &CfmlValue) -> Option<Class> {
         CfmlValue::Int(i) => Some(Class::Num(*i as f64)),
         CfmlValue::Double(d) => Some(Class::Num(*d)),
         CfmlValue::Bool(b) => Some(Class::Num(if *b { 1.0 } else { 0.0 })),
-        CfmlValue::String(s) => Some(Class::Str(s.text().clone())),
+        CfmlValue::String(s) => Some(Class::Str((**s).clone())),
         // Arrays/structs/etc. aren't expected as QoQ cell values; compare by
         // their string form as a last resort.
         other => Some(Class::Str(other.as_string())),

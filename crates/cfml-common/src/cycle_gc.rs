@@ -866,7 +866,7 @@ pub struct RequestCensus {
 fn scalar_bytes(v: &CfmlValue, strings: &mut PtrSet) -> u64 {
     match v {
         CfmlValue::String(st) => {
-            if strings.insert(Arc::as_ptr(st) as *const () as usize) {
+            if strings.insert(st.identity_ptr() as *const () as usize) {
                 24 + st.len() as u64
             } else {
                 0

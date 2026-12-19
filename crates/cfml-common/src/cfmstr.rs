@@ -24,6 +24,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
 
 /// Encoding class of a string. Order is the lattice order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -279,6 +280,239 @@ impl std::borrow::Borrow<str> for CfmStr {
     }
 }
 
+
+/// Handle to a shared [`CfmStr`]; the payload of `CfmlValue::String`.
+///
+/// It exists to keep the embedder API close to the old `Arc<String>` payload:
+/// it derefs straight to `String`, converts from `String`/`&str`/`Cow<str>`/
+/// `Arc<String>` and back, and offers the few `Arc` functions embedders used
+/// (`try_unwrap`, `ptr_eq`, `as_ptr`) as methods.
+#[derive(Clone)]
+pub struct CfmString(Arc<CfmStr>);
+
+impl CfmString {
+    #[inline]
+    pub fn new(text: String) -> Self {
+        CfmString(Arc::new(CfmStr::new(text)))
+    }
+    #[inline]
+    pub fn with_enc(text: String, enc: Enc) -> Self {
+        CfmString(Arc::new(CfmStr::with_enc(text, enc)))
+    }
+    #[inline]
+    pub fn scanned(text: String) -> Self {
+        CfmString(Arc::new(CfmStr::scanned(text)))
+    }
+    #[inline]
+    pub fn from_arc(a: Arc<CfmStr>) -> Self {
+        CfmString(a)
+    }
+    #[inline]
+    pub fn into_arc(self) -> Arc<CfmStr> {
+        self.0
+    }
+    #[inline]
+    pub fn arc(&self) -> &Arc<CfmStr> {
+        &self.0
+    }
+    #[inline]
+    pub fn enc(&self) -> Enc {
+        self.0.enc()
+    }
+    #[inline]
+    pub fn enc_hint(&self) -> Enc {
+        self.0.enc_hint()
+    }
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+    #[inline]
+    pub fn text(&self) -> &String {
+        self.0.text()
+    }
+    /// The text without a copy when this is the only handle, else `Err(self)`
+    /// (the `Arc::try_unwrap` an embedder used on the payload).
+    #[inline]
+    pub fn try_unwrap(self) -> Result<String, Self> {
+        match Arc::try_unwrap(self.0) {
+            Ok(c) => Ok(c.into_string()),
+            Err(a) => Err(CfmString(a)),
+        }
+    }
+    /// The text: moved out when unique, cloned when shared.
+    #[inline]
+    pub fn into_string(self) -> String {
+        match Arc::try_unwrap(self.0) {
+            Ok(c) => c.into_string(),
+            Err(a) => a.text().clone(),
+        }
+    }
+    /// `Arc::ptr_eq` on the payload.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// The payload's identity pointer (what `Arc::as_ptr(&payload)` was). Not
+    /// named `as_ptr` on purpose: `s.as_ptr()` must keep meaning `String::as_ptr`
+    /// (the text pointer) through `Deref`, exactly as it did on `Arc<String>`.
+    #[inline]
+    pub fn identity_ptr(&self) -> *const CfmStr {
+        Arc::as_ptr(&self.0)
+    }
+    #[inline]
+    pub fn downgrade(&self) -> Weak<CfmStr> {
+        Arc::downgrade(&self.0)
+    }
+}
+
+impl std::ops::Deref for CfmString {
+    type Target = String;
+    #[inline]
+    fn deref(&self) -> &String {
+        self.0.text()
+    }
+}
+impl Default for CfmString {
+    fn default() -> Self {
+        CfmString(Arc::new(CfmStr::default()))
+    }
+}
+impl From<String> for CfmString {
+    #[inline]
+    fn from(s: String) -> Self {
+        CfmString::new(s)
+    }
+}
+impl From<&str> for CfmString {
+    fn from(s: &str) -> Self {
+        CfmString::new(s.to_string())
+    }
+}
+impl From<&String> for CfmString {
+    fn from(s: &String) -> Self {
+        CfmString::new(s.clone())
+    }
+}
+impl From<std::borrow::Cow<'_, str>> for CfmString {
+    fn from(s: std::borrow::Cow<'_, str>) -> Self {
+        CfmString::new(s.into_owned())
+    }
+}
+impl From<Arc<String>> for CfmString {
+    /// No copy when `a` is unique, else a copy; the class starts unknown.
+    fn from(a: Arc<String>) -> Self {
+        CfmString::new(Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()))
+    }
+}
+impl From<CfmStr> for CfmString {
+    fn from(c: CfmStr) -> Self {
+        CfmString(Arc::new(c))
+    }
+}
+impl From<Arc<CfmStr>> for CfmString {
+    fn from(a: Arc<CfmStr>) -> Self {
+        CfmString(a)
+    }
+}
+impl From<CfmString> for String {
+    fn from(s: CfmString) -> String {
+        s.into_string()
+    }
+}
+impl From<CfmString> for Arc<String> {
+    /// Copies (or moves when unique); the class is dropped.
+    fn from(s: CfmString) -> Arc<String> {
+        Arc::new(s.into_string())
+    }
+}
+impl From<CfmString> for Arc<str> {
+    fn from(s: CfmString) -> Arc<str> {
+        Arc::from(s.as_str())
+    }
+}
+impl From<CfmString> for Box<str> {
+    fn from(s: CfmString) -> Box<str> {
+        s.into_string().into_boxed_str()
+    }
+}
+impl AsRef<str> for CfmString {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl AsRef<String> for CfmString {
+    fn as_ref(&self) -> &String {
+        self.text()
+    }
+}
+impl std::borrow::Borrow<str> for CfmString {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+impl std::borrow::Borrow<String> for CfmString {
+    fn borrow(&self) -> &String {
+        self.text()
+    }
+}
+impl PartialEq for CfmString {
+    fn eq(&self, o: &Self) -> bool {
+        self.text() == o.text()
+    }
+}
+impl Eq for CfmString {}
+impl PartialEq<str> for CfmString {
+    fn eq(&self, o: &str) -> bool {
+        self.as_str() == o
+    }
+}
+impl PartialEq<&str> for CfmString {
+    fn eq(&self, o: &&str) -> bool {
+        self.as_str() == *o
+    }
+}
+impl PartialEq<String> for CfmString {
+    fn eq(&self, o: &String) -> bool {
+        self.text() == o
+    }
+}
+impl std::hash::Hash for CfmString {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.text().hash(h)
+    }
+}
+impl PartialOrd for CfmString {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for CfmString {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.text().cmp(o.text())
+    }
+}
+impl fmt::Debug for CfmString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.text(), f)
+    }
+}
+impl fmt::Display for CfmString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.text(), f)
+    }
+}
+impl serde::Serialize for CfmString {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(self.as_str())
+    }
+}
+impl<'de> serde::Deserialize<'de> for CfmString {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(CfmString::scanned(String::deserialize(de)?))
+    }
+}
+
 impl serde::Serialize for CfmStr {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         ser.serialize_str(&self.text)
@@ -296,8 +530,6 @@ impl<'de> serde::Deserialize<'de> for CfmStr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-
     #[test]
     fn lazy_scan_caches() {
         let a = CfmStr::new("héllo".into());
@@ -379,6 +611,28 @@ mod tests {
         assert_eq!(&**a, "abc");
         let s = Arc::try_unwrap(a).unwrap().into_string();
         assert_eq!(s, "abc");
+    }
+
+    #[test]
+    fn handle_conversions() {
+        let h: CfmString = String::from("abc").into();
+        assert_eq!(h, "abc");
+        assert_eq!(&**h, "abc");
+        let a: CfmString = Arc::new(String::from("x")).into();
+        assert_eq!(a.enc_hint(), Enc::Unknown);
+        let shared = Arc::new(String::from("shared"));
+        let _keep = shared.clone();
+        let c: CfmString = shared.into();
+        assert_eq!(c.as_str(), "shared");
+        let h2 = h.clone();
+        assert!(h.ptr_eq(&h2));
+        assert!(h.clone().try_unwrap().is_err());
+        drop(h2);
+        assert_eq!(h.try_unwrap().unwrap(), "abc");
+        let w = CfmString::scanned("é".into());
+        assert_eq!(w.enc_hint(), Enc::Bmp);
+        let back: Arc<String> = w.into();
+        assert_eq!(*back, "é");
     }
 
     #[test]

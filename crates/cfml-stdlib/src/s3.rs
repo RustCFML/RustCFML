@@ -205,7 +205,7 @@ impl S3Config {
             app_s3.and_then(|m| {
                 m.iter().find(|(ak, _)| ak.eq_ignore_ascii_case(k)).and_then(
                     |(_, v)| match v {
-                        CfmlValue::String(s) if !s.is_empty() => Some(s.text().clone()),
+                        CfmlValue::String(s) if !s.is_empty() => Some((**s).clone()),
                         _ => None,
                     },
                 )
@@ -931,7 +931,7 @@ pub fn client_and_config_for_url(
 
 pub fn arg_opt_string(args: &[CfmlValue], idx: usize) -> Option<String> {
     args.get(idx).and_then(|v| match v {
-        CfmlValue::String(s) if !s.is_empty() => Some(s.text().clone()),
+        CfmlValue::String(s) if !s.is_empty() => Some((**s).clone()),
         CfmlValue::Null => None,
         CfmlValue::Bool(_) | CfmlValue::Int(_) | CfmlValue::Double(_) => None,
         _ => None,
@@ -941,7 +941,7 @@ pub fn arg_opt_string(args: &[CfmlValue], idx: usize) -> Option<String> {
 pub fn arg_string(args: &[CfmlValue], idx: usize) -> Result<String, CfmlError> {
     args.get(idx)
         .and_then(|v| match v {
-            CfmlValue::String(s) => Some(s.text().clone()),
+            CfmlValue::String(s) => Some((**s).clone()),
             _ => None,
         })
         .ok_or_else(|| err(format!("expected string argument at position {}", idx + 1)))
