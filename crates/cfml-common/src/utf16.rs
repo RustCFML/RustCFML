@@ -69,6 +69,20 @@ pub fn has_wide(s: &str) -> bool {
     acc & 0x8080_8080_8080_8080 != 0 || chunks.remainder().iter().any(|&x| x >= 0xF0)
 }
 
+/// Number of chars (bytes that are not UTF-8 continuation bytes): the length of
+/// a string known to have no 4-byte sequence, where chars are code units.
+pub fn char_count(s: &str) -> usize {
+    let mut n = 0usize;
+    for block in s.as_bytes().chunks(255) {
+        let mut c = 0u8;
+        for &b in block {
+            c += ((b as i8) >= -0x40) as u8;
+        }
+        n += c as usize;
+    }
+    n
+}
+
 /// Length in UTF-16 code units.
 pub fn unit_len(s: &str) -> usize {
     // One SIMD-friendly pass: count chars (bytes that are not UTF-8 continuation

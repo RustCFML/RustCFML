@@ -97,6 +97,21 @@ pub(crate) fn op_concat(
         // a third — three allocations and the formatting machinery per `&`.
         // A uniquely-owned left String is appended to in place; an Int right
         // operand is written straight into the buffer.
+        // Encoding class of the result: the max of the parts' classes when both
+        // are already known (read BEFORE `try_unwrap` consumes the left Arc;
+        // never scans). An Int renders as ASCII digits; anything else coerced
+        // through `to_string_strict` stays unknown.
+        use cfml_common::cfmstr::Enc;
+        let left_enc = match &a {
+            CfmlValue::String(arc) => arc.enc_hint(),
+            CfmlValue::Int(_) => Enc::Ascii,
+            _ => Enc::Unknown,
+        };
+        let right_enc = match &b {
+            CfmlValue::String(arc) => arc.enc_hint(),
+            CfmlValue::Int(_) => Enc::Ascii,
+            _ => Enc::Unknown,
+        };
         let mut out: String = match a {
             CfmlValue::String(arc) => match std::sync::Arc::try_unwrap(arc) {
                 Ok(s) => s.into_string(),
@@ -139,7 +154,7 @@ pub(crate) fn op_concat(
                 },
             },
         }
-        stack.push(CfmlValue::string(out));
+        stack.push(CfmlValue::string_with_enc(out, Enc::concat(left_enc, right_enc)));
     }
     Ok(())
 }
