@@ -13,5 +13,32 @@ assert("one: single hit", arrayLen( one ), 1);
 assert("one: path starts with a dot", lCase( one[ 1 ].path ), ".a");
 assert("top-level number", lCase( structFindValue( s, "42", "one" )[ 1 ].path ), ".f");
 assert("miss", arrayLen( structFindValue( s, "zzz", "all" ) ), 0);
+
+// Arrays of arrays are walked to reach structs, but a simple value sitting
+// directly in an array is not a match: Lucee reports struct members only.
+n = structNew( "ordered" );
+n.a = "x";
+n.c = [ [ "x", { b: "x" } ], "x" ];
+n.e = { f: [ [ [ "x" ] ] ] };
+nested = structFindValue( n, "x", "all" );
+assert("arrays of arrays: struct members only", nested.map( function( x ){ return lCase( x.path ); } ).toList(), ".a,.c[1][2].b");
+assert("scope is case-insensitive", arrayLen( structFindValue( n, "x", "ALL" ) ), 2);
+
+function sfvError( fn ) {
+	try {
+		fn();
+	} catch ( any e ) {
+		return e.message;
+	}
+	return "";
+}
+msg = sfvError( function(){ return structFindValue( n, "x", "bogus" ); } );
+assertTrue("an invalid scope is an error (" & msg & ")", findNoCase( "invalid scope definition [bogus]", msg ) > 0);
+msg = sfvError( function(){ return structFindValue( n, "x", " all" ); } );
+assertTrue("the scope is not trimmed (" & msg & ")", findNoCase( "invalid scope definition [ all]", msg ) > 0);
+msg = sfvError( function(){ return structFindValue( [ 1 ], "x" ); } );
+assertTrue("a non-struct first argument is a cast error (" & msg & ")", findNoCase( "to a value of type [Struct]", msg ) > 0);
+msg = sfvError( function(){ return structFindValue( n, [ 1 ] ); } );
+assertTrue("a complex search value is a cast error (" & msg & ")", findNoCase( "to String", msg ) > 0);
 suiteEnd();
 </cfscript>

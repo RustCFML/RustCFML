@@ -4525,41 +4525,46 @@ fn fn_struct_find(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::Null)
 }
 
+/// The arguments `structFindKey` and `structFindValue` share, checked as Lucee
+/// checks them: the first must be a struct and the second a simple value (each
+/// otherwise a cast error, not an empty result), and the scope `one` or `all`
+/// (case-insensitive, untrimmed). `Ok(None)` is an empty result: fewer than two
+/// arguments, or a component the public-members view does not cover.
+fn struct_find_args(args: &[CfmlValue]) -> Result<Option<(CfmlStruct, String, String)>, CfmlError> {
+    if args.len() < 2 {
+        return Ok(None);
+    }
+    let s = match &args[0] {
+        CfmlValue::Struct(s) => s.clone(),
+        other if other.as_component().is_some() => return Ok(None),
+        other => {
+            return Err(CfmlError::expression(format!(
+                "Can't cast {} to a value of type [Struct]",
+                cast_subject(other)
+            )))
+        }
+    };
+    let needle = struct_sort_string(&args[1])?;
+    let scope = if args.len() >= 3 { get_str(args, 2).to_lowercase() } else { "one".to_string() };
+    // Lucee says [structFindValue] in the message even when called as structFindKey.
+    if scope != "one" && scope != "all" {
+        return Err(CfmlError::expression(format!(
+            "Invalid call of the function [structFindValue], third Argument [scope] is invalid, invalid scope definition [{}], valid scopes are [one, all]",
+            get_str(args, 2)
+        )));
+    }
+    Ok(Some((s, needle, scope)))
+}
+
 fn fn_struct_find_key(args: Vec<CfmlValue>) -> CfmlResult {
     if let Some(s) = args.first().and_then(instance_public_as_struct) { let mut a = args; a[0] = s; return fn_struct_find_key(a); }
-    if args.len() >= 2 {
-        // Lucee casts the first argument to a struct and the key to a string:
-        // anything else is a cast error, not an empty result.
-        let s = match &args[0] {
-            CfmlValue::Struct(s) => s,
-            // Components not covered by the public-members view above keep
-            // their previous (empty) result rather than a cast error.
-            other if other.as_component().is_some() => {
-                return Ok(CfmlValue::array(Vec::new()))
-            }
-            other => {
-                return Err(CfmlError::expression(format!(
-                    "Can't cast {} to a value of type [Struct]",
-                    cast_subject(other)
-                )))
-            }
-        };
-        let key = struct_sort_string(&args[1])?;
-        let scope = if args.len() >= 3 { get_str(&args, 2).to_lowercase() } else { "one".to_string() };
-        // Lucee validates the scope (case-insensitively, untrimmed) and says
-        // [structFindValue] in the message even when called as structFindKey.
-        if scope != "one" && scope != "all" {
-            return Err(CfmlError::expression(format!(
-                "Invalid call of the function [structFindValue], third Argument [scope] is invalid, invalid scope definition [{}], valid scopes are [one, all]",
-                get_str(&args, 2)
-            )));
-        }
-        let mut results = Vec::new();
-        let mut visited = StructWalkVisited::default();
-        struct_find_key_recursive(s, &key, "", &scope, &mut results, &mut visited)?;
-        return Ok(CfmlValue::array(results));
-    }
-    Ok(CfmlValue::array(Vec::new()))
+    let Some((s, key, scope)) = struct_find_args(&args)? else {
+        return Ok(CfmlValue::array(Vec::new()));
+    };
+    let mut results = Vec::new();
+    let mut visited = StructWalkVisited::default();
+    struct_find_key_recursive(&s, &key, "", &scope, &mut results, &mut visited)?;
+    Ok(CfmlValue::array(results))
 }
 
 /// Containers on the CURRENT path of a `structFindKey`/`structFindValue`
@@ -4681,17 +4686,13 @@ fn struct_find_key_in_array(
 
 fn fn_struct_find_value(args: Vec<CfmlValue>) -> CfmlResult {
     if let Some(s) = args.first().and_then(instance_public_as_struct) { let mut a = args; a[0] = s; return fn_struct_find_value(a); }
-    if args.len() >= 2 {
-        if let CfmlValue::Struct(s) = &args[0] {
-            let search_value = get_str(&args, 1);
-            let scope = if args.len() >= 3 { get_str(&args, 2).to_lowercase() } else { "one".to_string() };
-            let mut results = Vec::new();
-            let mut visited = StructWalkVisited::default();
-            struct_find_value_recursive(s, &search_value, "", &scope, &mut results, &mut visited)?;
-            return Ok(CfmlValue::array(results));
-        }
-    }
-    Ok(CfmlValue::array(Vec::new()))
+    let Some((s, search_value, scope)) = struct_find_args(&args)? else {
+        return Ok(CfmlValue::array(Vec::new()));
+    };
+    let mut results = Vec::new();
+    let mut visited = StructWalkVisited::default();
+    struct_find_value_recursive(&s, &search_value, "", &scope, &mut results, &mut visited)?;
+    Ok(CfmlValue::array(results))
 }
 
 fn struct_find_value_recursive(
@@ -4737,24 +4738,47 @@ fn struct_find_value_recursive_inner(
             if scope == "one" && !results.is_empty() { return Ok(()); }
         }
         if let CfmlValue::Array(arr) = &v {
-            let arr_ptr = arr.backing_ptr();
-            if !visited.enter(arr_ptr)? {
-                continue;
-            }
-            for (i, item) in arr.iter().enumerate() {
-                if let CfmlValue::Struct(nested) = &item {
-                    let arr_path = format!("{}[{}]", current_path, i + 1);
-                    let r = struct_find_value_recursive(nested, search_value, &arr_path, scope, results, visited);
-                    if r.is_err() || (scope == "one" && !results.is_empty()) {
-                        visited.leave(arr_ptr);
-                        return r;
-                    }
-                }
-            }
-            visited.leave(arr_ptr);
+            struct_find_value_in_array(arr, search_value, &current_path, scope, results, visited)?;
+            if scope == "one" && !results.is_empty() { return Ok(()); }
         }
     }
     Ok(())
+}
+
+/// Walk an array's elements for `structFindValue`: a struct element is searched
+/// under `path[i]` and an array element is walked in turn (`path[i][j]`), as
+/// Lucee does. A simple value sitting directly in an array is not a match:
+/// Lucee reports only struct members (`.c[1][2].b`, never `.c[1][1]`).
+fn struct_find_value_in_array(
+    arr: &cfml_common::dynamic::CfmlArray,
+    search_value: &str,
+    path: &str,
+    scope: &str,
+    results: &mut Vec<CfmlValue>,
+    visited: &mut StructWalkVisited,
+) -> Result<(), CfmlError> {
+    let arr_ptr = arr.backing_ptr();
+    if !visited.enter(arr_ptr)? {
+        return Ok(());
+    }
+    let mut r = Ok(());
+    for (i, item) in arr.iter().enumerate() {
+        let item_path = format!("{}[{}]", path, i + 1);
+        r = match &item {
+            CfmlValue::Struct(nested) => {
+                struct_find_value_recursive(nested, search_value, &item_path, scope, results, visited)
+            }
+            CfmlValue::Array(inner) => {
+                struct_find_value_in_array(inner, search_value, &item_path, scope, results, visited)
+            }
+            _ => Ok(()),
+        };
+        if r.is_err() || (scope == "one" && !results.is_empty()) {
+            break;
+        }
+    }
+    visited.leave(arr_ptr);
+    r
 }
 
 fn fn_struct_clear(args: Vec<CfmlValue>) -> CfmlResult {
