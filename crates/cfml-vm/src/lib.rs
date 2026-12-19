@@ -33596,16 +33596,27 @@ impl CfmlVirtualMachine {
                         .first()
                         .map(|v| v.is_true())
                         .unwrap_or(false);
-                    let mut seen: Vec<String> = Vec::new();
+                    // A hash set, not a `Vec` + `contains` (O(n²) in the array
+                    // length) — except for a handful of items, where building the
+                    // set costs more than scanning.
+                    let items = arr.snapshot();
+                    // Same cut-over as `listRemoveDuplicates` (`DEDUP_LINEAR_MAX` in the stdlib).
+                    let small = items.len() <= 16;
+                    let mut seen_vec: Vec<String> = Vec::new();
+                    let mut seen_set: HashSet<String> = HashSet::new();
                     let mut out: Vec<CfmlValue> = Vec::new();
-                    for item in arr.snapshot() {
+                    for item in items {
                         let key = if nocase {
                             item.as_string().to_lowercase()
                         } else {
                             item.as_string()
                         };
-                        if !seen.contains(&key) {
-                            seen.push(key);
+                        let fresh = if small {
+                            if seen_vec.contains(&key) { false } else { seen_vec.push(key); true }
+                        } else {
+                            seen_set.insert(key)
+                        };
+                        if fresh {
                             out.push(item);
                         }
                     }
