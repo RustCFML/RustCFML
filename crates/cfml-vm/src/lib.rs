@@ -5729,6 +5729,8 @@ fn is_engine_frame_local(name: &str) -> bool {
 
 impl CfmlVirtualMachine {
     pub fn new(program: BytecodeProgram) -> Self {
+        // A fresh VM starts in the default mode; the builtins read the mirror.
+        cfml_common::null_support::set(false);
         // Read RUSTCFML_TASKS_LIMIT once per VM for both cfthread_limit and request_thread_registry
         let tasks_limit = std::env::var("RUSTCFML_TASKS_LIMIT")
             .ok()
