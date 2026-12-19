@@ -4304,7 +4304,11 @@ fn fn_struct_key_exists(args: Vec<CfmlValue>) -> CfmlResult {
                 // enters the block for a null property then throws reading the null `value`.
                 let found = match s.get(&key) {
                     None => false,
-                    Some(CfmlValue::Null) => return Ok(CfmlValue::Bool(false)),
+                    // ...unless `nullSupport` is on: then a null is a real value
+                    // and the key exists (Lucee 7.1 with nullSupport=true).
+                    Some(CfmlValue::Null) if !cfml_common::null_support::enabled() => {
+                        return Ok(CfmlValue::Bool(false))
+                    }
                     Some(_) => true,
                 };
                 if !found {
@@ -4512,6 +4516,8 @@ fn fn_struct_find(args: Vec<CfmlValue>) -> CfmlResult {
             let key = args[1].as_string();
             let found = struct_find_key_ci(s, &key).map(|k| s.get(&k).unwrap_or(CfmlValue::Null));
             return match (found, args.get(2)) {
+                // `nullSupport = true`: a null value is returned, not thrown.
+                (Some(CfmlValue::Null), None) if cfml_common::null_support::enabled() => Ok(CfmlValue::Null),
                 (Some(CfmlValue::Null), None) => Err(CfmlError::expression(format!(
                     "the value from key [{}]  is NULL, which is the same as not existing in CFML",
                     key
@@ -5035,6 +5041,7 @@ fn struct_sort_sub_element(value: &CfmlValue, path: &str) -> Result<CfmlValue, C
             )));
         }
         match s.data_get(segment) {
+            Some(CfmlValue::Null) if cfml_common::null_support::enabled() => current = CfmlValue::Null,
             None | Some(CfmlValue::Null) => {
                 return Err(CfmlError::expression(format!(
                     "the value from key [{}]  is NULL, which is the same as not existing in CFML",

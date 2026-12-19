@@ -5762,6 +5762,8 @@ fn is_engine_frame_local(name: &str) -> bool {
 
 impl CfmlVirtualMachine {
     pub fn new(program: BytecodeProgram) -> Self {
+        // A fresh VM starts in the default mode; the builtins read the mirror.
+        cfml_common::null_support::set(false);
         // Read RUSTCFML_TASKS_LIMIT once per VM for both cfthread_limit and request_thread_registry
         let tasks_limit = std::env::var("RUSTCFML_TASKS_LIMIT")
             .ok()
@@ -6117,6 +6119,14 @@ struct CollPerm {
 }
 
 thread_local! {
+    /// nullSupport only: (function name, declared slots the last named call
+    /// filled). Written by `reorder_named_args_with_extras`, taken by the next
+    /// parameter bind.
+    static REBIND_FILLED: std::cell::RefCell<Option<(String, Vec<bool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     static NAMED_PERM_CACHE: std::cell::RefCell<HashMap<usize, NamedPerm>> =
         std::cell::RefCell::new(HashMap::new());
     static NAMED_COLL_CACHE: std::cell::RefCell<HashMap<usize, CollPerm>> =
@@ -6400,6 +6410,7 @@ impl CfmlVirtualMachine {
     pub fn apply_cfconfig(&mut self, cfg: &cfml_config::RustCfmlConfig) {
         let r = &cfg.runtime;
         self.null_support = r.null_support;
+        cfml_common::null_support::set(self.null_support);
         self.dot_notation_upper = r.dot_notation_upper_case;
         if !r.locale.is_empty() {
             // Canonicalise so `"en-GB"`, `"en_GB"` and `"English (UK)"` in a
@@ -7330,6 +7341,7 @@ impl CfmlVirtualMachine {
         self.app_local_mode_modern = seed.app_local_mode_modern;
         self.sandbox = seed.sandbox;
         self.null_support = seed.null_support;
+        cfml_common::null_support::set(self.null_support);
         self.dot_notation_upper = seed.dot_notation_upper;
         self.locale = seed.locale;
         // Republish to the thread-local the ls* formatters read: a serve-mode
@@ -11452,6 +11464,13 @@ impl CfmlVirtualMachine {
         let mut supplied_bits: u64 = 0;
         let mut supplied_over64: Vec<usize> = Vec::new();
         let mut args = args;
+        // nullSupport only: the named-call rebinder's record of filled slots,
+        // consumed here so it can never apply to a later call.
+        let rebind_filled = if self.null_support {
+            REBIND_FILLED.with(|c| c.borrow_mut().take())
+        } else {
+            None
+        };
         for (i, param_name) in func.params.iter().enumerate() {
             // `param_keys` is the function's interned parameter names, built
             // once per function — so this marks the param inherited without
@@ -11535,7 +11554,12 @@ impl CfmlVirtualMachine {
                     if build_arguments_eager {
                         arguments_map.insert(param_keys[i].clone(), CfmlValue::Null);
                     }
-                    let _ = has_default;
+                    // `nullSupport = true`: an omitted declared parameter is a defined
+                    // null (reads null, `isDefined` true) instead of undefined. A
+                    // parameter with a default is filled by the preamble instead.
+                    if self.null_support && !has_default {
+                        locals.insert(param_keys[i].clone(), CfmlValue::Null);
+                    }
                 }
             }
         }
@@ -11562,9 +11586,19 @@ impl CfmlVirtualMachine {
             } else {
                 supplied_over64.contains(&i)
             };
+            // `nullSupport = true`: a null the caller really passed (a positional
+            // null, or a named/collection entry holding null) counts as passed;
+            // only the rebinder's padding for an omitted slot does not.
+            let explicit_null = self.null_support
+                && matches!(args.get(i), Some(CfmlValue::Null))
+                && match &rebind_filled {
+                    Some((_, f)) if f.len() == func.params.len() => f[i],
+                    _ => true,
+                };
             if func.required_params.get(i).copied().unwrap_or(false)
                 && !supplied
                 && !has_default
+                && !explicit_null
             {
                 return Err(self.wrap_error(CfmlError::runtime(format!(
                     "The parameter [{}] to function [{}] is required but was not passed in.",
@@ -13197,6 +13231,15 @@ impl CfmlVirtualMachine {
                     if let Err(e) = ops::frame::op_set_dynamic_var(self, &mut stack, &mut locals, effective_local_mode_modern) {
                         ip = self.route_call_error(e, &mut stack)?;
                     }
+                }
+                BytecodeOp::UnsetPath(path) if self.null_keeps_key(path) => {
+                    // `nullSupport = true`: a null assignment is a real store, not a
+                    // delete. The guard is `JumpIfNotNull; Pop; UnsetPath; Jump(end);
+                    // <store>`: put the null back and step over the `Jump`, so the
+                    // ordinary store op (slot, closure env, scope routing and all)
+                    // runs with a null value.
+                    stack.push(CfmlValue::Null);
+                    ip += 1;
                 }
                 BytecodeOp::UnsetPath(path) => {
                     if let Err(e) = ops::locals::op_unset_path(self, func, &mut locals, &mut slots, &closure_env, &mut inherited_or_param_keys, effective_local_mode_modern, path) {
@@ -28048,7 +28091,8 @@ impl CfmlVirtualMachine {
     /// other roots. Containers are reference-typed, so mutating the one the frame
     /// holds is the same write without the round trip.
     ///
-    /// Only taken when the answer is certain: non-null value (null deletes),
+    /// Only taken when the answer is certain: non-null value (a scope-level null
+    /// deletes; a nested null goes through the generic store),
     /// root already a struct/component in the frame, and the root is one of —
     /// `local.<v>` (in a function frame; not a parameter or inherited key),
     /// `variables` (the frame's live struct), `arguments` (the live struct on an
@@ -28094,7 +28138,7 @@ impl CfmlVirtualMachine {
         inherited: &InheritedKeys,
         declared: &DeclaredLocals,
     ) -> bool {
-        if matches!(value, CfmlValue::Null) || parts.len() < 2 || parts.iter().any(|p| p.as_ref().is_empty()) {
+        if (matches!(value, CfmlValue::Null) && parts.len() < 3) || parts.len() < 2 || parts.iter().any(|p| p.as_ref().is_empty()) {
             return false;
         }
         let is_container = |v: &CfmlValue| {
@@ -28244,6 +28288,14 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// Does a scope-level null assignment to `path` keep the key under the
+    /// active `nullSupport` mode? Lucee 7.1 keeps it in every scope but
+    /// `request`, where a null assignment still removes the key.
+    pub(crate) fn null_keeps_key(&self, path: &str) -> bool {
+        self.null_support
+            && !(path.len() > 8 && path.as_bytes()[..8].eq_ignore_ascii_case(b"request."))
+    }
+
     fn store_runtime_path(
         &mut self,
         path: &str,
@@ -28273,7 +28325,12 @@ impl CfmlVirtualMachine {
         // CFML null-assignment: storing Null through a scope path (a dynamic
         // `"variables.x" = voidFn()` LHS, or a null result-writeback delivery)
         // DELETES the target rather than materializing a null-valued key.
-        if matches!(value, CfmlValue::Null) {
+        // Only a SCOPE-level target (`<scope>.x` / bare `x`) is deleted. A
+        // nested target (`<root>.a.k`, 3+ segments) names a key of a plain
+        // struct, where a null value stays an enumerable null key — like the
+        // top-level `s.k = null`, a struct literal, and Lucee.
+        // Under `nullSupport` a scope-level null is a real null variable.
+        if matches!(value, CfmlValue::Null) && parts.len() < 3 && !self.null_keeps_key(path) {
             self.check_scope_path_writable(path, locals)?;
             self.delete_scope_path(path, locals, local_mode_modern)?;
             return Ok(());
@@ -29615,6 +29672,76 @@ impl CfmlVirtualMachine {
         arg_names: Option<&[String]>,
         arg_values: Vec<CfmlValue>,
     ) -> (Vec<CfmlValue>, Vec<(usize, String)>) {
+        // `nullSupport = true` only: record which declared slots the call site
+        // actually filled, so the required-parameter check can tell an explicit
+        // null from the `Null` padding this rebinder adds for omitted slots.
+        // Off, this is one relaxed atomic load and nothing else.
+        let filled = if cfml_common::null_support::enabled() {
+            match (arg_names, func_ref) {
+                (Some(names), CfmlValue::Function(f)) => {
+                    Some((f.name.clone(), Self::named_filled_slots(f, names, &arg_values)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let r = Self::reorder_named_args_inner(func_ref, arg_names, arg_values);
+        if filled.is_some() {
+            REBIND_FILLED.with(|c| *c.borrow_mut() = filled);
+        }
+        r
+    }
+
+    /// Declared-parameter slots a named call fills (null-support path only).
+    fn named_filled_slots(
+        f: &cfml_common::dynamic::CfmlFunction,
+        names: &[String],
+        values: &[CfmlValue],
+    ) -> Vec<bool> {
+        let mut filled = vec![false; f.params.len()];
+        let mut mark_name = |n: &str, filled: &mut Vec<bool>| {
+            if let Ok(pos) = n.parse::<usize>() {
+                if pos >= 1 && pos - 1 < filled.len() {
+                    filled[pos - 1] = true;
+                }
+            } else if let Some(i) = f.params.iter().position(|p| p.name.eq_ignore_ascii_case(n)) {
+                filled[i] = true;
+            }
+        };
+        for (i, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                if i < filled.len() {
+                    filled[i] = true;
+                }
+            } else if name.eq_ignore_ascii_case("argumentcollection") {
+                match values.get(i) {
+                    Some(CfmlValue::Struct(s)) => {
+                        s.with_map(|m| {
+                            for (k, _) in m.iter() {
+                                mark_name(k.as_str(), &mut filled);
+                            }
+                        });
+                    }
+                    Some(CfmlValue::Array(a)) => {
+                        for idx in 0..a.len().min(filled.len()) {
+                            filled[idx] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                mark_name(name, &mut filled);
+            }
+        }
+        filled
+    }
+
+    fn reorder_named_args_inner(
+        func_ref: &CfmlValue,
+        arg_names: Option<&[String]>,
+        arg_values: Vec<CfmlValue>,
+    ) -> (Vec<CfmlValue>, Vec<(usize, String)>) {
         use cfml_common::key::{fold_hash, Key};
         let Some(arg_names) = arg_names else {
             return (arg_values, Vec::new());
@@ -30018,6 +30145,23 @@ impl CfmlVirtualMachine {
         }
         if !extras.is_empty() {
             self.pending_extra_named_args = Some(extras);
+        }
+        if self.null_support {
+            let mut filled = vec![false; param_names.len()];
+            for (fi, (fname, _)) in flat.iter().enumerate() {
+                if consumed[fi] {
+                    if let Ok(n) = fname.trim().parse::<usize>() {
+                        if n >= 1 && n - 1 < filled.len() {
+                            filled[n - 1] = true;
+                        }
+                    } else if let Some(pi) =
+                        param_names.iter().position(|p| fname.eq_ignore_ascii_case(p))
+                    {
+                        filled[pi] = true;
+                    }
+                }
+            }
+            REBIND_FILLED.with(|c| *c.borrow_mut() = Some((String::new(), filled)));
         }
         positional
     }
@@ -35660,6 +35804,10 @@ impl CfmlVirtualMachine {
                     // normally hold Null (null assignment deletes the key), so
                     // this only ever fires for that scope.
                     match s.get_ci(&seg_lower) {
+                        // `nullSupport = true`: a null is a real, defined value.
+                        Some(CfmlValue::Null) if cfml_common::null_support::enabled() => {
+                            current = CfmlValue::Null
+                        }
                         Some(CfmlValue::Null) | None => return false,
                         Some(v) => current = v,
                     }
@@ -47521,6 +47669,13 @@ impl CfmlVirtualMachine {
             self.app_local_mode_modern = modern;
         }
 
+        // 3a-null. `this.nullSupport` overrides the server's `runtime.nullSupport`
+        // for this application (the default stays the server value).
+        if let Some(v) = config.get("nullsupport").map(|v| v.is_true()) {
+            self.null_support = v;
+            cfml_common::null_support::set(v);
+        }
+
         // 3a-bis. Apply `this.timezone` / `this.locale` (docs/known-issues.md §1).
         //
         // Both were captured into `config` — so `getApplicationSettings()` reported
@@ -48583,6 +48738,10 @@ pub(crate) fn arith_operand(v: &CfmlValue) -> Result<f64, CfmlError> {
     if let Some(n) = to_arith_number(v) {
         return Ok(n);
     }
+    // `nullSupport = true`: null is 0 in arithmetic (`null + 1` is 1).
+    if matches!(v, CfmlValue::Null) && cfml_common::null_support::enabled() {
+        return Ok(0.0);
+    }
     // Lucee coerces boolean-literal strings in arithmetic too: `"yes" + 1` is 2.
     if let CfmlValue::String(s) = v.query_column_scalar() {
         if let Some(n) = bool_literal_to_num(s) {
@@ -48651,6 +48810,12 @@ pub(crate) fn cfml_equal(a: &CfmlValue, b: &CfmlValue) -> bool {
             if !matches!(other, CfmlValue::Null) =>
         {
             compare_date_with(d, other) == Some(std::cmp::Ordering::Equal)
+        }
+        // `nullSupport = true`: a null reads as the empty string (`x == ""`).
+        (CfmlValue::Null, CfmlValue::String(t)) | (CfmlValue::String(t), CfmlValue::Null)
+            if t.is_empty() && cfml_common::null_support::enabled() =>
+        {
+            true
         }
         (CfmlValue::Null, _) | (_, CfmlValue::Null) => false,
         // NativeObjects compare by identity. Two CfmlValue references that

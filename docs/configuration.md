@@ -176,7 +176,7 @@ overlay. There is intentionally **no `port` key**: the listening port is set wit
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `nullSupport` | bool | `false` | Unset variables return null vs `""` |
+| `nullSupport` | bool | `false` | A null assignment keeps the variable as a real null (`structKeyExists`/`isDefined` true, reads return null) instead of removing it. Per application: `this.nullSupport`. See [known-issues §125](known-issues.md#125) |
 | `dotNotationUpperCase` | bool | `true` | Force upper-case struct keys (classic CF) |
 | `locale` | string | `""` | IETF BCP 47 (e.g. `en-GB`). Empty = system |
 | `timezone` | string | `""` | IANA tz name. Empty = system |
