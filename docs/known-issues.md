@@ -86,6 +86,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 | [53](#53) | `private`/`package` methods are gated on CALLS, not on member reads | 🏗 edges |
 | [122](#122) | A page-level closure called on a later request has lost the page's `variables` | 🏗 open |
 | [123](#123) | A closure kept in a function local loses its captures when an inner closure calls it | ✅ resolved (v0.752.1) |
+| [125](#125) | `nullSupport` — real null values when on; the default is unchanged | 🏗 open |
 | [118](#118) | Markdown: safe by default (unlike BoxLang), reference links resolved | 🏗 by design |
 
 **Part E — Environment-specific 🌍**
@@ -127,7 +128,7 @@ Accepted but **ignored** (no error, no effect):
 | `this.applicationTimeout` | Per-app value ignored — **and so is the cfconfig `runtime.applicationTimeout`**. The key parses and is seeded into thread contexts, but nothing ever reads it: applications do not time out. |
 | `this.scriptProtect` | No script-protection filtering of scopes. |
 | `this.secureJSON` / `this.secureJSONPrefix` | Per-app value ignored. cfconfig `security.secureJSON*` IS applied (process-global — see §4). |
-| `this.nullSupport` | **Implemented** — see §124. (`this.enableNullSupport` is not read.) |
+| `this.nullSupport` | **Implemented** — see §125. (`this.enableNullSupport` is not read.) |
 | `this.clientManagement`, `this.setClientCookies`, `this.setDomainCookies`, `this.clientStorage` | The **client scope is not implemented** at all. |
 | `this.invokeImplicitAccessor` | Ignored. |
 | `this.serialization`, `this.javaSettings`, `this.compileExtForCFCDirectory`, `this.blockedExtForFileUpload`, `this.triggerDataMember`, `this.sameFormFieldsAsArray`, `this.searchImplicitScopes`, `this.proxyServer`, `this.smtpServerSettings` | No references in the engine — accepted into the component, never consulted. |
@@ -1017,9 +1018,9 @@ behave as `en_US`. Extend the table rather than letting a caller's locale be dro
 
 ---
 
-<a id="124"></a>
+<a id="125"></a>
 
-## 124. `nullSupport` — real null values when on; the default is unchanged 🏗
+## 125. `nullSupport` — real null values when on; the default is unchanged 🏗
 
 `runtime.nullSupport` (cfconfig) / `this.nullSupport` (Application.cfc, wins when
 declared) is now honoured, matching Lucee 7.1.2.191 in **both** modes. Default `false`:
