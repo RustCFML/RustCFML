@@ -6085,6 +6085,14 @@ struct CollPerm {
 }
 
 thread_local! {
+    /// nullSupport only: (function name, declared slots the last named call
+    /// filled). Written by `reorder_named_args_with_extras`, taken by the next
+    /// parameter bind.
+    static REBIND_FILLED: std::cell::RefCell<Option<(String, Vec<bool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     static NAMED_PERM_CACHE: std::cell::RefCell<HashMap<usize, NamedPerm>> =
         std::cell::RefCell::new(HashMap::new());
     static NAMED_COLL_CACHE: std::cell::RefCell<HashMap<usize, CollPerm>> =
@@ -11327,6 +11335,13 @@ impl CfmlVirtualMachine {
         let mut supplied_bits: u64 = 0;
         let mut supplied_over64: Vec<usize> = Vec::new();
         let mut args = args;
+        // nullSupport only: the named-call rebinder's record of filled slots,
+        // consumed here so it can never apply to a later call.
+        let rebind_filled = if self.null_support {
+            REBIND_FILLED.with(|c| c.borrow_mut().take())
+        } else {
+            None
+        };
         for (i, param_name) in func.params.iter().enumerate() {
             // `param_keys` is the function's interned parameter names, built
             // once per function — so this marks the param inherited without
@@ -11442,9 +11457,19 @@ impl CfmlVirtualMachine {
             } else {
                 supplied_over64.contains(&i)
             };
+            // `nullSupport = true`: a null the caller really passed (a positional
+            // null, or a named/collection entry holding null) counts as passed;
+            // only the rebinder's padding for an omitted slot does not.
+            let explicit_null = self.null_support
+                && matches!(args.get(i), Some(CfmlValue::Null))
+                && match &rebind_filled {
+                    Some((_, f)) if f.len() == func.params.len() => f[i],
+                    _ => true,
+                };
             if func.required_params.get(i).copied().unwrap_or(false)
                 && !supplied
                 && !has_default
+                && !explicit_null
             {
                 return Err(self.wrap_error(CfmlError::runtime(format!(
                     "The parameter [{}] to function [{}] is required but was not passed in.",
@@ -29476,6 +29501,76 @@ impl CfmlVirtualMachine {
         arg_names: Option<&[String]>,
         arg_values: Vec<CfmlValue>,
     ) -> (Vec<CfmlValue>, Vec<(usize, String)>) {
+        // `nullSupport = true` only: record which declared slots the call site
+        // actually filled, so the required-parameter check can tell an explicit
+        // null from the `Null` padding this rebinder adds for omitted slots.
+        // Off, this is one relaxed atomic load and nothing else.
+        let filled = if cfml_common::null_support::enabled() {
+            match (arg_names, func_ref) {
+                (Some(names), CfmlValue::Function(f)) => {
+                    Some((f.name.clone(), Self::named_filled_slots(f, names, &arg_values)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let r = Self::reorder_named_args_inner(func_ref, arg_names, arg_values);
+        if filled.is_some() {
+            REBIND_FILLED.with(|c| *c.borrow_mut() = filled);
+        }
+        r
+    }
+
+    /// Declared-parameter slots a named call fills (null-support path only).
+    fn named_filled_slots(
+        f: &cfml_common::dynamic::CfmlFunction,
+        names: &[String],
+        values: &[CfmlValue],
+    ) -> Vec<bool> {
+        let mut filled = vec![false; f.params.len()];
+        let mut mark_name = |n: &str, filled: &mut Vec<bool>| {
+            if let Ok(pos) = n.parse::<usize>() {
+                if pos >= 1 && pos - 1 < filled.len() {
+                    filled[pos - 1] = true;
+                }
+            } else if let Some(i) = f.params.iter().position(|p| p.name.eq_ignore_ascii_case(n)) {
+                filled[i] = true;
+            }
+        };
+        for (i, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                if i < filled.len() {
+                    filled[i] = true;
+                }
+            } else if name.eq_ignore_ascii_case("argumentcollection") {
+                match values.get(i) {
+                    Some(CfmlValue::Struct(s)) => {
+                        s.with_map(|m| {
+                            for (k, _) in m.iter() {
+                                mark_name(k.as_str(), &mut filled);
+                            }
+                        });
+                    }
+                    Some(CfmlValue::Array(a)) => {
+                        for idx in 0..a.len().min(filled.len()) {
+                            filled[idx] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                mark_name(name, &mut filled);
+            }
+        }
+        filled
+    }
+
+    fn reorder_named_args_inner(
+        func_ref: &CfmlValue,
+        arg_names: Option<&[String]>,
+        arg_values: Vec<CfmlValue>,
+    ) -> (Vec<CfmlValue>, Vec<(usize, String)>) {
         use cfml_common::key::{fold_hash, Key};
         let Some(arg_names) = arg_names else {
             return (arg_values, Vec::new());
@@ -29879,6 +29974,23 @@ impl CfmlVirtualMachine {
         }
         if !extras.is_empty() {
             self.pending_extra_named_args = Some(extras);
+        }
+        if self.null_support {
+            let mut filled = vec![false; param_names.len()];
+            for (fi, (fname, _)) in flat.iter().enumerate() {
+                if consumed[fi] {
+                    if let Ok(n) = fname.trim().parse::<usize>() {
+                        if n >= 1 && n - 1 < filled.len() {
+                            filled[n - 1] = true;
+                        }
+                    } else if let Some(pi) =
+                        param_names.iter().position(|p| fname.eq_ignore_ascii_case(p))
+                    {
+                        filled[pi] = true;
+                    }
+                }
+            }
+            REBIND_FILLED.with(|c| *c.borrow_mut() = Some((String::new(), filled)));
         }
         positional
     }
