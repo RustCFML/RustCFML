@@ -1255,8 +1255,14 @@ impl Parser {
         let thread_name_here = matches!(self.peek(0), Token::Identifier(ref s)
             if s.eq_ignore_ascii_case("thread") || s.eq_ignore_ascii_case("cfthread"));
         let thread_paren_form = thread_name_here && matches!(self.peek(1), Token::LParen);
+        // `thread { … }` with no attributes at all (GH #572) is valid on Lucee.
+        // It used to fall through to the expression path, which read the body
+        // as a struct literal and failed at the first `;`. A variable named
+        // `thread` followed by `{` is not a valid statement, so nothing is lost.
+        let thread_bare_body = thread_name_here && matches!(self.peek(1), Token::LBrace);
         if thread_name_here
             && (thread_paren_form
+                || thread_bare_body
                 || (self.is_identifier_like_at(1) && matches!(self.peek(2), Token::Equal)))
         {
             let thread_saved = self.current;
@@ -1295,8 +1301,9 @@ impl Parser {
             let thread_name = attrs.iter()
                 .find(|(k, _)| k == "name")
                 .map(|(_, v)| v.clone())
+                // "" = unnamed: __cfthread_run generates a unique name (GH #572).
                 .unwrap_or(Expression::Literal(Literal {
-                    value: LiteralValue::String("thread1".to_string()),
+                    value: LiteralValue::String(String::new()),
                     location: stmt_loc.clone(),
                 }));
             let action = attrs.iter()
@@ -1306,7 +1313,7 @@ impl Parser {
                 } else { None })
                 .unwrap_or_else(|| "run".to_string());
             
-            // For join action without an explicit name, use "" (join all) not "thread1"
+            // For join action without an explicit name, use "" (join all)
             let thread_name_for_join = if action == "join" && !attrs.iter().any(|(k, _)| k == "name") {
                 Expression::Literal(Literal {
                     value: LiteralValue::String("".to_string()),

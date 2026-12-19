@@ -25536,10 +25536,24 @@ impl CfmlVirtualMachine {
 
                 // ---- cfthread handlers ----
                 "__cfthread_run" => {
+                    // No name (the compilers pass "") gets a generated one, as on
+                    // Lucee (`thread` + 8 random base-36 chars, e.g.
+                    // `threadk8egf1gt`). A fixed default made a second unnamed
+                    // thread in one request fail as a duplicate name (GH #572).
                     let thread_name = args
                         .get(0)
                         .map(|v| v.as_string())
-                        .unwrap_or_else(|| "thread1".to_string());
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| {
+                            const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+                            let mut bits = uuid::Uuid::new_v4().as_u128();
+                            let mut name = String::from("thread");
+                            for _ in 0..8 {
+                                name.push(DIGITS[(bits % 36) as usize] as char);
+                                bits /= 36;
+                            }
+                            name
+                        });
                     let callback = match args.get(1) {
                         Some(c) => c.clone(),
                         None => return Ok(CfmlValue::Null),

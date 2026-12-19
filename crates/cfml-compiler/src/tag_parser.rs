@@ -3150,7 +3150,8 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
         }
         "cfthread" => {
             let action = attrs.get("action").cloned().unwrap_or_else(|| "run".to_string()).to_lowercase();
-            let thread_name = attrs.get("name").cloned().unwrap_or_else(|| "thread1".to_string());
+            // "" = unnamed: __cfthread_run generates a unique name (GH #572).
+            let thread_name = attrs.get("name").cloned().unwrap_or_default();
             let thread_name_expr = format_attr_value(&thread_name, quoted.contains("name"));
 
             match action.as_str() {
@@ -3203,8 +3204,7 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
                 "join" => {
                     let timeout = attrs.get("timeout").cloned().unwrap_or_else(|| "0".to_string());
                     // No `name` attribute => join ALL outstanding threads. (The
-                    // shared `thread_name` defaults to "thread1", so the join
-                    // arm must consult the raw attribute rather than the default.)
+                    // join arm consults the raw attribute, not `thread_name`.)
                     let join_name = match attrs.get("name") {
                         Some(n) => format_attr_value(n, quoted.contains("name")),
                         None => "\"\"".to_string(),
