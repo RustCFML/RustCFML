@@ -334,6 +334,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_lucee_structfindvalue_paths.cfm" />
 <cf_runtest file="stdlib/test_lucee_structfindkey_paths.cfm" />
 <cf_runtest file="stdlib/test_lucee_list_untrimmed.cfm" />
+<cf_runtest file="stdlib/test_lucee_list_sort_untrimmed.cfm" />
 <cf_runtest file="stdlib/test_lucee_list_valuecount_untrimmed.cfm" />
 <cf_runtest file="stdlib/test_lucee_structfindvalue_paths.cfm" />
 <cf_runtest file="stdlib/test_file_io.cfm" />
