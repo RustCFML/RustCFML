@@ -1765,6 +1765,18 @@ fn arc_str_arg(args: &[CfmlValue], idx: usize) -> Arc<String> {
     }
 }
 
+/// The substring `s[from..to]` as a value. When it is the WHOLE string (e.g.
+/// `left(s, n)` with `n` >= the length) the caller's own `Arc` is returned —
+/// a refcount bump — instead of copying the text; strings are copy-on-write
+/// (`Arc::make_mut` on mutation), so sharing is safe.
+fn substr_value(s: Arc<String>, from: usize, to: usize) -> CfmlValue {
+    if from == 0 && to == s.len() {
+        CfmlValue::String(s)
+    } else {
+        CfmlValue::string(s[from..to].to_string())
+    }
+}
+
 /// Per-thread memo of the last long string a positional string BIF indexed:
 /// whether it is ASCII, and the last (character index, byte offset) pair it
 /// resolved. CFML positions are character indexes, so without it every
@@ -1988,7 +2000,8 @@ fn fn_mid(args: Vec<CfmlValue>) -> CfmlResult {
         } else {
             rest
         };
-        Ok(CfmlValue::string(slice.to_string()))
+        let to = from + slice.len();
+        Ok(substr_value(string, from, to))
     } else {
         Ok(CfmlValue::string(String::new()))
     }
@@ -2005,13 +2018,15 @@ fn fn_left(args: Vec<CfmlValue>) -> CfmlResult {
     // A positive count never needs the total length: `char_offset` already
     // clamps to the end of the string, so `left(big, 5)` is O(5), not O(len).
     if count > 0 {
-        return Ok(CfmlValue::string(string[..char_offset(&string, count as usize)].to_string()));
+        let end = char_offset(&string, count as usize);
+        return Ok(substr_value(string, 0, end));
     }
     let char_count = string.chars().count();
     let abs_count = count.unsigned_abs() as usize;
     let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
 
-    Ok(CfmlValue::string(string[..char_offset(&string, take)].to_string()))
+    let end = char_offset(&string, take);
+    Ok(substr_value(string, 0, end))
 }
 
 fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
@@ -2024,13 +2039,17 @@ fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
     
     // Positive count: walk back from the end, no full-length count needed.
     if count > 0 {
-        return Ok(CfmlValue::string(string[char_offset_from_end(&string, count as usize)..].to_string()));
+        let from = char_offset_from_end(&string, count as usize);
+        let end = string.len();
+        return Ok(substr_value(string, from, end));
     }
     let char_count = string.chars().count();
     let abs_count = count.unsigned_abs() as usize;
     let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
 
-    Ok(CfmlValue::string(string[char_offset_from_end(&string, take)..].to_string()))
+    let from = char_offset_from_end(&string, take);
+    let end = string.len();
+    Ok(substr_value(string, from, end))
 }
 
 fn fn_reverse(args: Vec<CfmlValue>) -> CfmlResult {
