@@ -1765,6 +1765,18 @@ fn arc_str_arg(args: &[CfmlValue], idx: usize) -> Arc<String> {
     }
 }
 
+/// The substring `s[from..to]` as a value. When it is the WHOLE string (e.g.
+/// `left(s, n)` with `n` >= the length) the caller's own `Arc` is returned —
+/// a refcount bump — instead of copying the text; strings are copy-on-write
+/// (`Arc::make_mut` on mutation), so sharing is safe.
+fn substr_value(s: Arc<String>, from: usize, to: usize) -> CfmlValue {
+    if from == 0 && to == s.len() {
+        CfmlValue::String(s)
+    } else {
+        CfmlValue::string(s[from..to].to_string())
+    }
+}
+
 /// Per-thread memo of the last long string a positional string BIF indexed:
 /// whether it is ASCII, and the last (character index, byte offset) pair it
 /// resolved. CFML positions are character indexes, so without it every
@@ -1964,7 +1976,12 @@ fn char_offset_from_end(s: &str, n: usize) -> usize {
     if n == 0 {
         return s.len();
     }
-    if n <= s.len() && s.as_bytes()[s.len() - n..].is_ascii() {
+    // A string never has more characters than bytes, so `n >= byte length`
+    // means "the whole string" — without walking it backwards char by char.
+    if n >= s.len() {
+        return 0;
+    }
+    if s.as_bytes()[s.len() - n..].is_ascii() {
         return s.len() - n;
     }
     s.char_indices().rev().nth(n - 1).map(|(b, _)| b).unwrap_or(0)
@@ -1988,7 +2005,8 @@ fn fn_mid(args: Vec<CfmlValue>) -> CfmlResult {
         } else {
             rest
         };
-        Ok(CfmlValue::string(slice.to_string()))
+        let to = from + slice.len();
+        Ok(substr_value(string, from, to))
     } else {
         Ok(CfmlValue::string(String::new()))
     }
@@ -2002,19 +2020,18 @@ fn fn_left(args: Vec<CfmlValue>) -> CfmlResult {
         return Err(CfmlError::runtime("Parameter 2 of function left which is now 0 must be a positive integer".to_string()));
     }
     
+    // A positive count never needs the total length: `char_offset` already
+    // clamps to the end of the string, so `left(big, 5)` is O(5), not O(len).
+    if count > 0 {
+        let end = char_offset(&string, count as usize);
+        return Ok(substr_value(string, 0, end));
+    }
     let char_count = string.chars().count();
-    let take = if count < 0 {
-        let abs_count = count.unsigned_abs() as usize;
-        if abs_count >= char_count {
-            char_count
-        } else {
-            char_count - abs_count
-        }
-    } else {
-        count.min(char_count as i64) as usize
-    };
-    
-    Ok(CfmlValue::string(string[..char_offset(&string, take)].to_string()))
+    let abs_count = count.unsigned_abs() as usize;
+    let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
+
+    let end = char_offset(&string, take);
+    Ok(substr_value(string, 0, end))
 }
 
 fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
@@ -2025,19 +2042,19 @@ fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
         return Err(CfmlError::runtime("Parameter 2 of function right which is now 0 must be a positive integer".to_string()));
     }
     
+    // Positive count: walk back from the end, no full-length count needed.
+    if count > 0 {
+        let from = char_offset_from_end(&string, count as usize);
+        let end = string.len();
+        return Ok(substr_value(string, from, end));
+    }
     let char_count = string.chars().count();
-    let take = if count < 0 {
-        let abs_count = count.unsigned_abs() as usize;
-        if abs_count >= char_count {
-            char_count
-        } else {
-            char_count - abs_count
-        }
-    } else {
-        count.min(char_count as i64) as usize
-    };
-    
-    Ok(CfmlValue::string(string[char_offset_from_end(&string, take)..].to_string()))
+    let abs_count = count.unsigned_abs() as usize;
+    let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
+
+    let from = char_offset_from_end(&string, take);
+    let end = string.len();
+    Ok(substr_value(string, from, end))
 }
 
 fn fn_reverse(args: Vec<CfmlValue>) -> CfmlResult {
@@ -3627,20 +3644,42 @@ fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
         let sort_type = if args.len() > 1 { get_str(&args, 1).to_lowercase() } else { "text".to_string() };
         let sort_order = if args.len() > 2 { get_str(&args, 2).to_lowercase() } else { "asc".to_string() };
         // In-place sort on the shared handle (Lucee sorts the original array).
+        // Sort keys are computed ONCE per element (decorate-sort-undecorate).
+        // They used to be recomputed inside the comparator — a parse /
+        // lowercase / `as_string` allocation on every one of the ~n·log n
+        // comparisons. `sort_by` is stable and the keys order identically,
+        // so the result is unchanged.
         arr.with_write(|v| {
+            // 0 or 1 elements: already sorted (and reversing is a no-op) —
+            // don't pay for building a key vector.
+            if v.len() < 2 {
+                return;
+            }
             match sort_type.as_str() {
                 "numeric" => {
-                    v.sort_by(|a, b| {
-                        let fa = a.as_string().parse::<f64>().unwrap_or(0.0);
-                        let fb = b.as_string().parse::<f64>().unwrap_or(0.0);
-                        fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    let mut keyed: Vec<(f64, CfmlValue)> = std::mem::take(v)
+                        .into_iter()
+                        .map(|x| (x.as_string().parse::<f64>().unwrap_or(0.0), x))
+                        .collect();
+                    keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    v.extend(keyed.into_iter().map(|(_, x)| x));
                 }
                 "textnocase" => {
-                    v.sort_by(|a, b| a.as_string().to_lowercase().cmp(&b.as_string().to_lowercase()));
+                    v.sort_by_cached_key(|x| x.as_string().to_lowercase());
                 }
                 _ => {
-                    v.sort_by(|a, b| a.as_string().cmp(&b.as_string()));
+                    // All plain strings (the common case): compare the borrowed
+                    // text — no key allocation, no extra memory. Anything else
+                    // (numbers, booleans, ...) goes through its string form,
+                    // keyed once per element.
+                    if v.iter().all(|x| matches!(x, CfmlValue::String(_))) {
+                        v.sort_by(|a, b| match (a, b) {
+                            (CfmlValue::String(x), CfmlValue::String(y)) => x.as_str().cmp(y.as_str()),
+                            _ => std::cmp::Ordering::Equal,
+                        });
+                    } else {
+                        v.sort_by_cached_key(|x| x.as_string());
+                    }
                 }
             }
             if sort_order == "desc" {
@@ -6865,18 +6904,22 @@ fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
     let delimiter = if args.len() > 3 { get_str(&args, 3) } else { ",".to_string() };
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
     let mut items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| s.trim().to_string()).collect();
-    match sort_type.as_str() {
-        "numeric" => {
-            items.sort_by(|a, b| {
-                let fa: f64 = a.parse().unwrap_or(0.0);
-                let fb: f64 = b.parse().unwrap_or(0.0);
-                fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-            });
+    // Sort keys are computed once per element, not inside the comparator
+    // (a parse / lowercase allocation on each of the ~n·log n comparisons).
+    // Fewer than 2 items are already sorted.
+    if items.len() > 1 {
+        match sort_type.as_str() {
+            "numeric" => {
+                let mut keyed: Vec<(f64, String)> = std::mem::take(&mut items)
+                    .into_iter()
+                    .map(|s| (s.parse().unwrap_or(0.0), s))
+                    .collect();
+                keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                items = keyed.into_iter().map(|(_, s)| s).collect();
+            }
+            "textnocase" => items.sort_by_cached_key(|s| s.to_lowercase()),
+            _ => items.sort(), // "text" - case-sensitive
         }
-        "textnocase" => {
-            items.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-        }
-        _ => items.sort(), // "text" - case-sensitive
     }
     if sort_order == "desc" {
         items.reverse();
@@ -6977,17 +7020,30 @@ fn fn_list_rest(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::string(rest.to_string()))
 }
 
+/// At or below this many items a linear scan of the seen-keys beats building a
+/// `HashSet` (measured: a hash set costs ~20% more at 10 items, wins above ~30).
+const DEDUP_LINEAR_MAX: usize = 16;
+
 fn fn_list_remove_duplicates(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let delimiter = get_delimiter(&args, 1);
     let ignore_case = args.get(2).map(|v| v.is_true()).unwrap_or(false);
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
-    let mut seen = Vec::new();
+    // A hash set, not `Vec` + `contains` (O(n²) in the list length) — except for
+    // a handful of items, where building the set costs more than scanning.
+    let items = cfml_list_split(&list, &delimiter);
+    let small = items.len() <= DEDUP_LINEAR_MAX;
+    let mut seen_vec: Vec<String> = Vec::new();
+    let mut seen_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut result = Vec::new();
-    for item in cfml_list_split(&list, &delimiter) {
+    for item in items {
         let compare_key = if ignore_case { item.to_lowercase() } else { item.to_string() };
-        if !seen.contains(&compare_key) {
-            seen.push(compare_key);
+        let fresh = if small {
+            if seen_vec.contains(&compare_key) { false } else { seen_vec.push(compare_key); true }
+        } else {
+            seen_set.insert(compare_key)
+        };
+        if fresh {
             result.push(item.to_string());
         }
     }
@@ -20475,7 +20531,7 @@ fn fn_struct_to_sorted(args: Vec<CfmlValue>) -> CfmlResult {
             let mut keys: Vec<String> = s.keys();
             let sort_type = get_str(&args, 1).to_lowercase();
             if sort_type == "textnocase" {
-                keys.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                keys.sort_by_cached_key(|k| k.to_lowercase());
             } else {
                 keys.sort();
             }
