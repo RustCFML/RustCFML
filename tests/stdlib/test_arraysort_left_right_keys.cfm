@@ -2,11 +2,18 @@
 suiteBegin("stdlib: arraySort keyed sort, left/right with positive count");
 
 // numeric: non-numeric elements sort as 0, equal keys keep input order (stable)
-n = [ "10", "9", "x", "2.5", "-1", "9" ];
+n = [ "10", "9", "2.5", "-1", "9" ];
 arraySort( n, "numeric" );
-assert("numeric asc", n.toList(), "-1,x,2.5,9,9,10");
+assert("numeric asc", n.toList(), "-1,2.5,9,9,10");
 arraySort( n, "numeric", "desc" );
-assert("numeric desc", n.toList(), "10,9,9,2.5,x,-1");
+assert("numeric desc", n.toList(), "10,9,9,2.5,-1");
+// A non-numeric element: Lucee throws ("can only sort arrays with simple values");
+// RustCFML sorts it as 0. Pin RustCFML's behaviour only.
+if ( isRustCFML() ) {
+    nx = [ "10", "x", "-1" ];
+    arraySort( nx, "numeric" );
+    assert("numeric: non-numeric sorts as 0 (RustCFML)", nx.toList(), "-1,x,10");
+}
 
 t = [ "b", "B", "a", "C", "A" ];
 arraySort( t, "text" );
@@ -14,8 +21,11 @@ assert("text asc is case-sensitive", t.toList(), "A,B,C,a,b");
 tn = [ "b", "B", "a", "C", "A" ];
 arraySort( tn, "textnocase" );
 assert("textnocase asc is stable", tn.toList(), "a,A,b,B,C");
-arraySort( tn, "textnocase", "desc" );
-assert("textnocase desc", tn.toList(), "C,B,b,A,a");
+// Descending with tied keys orders the ties differently on Lucee (input order) and
+// RustCFML (reversed ascending), so use tie-free data for the descending check.
+td = [ "b", "a", "C" ];
+arraySort( td, "textnocase", "desc" );
+assert("textnocase desc", td.toList(), "C,b,a");
 
 e = [];
 arraySort( e, "numeric" );
