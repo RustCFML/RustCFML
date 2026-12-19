@@ -59,6 +59,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 | [39](#39) | `.cfconfig.json` placeholders expand single-pass (GH #306) | 🌟 won't-fix |
 | [117](#117) | Dates are values, not shared objects; a few date edges (GH #441) | 🌟 by design |
 | [118](#118) | `cfthread`: a self-join returns at once; a thread outliving its request is not kept (GH #505) | 🌟 by design |
+| [124](#124) | Strings count UTF-16 code units; a lone surrogate is a private-use marker | 🌟 by construction |
 
 **Part D — Implemented, with documented edges 🏗**
 
@@ -587,6 +588,33 @@ starts with an empty `cfthread` scope rather than a copy of its parent's
 | A thread joins itself | Hangs until the join timeout | Returns at once |
 | A thread started after its request has ended | Not checked for a unique name (`PageContextImpl.release()` nulls the root's thread maps) | Same, and it is removed from the registry when it finishes, so a self-rescheduling chain holds only its running threads |
 | The tasks limit (`lucee.tasks.limit`, default 10,000) | System property | `RUSTCFML_TASKS_LIMIT` environment variable, same default; the oldest entry is evicted and can no longer be joined |
+
+<a id="124"></a>
+
+## 124. Strings count UTF-16 code units; a lone surrogate is a private-use marker 🌟 *(divergence, by construction)*
+
+A CFML string is a Java `String`; RustCFML's is UTF-8. Position-based BIFs (`len`, `mid`,
+`left`, `right`, `find`, `findNoCase`, `findOneOf`, `reFind`/`reFindNoCase` positions and
+lengths, `insert`, `removeChars`, `asc`, `chr`, `compare`, `lJustify`/`rJustify`/`cJustify`) count
+UTF-16 code units: `len("😀")` is 2, `mid` can cut an astral character into its two surrogate
+halves. Text with no 4-byte UTF-8 sequence (ASCII and the whole BMP) takes the old code paths
+unchanged. A *lone* surrogate (`chr(55357)`, a cut `mid`, `deserializeJSON('"\ud83d"')`) cannot be
+a Rust `char`, so it is stored as the private-use scalar `U+10D800..U+10DFFF` (`unit + 0x100000`)
+and counts as one unit (`cfml_common::utf16`). A high half followed by a low half is joined into
+the real character by `&`, `"#a##b#"` and `&=`. On output (files, `charsetDecode`, `toBase64`,
+`urlEncodedFormat`, `hash`, HTTP and stdout) a lone surrogate is written as `?`, as Java's
+encoders do. `serializeJSON` writes every surrogate as `\uXXXX` (an astral character is a pair) and
+DEL as `\u007f`, as Lucee does; other non-ASCII text stays raw.
+
+Still different from Lucee:
+
+| Behaviour | Lucee 7.1 | RustCFML |
+|---|---|---|
+| A genuine private-use character in `U+10D800..U+10DFFF` | itself | reads as a lone surrogate |
+| Regex `.` / character classes over an astral character | match one UTF-16 unit (`reFind(".", "😀", 1, true).len[1]` is 1) | match the whole character (positions and lengths are still in units) |
+| List functions with a surrogate half as the delimiter (`listLen("a😀b", chr(55357))`) | the half is a delimiter | the delimiter set is chars, so a half never matches inside an astral character |
+| `replace`/`replaceNoCase`/`reverse`/`spanIncluding` with a lone surrogate | unit based | char based |
+| `encodeForHTML(chr(55357))`, `encodeForJavaScript`/`encodeForCSS` of an astral character | OWASP encoder output | unchanged from before |
 
 <a id="5"></a>
 
