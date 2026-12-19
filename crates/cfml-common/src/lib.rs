@@ -21,6 +21,7 @@ pub mod key;
 pub mod locale;
 pub mod mem_account;
 pub mod mem_guard;
+pub mod nocase;
 pub mod logging;
 pub mod name;
 pub mod numeric;
