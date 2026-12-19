@@ -6818,12 +6818,30 @@ fn fn_list_delete_at(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::string(format!("{}{}", &list[..from], &list[to..])))
 }
 
+/// Whether the list functions that compare, sort or re-emit a list's items
+/// (`listFind*`, `listContains*`, `listValueCount*`, `listSort`, `listQualify`) trim each
+/// item first.
+///
+/// Lucee does NOT (probed against Lucee 7.1.2): `listFind("a, B ,c", "B")` is 0 and
+/// `listFind("a, B ,c", " B ")` is 2, `listSort("b, a ,c", "text")` is `" a ,b,c"` and
+/// `listQualify("a, B ", '"')` is `"a"," B "` — the padding is part of the item. RustCFML
+/// used to trim; it now follows Lucee. This is the single place that decides it — set
+/// it to `true` to go back to trimming (the tests in
+/// `tests/stdlib/test_lucee_list_*untrimmed.cfm`
+/// pin the Lucee behaviour and would need their padded expectations flipped).
+const LIST_ITEMS_TRIM: bool = false;
+
+#[inline]
+fn list_item(item: &str) -> &str {
+    if LIST_ITEMS_TRIM { item.trim() } else { item }
+}
+
 fn fn_list_find(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let value = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim() == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item) == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -6833,7 +6851,7 @@ fn fn_list_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let value = get_str(&args, 1).to_lowercase();
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim().to_lowercase() == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item).to_lowercase() == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -6843,7 +6861,7 @@ fn fn_list_contains(args: Vec<CfmlValue>) -> CfmlResult {
     let value = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim().contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item).contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -6853,7 +6871,7 @@ fn fn_list_contains_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let value = get_str(&args, 1).to_lowercase();
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim().to_lowercase().contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item).to_lowercase().contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -6864,12 +6882,12 @@ fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
     let sort_order = if args.len() > 2 { get_str(&args, 2).to_lowercase() } else { "asc".to_string() };
     let delimiter = if args.len() > 3 { get_str(&args, 3) } else { ",".to_string() };
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
-    let mut items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| s.trim().to_string()).collect();
+    let mut items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| list_item(s).to_string()).collect();
     match sort_type.as_str() {
         "numeric" => {
             items.sort_by(|a, b| {
-                let fa: f64 = a.parse().unwrap_or(0.0);
-                let fb: f64 = b.parse().unwrap_or(0.0);
+                let fa: f64 = a.trim().parse().unwrap_or(0.0);
+                let fb: f64 = b.trim().parse().unwrap_or(0.0);
                 fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
             });
         }
@@ -6998,7 +7016,7 @@ fn fn_list_value_count(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let value = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
-    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| s.trim() == value).count();
+    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| list_item(s) == value).count();
     Ok(CfmlValue::Int(count as i64))
 }
 
@@ -7006,7 +7024,7 @@ fn fn_list_value_count_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let value = get_str(&args, 1).to_lowercase();
     let delimiter = get_delimiter(&args, 2);
-    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| s.trim().to_lowercase() == value).count();
+    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| list_item(s).to_lowercase() == value).count();
     Ok(CfmlValue::Int(count as i64))
 }
 
@@ -7022,7 +7040,7 @@ fn fn_list_qualify(args: Vec<CfmlValue>) -> CfmlResult {
     let qualifier = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
-    let items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| format!("{}{}{}", qualifier, s.trim(), qualifier)).collect();
+    let items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| format!("{}{}{}", qualifier, list_item(s), qualifier)).collect();
     Ok(CfmlValue::string(items.join(&first_delim)))
 }
 
