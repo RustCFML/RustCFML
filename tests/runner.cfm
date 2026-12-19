@@ -655,6 +655,7 @@ include "harness.cfm";
 <cf_runtest file="tags/test_tags_buffer_recovery.cfm" />
 <cf_runtest file="tags/test_tags_cfexecute.cfm" />
 <cf_runtest file="tags/test_cfexecute_argument_quoting.cfm" />
+<cf_runtest file="tags/test_cfexecute_array_arguments.cfm" />
 <cf_runtest file="tags/test_cfqueryparam_list_array_value.cfm" />
 <cf_runtest file="tags/test_tags_cfmail.cfm" />
 <cf_runtest file="tags/test_tags_cfcache.cfm" />
