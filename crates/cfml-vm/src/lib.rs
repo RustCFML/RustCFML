@@ -28419,6 +28419,14 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// Does a scope-level null assignment to `path` keep the key under the
+    /// active `nullSupport` mode? Lucee 7.1 keeps it in every scope but
+    /// `request`, where a null assignment still removes the key.
+    pub(crate) fn null_keeps_key(&self, path: &str) -> bool {
+        self.null_support
+            && !(path.len() > 8 && path.as_bytes()[..8].eq_ignore_ascii_case(b"request."))
+    }
+
     fn store_runtime_path(
         &mut self,
         path: &str,
@@ -28453,7 +28461,7 @@ impl CfmlVirtualMachine {
         // struct, where a null value stays an enumerable null key — like the
         // top-level `s.k = null`, a struct literal, and Lucee.
         // Under `nullSupport` a scope-level null is a real null variable.
-        if matches!(value, CfmlValue::Null) && parts.len() < 3 && !self.null_support {
+        if matches!(value, CfmlValue::Null) && parts.len() < 3 && !self.null_keeps_key(path) {
             self.check_scope_path_writable(path, locals)?;
             self.delete_scope_path(path, locals, local_mode_modern)?;
             return Ok(());
@@ -48776,6 +48784,10 @@ pub(crate) fn arith_operand(v: &CfmlValue) -> Result<f64, CfmlError> {
     if let Some(n) = to_arith_number(v) {
         return Ok(n);
     }
+    // `nullSupport = true`: null is 0 in arithmetic (`null + 1` is 1).
+    if matches!(v, CfmlValue::Null) && cfml_common::null_support::enabled() {
+        return Ok(0.0);
+    }
     // Lucee coerces boolean-literal strings in arithmetic too: `"yes" + 1` is 2.
     if let CfmlValue::String(s) = v.query_column_scalar() {
         if let Some(n) = bool_literal_to_num(s) {
@@ -48851,6 +48863,12 @@ pub(crate) fn cfml_equal(a: &CfmlValue, b: &CfmlValue) -> bool {
             if !matches!(other, CfmlValue::Null) =>
         {
             compare_date_with(d, other) == Some(std::cmp::Ordering::Equal)
+        }
+        // `nullSupport = true`: a null reads as the empty string (`x == ""`).
+        (CfmlValue::Null, CfmlValue::String(t)) | (CfmlValue::String(t), CfmlValue::Null)
+            if t.is_empty() && cfml_common::null_support::enabled() =>
+        {
+            true
         }
         (CfmlValue::Null, _) | (_, CfmlValue::Null) => false,
         // NativeObjects compare by identity. Two CfmlValue references that

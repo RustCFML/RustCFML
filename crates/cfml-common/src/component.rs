@@ -1230,7 +1230,7 @@ impl<'a> CompRef<'a> {
             // Lucee parity: a null-valued key "is the same as not existing".
             if let Some(present) = g
                 .this_members
-                .with_map(|m| m.get(key).map(|v| !matches!(v, CfmlValue::Null)))
+                .with_map(|m| m.get(key).map(|v| !matches!(v, CfmlValue::Null) || crate::null_support::enabled()))
             {
                 return present;
             }
