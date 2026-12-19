@@ -14693,7 +14693,7 @@ impl CfmlVirtualMachine {
                                         }
                                     }
                                     // Intercepts that deliver by name (cfexecute's
-                                    // `variable=`/`errorVariable=`, GH #583) queue into
+                                    // `variable=`/`errorVariable=`, GH #581) queue into
                                     // `pending_result_writeback`; a slotted local is
                                     // invisible to that by-name store, so the value
                                     // landed in the map while reads kept hitting the
