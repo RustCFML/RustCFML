@@ -13,7 +13,7 @@
 # --mem: peak RSS (GNU time %M, median of 3) of one operation at a large size,
 # per binary, with a build-only control run so the array/list/struct's own
 # memory can be subtracted. Needs GNU time (/usr/bin/time -f); Linux only.
-set -u
+set -u -o pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BASE="${1:?usage: ab.sh BASE_BIN NEW_BIN [--mem] [--rounds N]}"
 NEW="${2:?usage: ab.sh BASE_BIN NEW_BIN [--mem] [--rounds N]}"
@@ -32,7 +32,10 @@ echo "load average: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime)"
 
 leg() { # leg A|B index
   local bin="$BASE"; [ "$1" = B ] && bin="$NEW"
-  "$bin" "$HERE/bench_builtins.cfm" | sed "s/^/$1 /" >> "$TMP/legs.txt"
+  # A crashed or missing binary must abort the run: otherwise the summary is built
+  # from whatever legs did succeed and can look like a (fake) win.
+  "$bin" "$HERE/bench_builtins.cfm" | sed "s/^/$1 /" >> "$TMP/legs.txt" \
+    || { echo "leg $1 failed: $bin" >&2; exit 1; }
 }
 : > "$TMP/legs.txt"
 for _ in $(seq 1 "$ROUNDS"); do
