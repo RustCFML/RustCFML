@@ -19684,12 +19684,17 @@ impl CfmlVirtualMachine {
             if name_lower == "arraydelete" || name_lower == "arraydeletenocase" {
                 if let Some(CfmlValue::Array(arr)) = args.first() {
                     let target = args.get(1).map(|v| v.as_string()).unwrap_or_default();
+                    // Compare the borrowed text of string elements: `as_string()` /
+                    // `to_lowercase()` per element allocated on every element scanned
+                    // (a delete loop was O(n²) allocations). `iter()` keeps the old
+                    // per-element locking, so an element whose string form reads the
+                    // array itself cannot deadlock on a held read lock.
                     let (pos, found) = if name_lower == "arraydeletenocase" {
                         let t = target.to_lowercase();
-                        let p = arr.iter().position(|v| v.as_string().to_lowercase() == t);
+                        let p = arr.iter().position(|v| v.eq_string_nocase(&target, &t));
                         (p, p.is_some())
                     } else {
-                        let p = arr.iter().position(|v| v.as_string() == target);
+                        let p = arr.iter().position(|v| v.eq_string(&target));
                         (p, p.is_some())
                     };
                     if let Some(p) = pos {
