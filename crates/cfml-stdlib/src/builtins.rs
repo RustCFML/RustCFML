@@ -20592,7 +20592,7 @@ fn fn_struct_to_sorted(args: Vec<CfmlValue>) -> CfmlResult {
             let mut keys: Vec<String> = s.keys();
             let sort_type = get_str(&args, 1).to_lowercase();
             if sort_type == "textnocase" {
-                keys.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                keys.sort_by_cached_key(|k| k.to_lowercase());
             } else {
                 keys.sort();
             }
