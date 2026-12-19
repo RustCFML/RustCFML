@@ -20,7 +20,6 @@
 //! hostile blob is an error, never a panic or a stack overflow.
 
 use crate::dynamic::{CfmlQuery, CfmlValue, ValueMap};
-use std::sync::Arc;
 
 const T_NULL: u8 = 0;
 const T_FALSE: u8 = 1;
@@ -221,7 +220,7 @@ impl<'a> Reader<'a> {
             T_INT => CfmlValue::Int(i64::from_le_bytes(self.fixed8()?)),
             T_DOUBLE => CfmlValue::Double(f64::from_le_bytes(self.fixed8()?)),
             T_TIMESPAN => CfmlValue::TimeSpan(f64::from_le_bytes(self.fixed8()?)),
-            T_STRING => CfmlValue::String(Arc::new(self.text()?)),
+            T_STRING => CfmlValue::string(self.text()?),
             T_BINARY => {
                 let n = self.len()?;
                 CfmlValue::binary(self.take(n)?.to_vec())
@@ -280,6 +279,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use super::*;
 
     fn round_trip(v: &CfmlValue) -> CfmlValue {

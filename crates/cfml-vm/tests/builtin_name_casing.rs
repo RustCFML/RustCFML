@@ -131,7 +131,7 @@ fn native_echo(args: Vec<CfmlValue>) -> CfmlResult {
         .first()
         .map(|v| v.to_string())
         .unwrap_or_default();
-    Ok(CfmlValue::String(format!("native:{}", s).into()))
+    Ok(CfmlValue::string(format!("native:{}", s)))
 }
 
 /// `register_native_fn` refreshes the index itself, so a Rust-registered BIF is

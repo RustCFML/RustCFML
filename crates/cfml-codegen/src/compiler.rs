@@ -1108,7 +1108,10 @@ pub enum BytecodeOp {
     False,
     Integer(i64),
     Double(f64),
-    String(std::sync::Arc<String>),
+    /// A string literal. Carries a [`CfmStr`] whose encoding class is
+    /// computed once at compile time, so every execution that pushes the
+    /// shared literal already knows it is ASCII (or BMP, or wide).
+    String(std::sync::Arc<cfml_common::cfmstr::CfmStr>),
 
     // Variables
     LoadLocal(Name),
@@ -1638,6 +1641,12 @@ pub enum BytecodeOp {
 }
 
 impl BytecodeOp {
+    /// A string-literal op, its encoding class scanned once here.
+    #[inline]
+    pub fn str(s: impl Into<String>) -> Self {
+        BytecodeOp::String(std::sync::Arc::new(cfml_common::cfmstr::CfmStr::scanned(s.into())))
+    }
+
     /// Heap carried by this op's OPERANDS, for memory reporting only.
     ///
     /// `size_of::<BytecodeOp>() * capacity` counts the instruction vector but
@@ -1659,7 +1668,12 @@ impl BytecodeOp {
             24 + v.iter().map(|x| 24 + x.len() as u64).sum::<u64>()
         }
         match self {
-            BytecodeOp::String(a) | BytecodeOp::UnsetPath(a) | BytecodeOp::Include(a) => once(
+            BytecodeOp::String(a) => once(
+                seen,
+                std::sync::Arc::as_ptr(a) as *const () as usize,
+                40 + a.len() as u64,
+            ),
+            BytecodeOp::UnsetPath(a) | BytecodeOp::Include(a) => once(
                 seen,
                 std::sync::Arc::as_ptr(a) as *const () as usize,
                 32 + a.len() as u64,
@@ -2577,7 +2591,7 @@ impl CfmlCompiler {
         for (key, node) in children {
             if !all_static {
                 match key {
-                    StructKey::Static(s) => instructions.push(BytecodeOp::String(std::sync::Arc::new(s.clone()))),
+                    StructKey::Static(s) => instructions.push(BytecodeOp::str(s.clone())),
                     StructKey::Computed(expr) => self.compile_expression(expr, instructions),
                 }
             }
@@ -3264,7 +3278,7 @@ impl CfmlCompiler {
                 else if Self::is_structclear_arguments(&expr_stmt.expr) {
                     self.compile_expression(&expr_stmt.expr, instructions);
                     instructions.push(BytecodeOp::Pop);
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(String::new())));
+                    instructions.push(BytecodeOp::str(String::new()));
                     instructions.push(BytecodeOp::DeleteScopeKey(Name::from("arguments")));
                 }
                 // Check for mutating function calls: structAppend(a, b), structInsert(a, k, v), etc.
@@ -3709,7 +3723,7 @@ impl CfmlCompiler {
                 if let Some(msg) = &throw_stmt.message {
                     self.compile_expression(msg, instructions);
                 } else {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("An error occurred".to_string())));
+                    instructions.push(BytecodeOp::str("An error occurred".to_string()));
                 }
                 instructions.push(BytecodeOp::Throw);
             }
@@ -5364,20 +5378,20 @@ impl CfmlCompiler {
         let mut prop_count = 0;
 
         // __is_interface marker
-        instructions.push(BytecodeOp::String(std::sync::Arc::new("__is_interface".to_string())));
+        instructions.push(BytecodeOp::str("__is_interface".to_string()));
         instructions.push(BytecodeOp::True);
         prop_count += 1;
 
         // __name
-        instructions.push(BytecodeOp::String(std::sync::Arc::new("__name".to_string())));
-        instructions.push(BytecodeOp::String(std::sync::Arc::new(interface.name.clone())));
+        instructions.push(BytecodeOp::str("__name".to_string()));
+        instructions.push(BytecodeOp::str(interface.name.clone()));
         prop_count += 1;
 
         // __extends array (interfaces can extend multiple parents)
         if !interface.extends.is_empty() {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__extends".to_string())));
+            instructions.push(BytecodeOp::str("__extends".to_string()));
             for parent in &interface.extends {
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(parent.clone())));
+                instructions.push(BytecodeOp::str(parent.clone()));
             }
             instructions.push(BytecodeOp::BuildArray(interface.extends.len()));
             prop_count += 1;
@@ -5392,16 +5406,16 @@ impl CfmlCompiler {
         // resolve_interface_methods only reads the keys of this struct, so the
         // richer values are safe.
         if !interface.functions.is_empty() {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__methods".to_string())));
+            instructions.push(BytecodeOp::str("__methods".to_string()));
             for func in &interface.functions {
                 let method_key = func.name.to_lowercase();
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(method_key)));
+                instructions.push(BytecodeOp::str(method_key));
 
                 let mut method_prop_count = 0;
 
                 // name
-                instructions.push(BytecodeOp::String(std::sync::Arc::new("name".to_string())));
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(func.name.clone())));
+                instructions.push(BytecodeOp::str("name".to_string()));
+                instructions.push(BytecodeOp::str(func.name.clone()));
                 method_prop_count += 1;
 
                 // access
@@ -5411,13 +5425,13 @@ impl CfmlCompiler {
                     AccessModifier::Package => "package",
                     AccessModifier::Remote => "remote",
                 };
-                instructions.push(BytecodeOp::String(std::sync::Arc::new("access".to_string())));
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(access_str.to_string())));
+                instructions.push(BytecodeOp::str("access".to_string()));
+                instructions.push(BytecodeOp::str(access_str.to_string()));
                 method_prop_count += 1;
 
                 // returntype (default "any", matching Lucee/ACF)
-                instructions.push(BytecodeOp::String(std::sync::Arc::new("returntype".to_string())));
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(
+                instructions.push(BytecodeOp::str("returntype".to_string()));
+                instructions.push(BytecodeOp::str(
                     // The attribute form (`function f() returntype="string";`)
                     // lands in `metadata`, not `return_type`; reading only the
                     // prefix form made the interface demand `any` and reject a
@@ -5431,25 +5445,25 @@ impl CfmlCompiler {
                                 .map(|(_, v)| v.clone())
                         })
                         .unwrap_or_else(|| "any".to_string()),
-                )));
+                ));
                 method_prop_count += 1;
 
                 // parameters: full param structs, always present
-                instructions.push(BytecodeOp::String(std::sync::Arc::new("parameters".to_string())));
+                instructions.push(BytecodeOp::str("parameters".to_string()));
                 for param in &func.params {
                     let mut param_prop_count = 0;
 
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("name".to_string())));
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(param.name.clone())));
+                    instructions.push(BytecodeOp::str("name".to_string()));
+                    instructions.push(BytecodeOp::str(param.name.clone()));
                     param_prop_count += 1;
 
                     if let Some(ref t) = param.param_type {
-                        instructions.push(BytecodeOp::String(std::sync::Arc::new("type".to_string())));
-                        instructions.push(BytecodeOp::String(std::sync::Arc::new(t.clone())));
+                        instructions.push(BytecodeOp::str("type".to_string()));
+                        instructions.push(BytecodeOp::str(t.clone()));
                         param_prop_count += 1;
                     }
 
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("required".to_string())));
+                    instructions.push(BytecodeOp::str("required".to_string()));
                     instructions.push(if param.required {
                         BytecodeOp::True
                     } else {
@@ -5459,8 +5473,8 @@ impl CfmlCompiler {
 
                     // Javadoc-style param annotations (e.g. WireBox @x.inject)
                     for (k, v) in &param.annotations {
-                        instructions.push(BytecodeOp::String(std::sync::Arc::new(k.clone())));
-                        instructions.push(BytecodeOp::String(std::sync::Arc::new(v.clone())));
+                        instructions.push(BytecodeOp::str(k.clone()));
+                        instructions.push(BytecodeOp::str(v.clone()));
                         param_prop_count += 1;
                     }
 
@@ -5477,10 +5491,10 @@ impl CfmlCompiler {
 
         // __metadata
         if !interface.metadata.is_empty() {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__metadata".to_string())));
+            instructions.push(BytecodeOp::str("__metadata".to_string()));
             for (k, v) in &interface.metadata {
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(k.clone())));
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(v.clone())));
+                instructions.push(BytecodeOp::str(k.clone()));
+                instructions.push(BytecodeOp::str(v.clone()));
             }
             instructions.push(BytecodeOp::BuildStruct(interface.metadata.len()));
             prop_count += 1;
@@ -5516,22 +5530,22 @@ impl CfmlCompiler {
         let mut prop_count = 0;
 
         // Add __name metadata
-        instructions.push(BytecodeOp::String(std::sync::Arc::new("__name".to_string())));
-        instructions.push(BytecodeOp::String(std::sync::Arc::new(component.name.clone())));
+        instructions.push(BytecodeOp::str("__name".to_string()));
+        instructions.push(BytecodeOp::str(component.name.clone()));
         prop_count += 1;
 
         // Add __extends if component extends another
         if let Some(ref ext) = component.extends {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__extends".to_string())));
-            instructions.push(BytecodeOp::String(std::sync::Arc::new(ext.clone())));
+            instructions.push(BytecodeOp::str("__extends".to_string()));
+            instructions.push(BytecodeOp::str(ext.clone()));
             prop_count += 1;
         }
 
         // Add __implements if component implements interfaces
         if !component.implements.is_empty() {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__implements".to_string())));
+            instructions.push(BytecodeOp::str("__implements".to_string()));
             for iface_name in &component.implements {
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(iface_name.clone())));
+                instructions.push(BytecodeOp::str(iface_name.clone()));
             }
             instructions.push(BytecodeOp::BuildArray(component.implements.len()));
             prop_count += 1;
@@ -5539,10 +5553,10 @@ impl CfmlCompiler {
 
         // Add __metadata sub-struct if component has metadata attributes
         if !component.metadata.is_empty() {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__metadata".to_string())));
+            instructions.push(BytecodeOp::str("__metadata".to_string()));
             for (k, v) in &component.metadata {
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(k.clone())));
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(v.clone())));
+                instructions.push(BytecodeOp::str(k.clone()));
+                instructions.push(BytecodeOp::str(v.clone()));
             }
             instructions.push(BytecodeOp::BuildStruct(component.metadata.len()));
             prop_count += 1;
@@ -5551,7 +5565,7 @@ impl CfmlCompiler {
         // Add __variables scope for component properties (needed for accessors)
         // Include property defaults here
         if component.accessors || !component.properties.is_empty() {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__variables".to_string())));
+            instructions.push(BytecodeOp::str("__variables".to_string()));
             // Build __variables struct with property defaults. Only properties
             // that declare a `default` are seeded here — an unset property is
             // NOT a key in the variables scope until assigned (Lucee/ACF: a
@@ -5564,7 +5578,7 @@ impl CfmlCompiler {
             let mut vars_count = 0;
             for prop in &component.properties {
                 if let Some(default) = &prop.default {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(prop.name.clone())));
+                    instructions.push(BytecodeOp::str(prop.name.clone()));
                     self.compile_expression(default, instructions);
                     vars_count += 1;
                 }
@@ -5579,7 +5593,7 @@ impl CfmlCompiler {
         // parity). `__`-prefixed keys are filtered out of all struct iteration /
         // serialization, so this never leaks into user-visible output.
         if component.accessors {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__accessors".to_string())));
+            instructions.push(BytecodeOp::str("__accessors".to_string()));
             instructions.push(BytecodeOp::True);
             prop_count += 1;
         }
@@ -5592,9 +5606,9 @@ impl CfmlCompiler {
         // method table built by the first construction, which gave every later
         // instance the first construction's functions (GH #481).
         if include_set_varies(body.iter().copied()) {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new(
+            instructions.push(BytecodeOp::str(
                 "__dyn_include".to_string(),
-            )));
+            ));
             instructions.push(BytecodeOp::True);
             prop_count += 1;
         }
@@ -5612,7 +5626,7 @@ impl CfmlCompiler {
                 .iter()
                 .all(|p| p.default.as_ref().is_none_or(is_literal_expression));
         if declarative {
-            instructions.push(BytecodeOp::String(std::sync::Arc::new("__declarative".to_string())));
+            instructions.push(BytecodeOp::str("__declarative".to_string()));
             instructions.push(BytecodeOp::True);
             prop_count += 1;
         }
@@ -5793,8 +5807,8 @@ impl CfmlCompiler {
             if !func.metadata.is_empty() {
                 let meta_key = format!("__funcmeta_{}", func.name);
                 for (k, v) in &func.metadata {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(k.clone())));
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(v.clone())));
+                    instructions.push(BytecodeOp::str(k.clone()));
+                    instructions.push(BytecodeOp::str(v.clone()));
                 }
                 instructions.push(BytecodeOp::BuildStruct(func.metadata.len()));
                 instructions.push(BytecodeOp::LoadLocal(Name::from(&component.name)));
@@ -5810,8 +5824,8 @@ impl CfmlCompiler {
             for prop in &component.properties {
                 // Each property is a struct with name, type, required, and any custom attributes
                 let mut attr_count = 1; // always have "name"
-                instructions.push(BytecodeOp::String(std::sync::Arc::new("name".to_string())));
-                instructions.push(BytecodeOp::String(std::sync::Arc::new(prop.name.clone())));
+                instructions.push(BytecodeOp::str("name".to_string()));
+                instructions.push(BytecodeOp::str(prop.name.clone()));
                 // `type` ALWAYS appears in property metadata — Lucee/ACF default an
                 // undeclared property's type to "any" (verified: getMetaData shows
                 // `type=any`). Preside's PresideObjectReader reads `prop.type`
@@ -5823,16 +5837,16 @@ impl CfmlCompiler {
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("type"));
                 if let Some(ref pt) = prop.prop_type {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("type".to_string())));
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(pt.clone())));
+                    instructions.push(BytecodeOp::str("type".to_string()));
+                    instructions.push(BytecodeOp::str(pt.clone()));
                     attr_count += 1;
                 } else if !has_type_attr {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("type".to_string())));
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("any".to_string())));
+                    instructions.push(BytecodeOp::str("type".to_string()));
+                    instructions.push(BytecodeOp::str("any".to_string()));
                     attr_count += 1;
                 }
                 if prop.required {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("required".to_string())));
+                    instructions.push(BytecodeOp::str("required".to_string()));
                     instructions.push(BytecodeOp::True);
                     attr_count += 1;
                 }
@@ -5845,14 +5859,14 @@ impl CfmlCompiler {
                 // string Lucee stores. This mirrors the accessor-default emission
                 // above, so it is no riskier to evaluate here.
                 if let Some(ref default_expr) = prop.default {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new("default".to_string())));
+                    instructions.push(BytecodeOp::str("default".to_string()));
                     self.compile_expression(default_expr, instructions);
                     attr_count += 1;
                 }
                 // Custom attributes (inject, hint, etc.)
                 for (key, val) in &prop.attributes {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(key.clone())));
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(val.clone())));
+                    instructions.push(BytecodeOp::str(key.clone()));
+                    instructions.push(BytecodeOp::str(val.clone()));
                     attr_count += 1;
                 }
                 instructions.push(BytecodeOp::BuildStruct(attr_count));
@@ -6025,7 +6039,7 @@ impl CfmlCompiler {
                 LiteralValue::Bool(false) => instructions.push(BytecodeOp::False),
                 LiteralValue::Int(i) => instructions.push(BytecodeOp::Integer(*i)),
                 LiteralValue::Double(d) => instructions.push(BytecodeOp::Double(*d)),
-                LiteralValue::String(s) => instructions.push(BytecodeOp::String(std::sync::Arc::new(s.clone()))),
+                LiteralValue::String(s) => instructions.push(BytecodeOp::str(s.clone())),
             },
             Expression::Identifier(id) => {
                 instructions.push(BytecodeOp::LoadLocal(Name::from(&id.name)));
@@ -6153,7 +6167,7 @@ impl CfmlCompiler {
                                     Expression::Identifier(id) => id.name.clone(),
                                     _ => unreachable!(),
                                 };
-                                instructions.push(BytecodeOp::String(std::sync::Arc::new(format!("{}.{}", id, access.member))));
+                                instructions.push(BytecodeOp::str(format!("{}.{}", id, access.member)));
                                 instructions.push(BytecodeOp::Swap);
                                 instructions.push(BytecodeOp::SetDynamicVar);
                             } else if let Expression::Identifier(ref ident) = *access.object {
@@ -6896,7 +6910,7 @@ impl CfmlCompiler {
                             // Normal pair: compile key/value, build 1-pair struct, merge
                             match key {
                                 Expression::Identifier(ident) => {
-                                    instructions.push(BytecodeOp::String(std::sync::Arc::new(ident.name.clone())));
+                                    instructions.push(BytecodeOp::str(ident.name.clone()));
                                 }
                                 _ => {
                                     self.compile_expression(key, instructions);
@@ -6969,7 +6983,7 @@ impl CfmlCompiler {
                             for (key, value) in &st.pairs {
                                 match key {
                                     Expression::Identifier(ident) => {
-                                        instructions.push(BytecodeOp::String(std::sync::Arc::new(ident.name.clone())));
+                                        instructions.push(BytecodeOp::str(ident.name.clone()));
                                     }
                                     _ => {
                                         self.compile_expression(key, instructions);
@@ -7002,9 +7016,9 @@ impl CfmlCompiler {
                     Expression::FunctionCall(call) => {
                         // Try flattening dot-path: new a.b.c(args) parses as FunctionCall(MemberAccess(a,b).c, args)
                         if let Some(path) = Self::flatten_member_access(&call.name) {
-                            instructions.push(BytecodeOp::String(std::sync::Arc::new(path)));
+                            instructions.push(BytecodeOp::str(path));
                         } else if let Expression::Identifier(ident) = &*call.name {
-                            instructions.push(BytecodeOp::String(std::sync::Arc::new(ident.name.clone())));
+                            instructions.push(BytecodeOp::str(ident.name.clone()));
                         } else {
                             self.compile_expression(&call.name, instructions);
                         }
@@ -7012,13 +7026,13 @@ impl CfmlCompiler {
                     }
                     Expression::Identifier(ident) => {
                         // Push class name as string - VM will look up in locals, globals, or .cfc files
-                        instructions.push(BytecodeOp::String(std::sync::Arc::new(ident.name.clone())));
+                        instructions.push(BytecodeOp::str(ident.name.clone()));
                         self.compile_new_args(&new_expr.arguments, instructions);
                     }
                     Expression::MemberAccess(_) => {
                         // Handle bare dotted path: new a.b.c without parens
                         if let Some(path) = Self::flatten_member_access(&new_expr.class) {
-                            instructions.push(BytecodeOp::String(std::sync::Arc::new(path)));
+                            instructions.push(BytecodeOp::str(path));
                         } else {
                             self.compile_expression(&new_expr.class, instructions);
                         }
@@ -7245,7 +7259,7 @@ impl CfmlCompiler {
             }
             Expression::StringInterpolation(interp) => {
                 if interp.parts.is_empty() {
-                    instructions.push(BytecodeOp::String(std::sync::Arc::new(String::new())));
+                    instructions.push(BytecodeOp::str(String::new()));
                 } else if interp.parts.len() == 1 {
                     // Single-part interpolation: a quoted string whose ENTIRE
                     // content is one `#expr#` (or one literal). Lucee/ACF/BoxLang
@@ -7259,7 +7273,7 @@ impl CfmlCompiler {
                     self.compile_expression(&interp.parts[0], instructions);
                     // Convert to string via Concat with empty string if needed
                     if !matches!(&interp.parts[0], Expression::Literal(Literal { value: LiteralValue::String(_), .. })) {
-                        instructions.push(BytecodeOp::String(std::sync::Arc::new(String::new())));
+                        instructions.push(BytecodeOp::str(String::new()));
                         instructions.push(BytecodeOp::Concat);
                     }
                     // Concat remaining parts
@@ -7405,7 +7419,8 @@ fn plain_variable_path_expr(text: &str, location: &cfml_common::position::Source
 fn pool_operand_strings(program: &mut BytecodeProgram) {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static POOL: OnceLock<Option<Mutex<HashMap<String, std::sync::Arc<String>>>>> =
+    type LitPool = HashMap<String, std::sync::Arc<cfml_common::cfmstr::CfmStr>>;
+    static POOL: OnceLock<Option<Mutex<(HashMap<String, std::sync::Arc<String>>, LitPool)>>> =
         OnceLock::new();
     static CAP: OnceLock<usize> = OnceLock::new();
     let cap = *CAP.get_or_init(|| {
@@ -7414,10 +7429,11 @@ fn pool_operand_strings(program: &mut BytecodeProgram) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(65_536)
     });
-    let Some(pool) = POOL.get_or_init(|| (cap > 0).then(|| Mutex::new(HashMap::new()))) else {
+    let Some(pool) = POOL.get_or_init(|| (cap > 0).then(|| Mutex::new((HashMap::new(), HashMap::new())))) else {
         return;
     };
-    let Ok(mut pool) = pool.lock() else { return };
+    let Ok(mut guard) = pool.lock() else { return };
+    let (pool, lit_pool) = &mut *guard;
     let mut dedupe = |a: &mut std::sync::Arc<String>| {
         if a.len() > 96 {
             return;
@@ -7428,13 +7444,22 @@ fn pool_operand_strings(program: &mut BytecodeProgram) {
             pool.insert((**a).clone(), a.clone());
         }
     };
+    let mut dedupe_lit = |a: &mut std::sync::Arc<cfml_common::cfmstr::CfmStr>| {
+        if a.len() > 96 {
+            return;
+        }
+        if let Some(shared) = lit_pool.get(a.as_str()) {
+            *a = shared.clone();
+        } else if lit_pool.len() < cap {
+            lit_pool.insert(a.text().clone(), a.clone());
+        }
+    };
     for func in &mut program.functions {
         let Some(f) = std::sync::Arc::get_mut(func) else { continue };
         for op in &mut f.instructions {
             match op {
-                BytecodeOp::String(a) | BytecodeOp::UnsetPath(a) | BytecodeOp::Include(a) => {
-                    dedupe(a)
-                }
+                BytecodeOp::String(a) => dedupe_lit(a),
+                BytecodeOp::UnsetPath(a) | BytecodeOp::Include(a) => dedupe(a),
                 _ => {}
             }
         }

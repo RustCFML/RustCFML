@@ -237,7 +237,7 @@ fn parse_request(arg: &CfmlValue) -> Result<Request, CfmlError> {
     let opts = match arg {
         CfmlValue::String(url) => {
             return Ok(Request {
-                url: (**url).clone(),
+                url: url.text().clone(),
                 method: "GET".to_string(),
                 headers: Vec::new(),
                 body: None,

@@ -2679,7 +2679,7 @@ pub fn handle_java_stringbuilder(
                 // sharing it costs one copy, then appends are cheap again.
                 let mut buf = match shim.insert("__buffer", CfmlValue::Null) {
                     Some(CfmlValue::String(arc)) => {
-                        std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
+                        std::sync::Arc::try_unwrap(arc).map(|c| c.into_string()).unwrap_or_else(|a| a.text().clone())
                     }
                     Some(CfmlValue::Null) | None => String::new(),
                     Some(other) => other.as_string(),
@@ -3458,7 +3458,7 @@ pub fn handle_java_linkedhashmap(
         "get" => {
             if let CfmlValue::Struct(ref shim) = object {
                 if let Some(CfmlValue::String(k)) = args.first() {
-                    Ok(shim.get(k).unwrap_or(CfmlValue::Null))
+                    Ok(shim.get(k.as_str()).unwrap_or(CfmlValue::Null))
                 } else {
                     Ok(CfmlValue::Null)
                 }
@@ -3478,7 +3478,7 @@ pub fn handle_java_linkedhashmap(
         "containskey" => {
             if let CfmlValue::Struct(ref shim) = object {
                 if let Some(CfmlValue::String(k)) = args.first() {
-                    Ok(CfmlValue::Bool(shim.contains_key(k)))
+                    Ok(CfmlValue::Bool(shim.contains_key(k.as_str())))
                 } else {
                     Ok(CfmlValue::Bool(false))
                 }

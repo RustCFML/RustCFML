@@ -287,7 +287,7 @@ pub fn fn_s3_get_metadata(args: Vec<CfmlValue>) -> CfmlResult {
                 if o.to_lowercase().starts_with("s3://") {
                     return Err(err("S3GetMetaData: second arg looks like another URL"));
                 }
-                (**o).clone()
+                o.text().clone()
             } else {
                 String::new()
             };

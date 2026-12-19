@@ -72,7 +72,7 @@ fn displaced_closure_cycle_is_reclaimed() {
     // does. Nothing in this graph is in request 2's survivor set, so only the
     // relog hook on the persistent scope's `insert` can enter it.
     cycle_gc::enable();
-    app.insert("registry", CfmlValue::String("rebuilt".to_string().into()));
+    app.insert("registry", CfmlValue::string("rebuilt"));
     cycle_gc::collect();
 
     assert!(
