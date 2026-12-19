@@ -42,6 +42,19 @@ These are *not* bugs; they are guarded only so the shared suite stays green.
   `<cfmarkdown>` are built in here (BoxLang's `bx-markdown` names); Lucee has no
   markdown functions. See [markdown.md](markdown.md).
 
+- **Template classes and the `class` keyword** (`tests/oop/test_template_classes.cfm`)
+  — as on BoxLang, a class can be declared in a script or template among other
+  code, with `class Dog { … }` or `component Dog { … }`, and used with `new Dog()`
+  anywhere in that file (declarations are hoisted). It is visible only to the
+  file that declares it and to its sibling classes there, not to includes. It may
+  extend a sibling, and have statics, properties, a constructor, and the
+  `abstract` (or `@abstract`) and `final` modifiers. Two classes with one name
+  (case-insensitively), or a class declared inside a function, are compile
+  errors. A `.cfc` may also be written `class { … }`. Lucee has neither form.
+  In a `.cfc` whose only code is the component, a bare word after `component`
+  is still a boolean attribute (`component singleton {` means
+  `singleton="true"`), so CFC files mean what they mean on Lucee.
+
 ### B1. Timezone display names — verified table, not full CLDR
 RustCFML backs `getTimeZoneInfo()`, `setTimeZone()`/`getTimeZone()`,
 `dateConvert()` and the `java.text.DateFormat` shim's `z`/`zzzz` fields with the

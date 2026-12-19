@@ -28,6 +28,18 @@ pub struct Component {
     pub location: SourceLocation,
     pub metadata: Vec<(String, String)>,
     pub accessors: bool,
+    /// The bare word straight after `component`/`class` when nothing else
+    /// claimed it as a name (`component Dog {`). In a CFC file that word is a
+    /// boolean attribute (`component singleton {`); in a template it is the
+    /// class name. The parser cannot tell which until the whole file is read,
+    /// so it parses it as an attribute and records it here for the post-pass
+    /// (`Parser::resolve_template_classes`) to decide.
+    pub leading_bare_name: Option<String>,
+    /// Declared in a script or template alongside other code — a BoxLang-style
+    /// template class (`class Dog { … }` / `component Dog { … }`), as opposed to
+    /// the one component a CFC file defines. Template classes are hoisted:
+    /// `new Dog()` works above the declaration.
+    pub is_template_class: bool,
 }
 
 #[derive(Debug, Clone)]

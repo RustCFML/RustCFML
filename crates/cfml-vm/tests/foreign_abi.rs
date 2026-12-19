@@ -996,7 +996,7 @@ use cfml_vm::{CfmlVirtualMachine, ServerState};
 /// scopes and locks actually exist. Without `server_state` locks are a no-op by
 /// design (CLI mode), which would make the locking assertions vacuous.
 fn vm_with_shared_scopes() -> CfmlVirtualMachine {
-    let mut vm = CfmlVirtualMachine::new(cfml_codegen::BytecodeProgram { functions: Vec::new() });
+    let mut vm = CfmlVirtualMachine::new(cfml_codegen::BytecodeProgram::default());
     vm.server_state = Some(ServerState::new());
     vm.application_scope = Some(CfmlStruct::empty());
     // A bare VM has an EMPTY builtin table — `CfmlVirtualMachine::new` does not

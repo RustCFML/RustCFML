@@ -449,6 +449,9 @@ include "harness.cfm";
 
 <!--- --- OOP --- --->
 <cf_runtest file="oop/test_components.cfm" />
+<cf_runtest file="oop/test_component_bare_singleton.cfm" />
+<cf_runtest file="oop/test_component_abstract_final.cfm" />
+<cf_runtest file="oop/test_template_classes.cfm" rustcfmlOnly="true" why="template classes (class / component declared in a script) are a BoxLang feature Lucee does not have" />
 <cf_runtest file="oop/test_getmetadata_parameter_defaults.cfm" />
 <cf_runtest file="oop/test_relative_component_metadata.cfm" />
 <cf_runtest file="oop/test_pseudo_constructor_errors.cfm" />

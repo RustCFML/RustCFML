@@ -235,9 +235,26 @@ impl BytecodeFunction {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BytecodeProgram {
     pub functions: Vec<Arc<BytecodeFunction>>,
+    /// The template classes this file declares (`class Dog { … }` among other
+    /// code, BoxLang-style). Each is compiled as a CFC program of its own, under
+    /// the synthetic path `<file>$<Name>`, and the VM builds instances from it
+    /// exactly as it does from a `.cfc` — so statics, inheritance, accessors,
+    /// metadata and the abstract/final checks behave the same.
+    pub template_classes: Arc<[TemplateClass]>,
+}
+
+/// One template class: see `BytecodeProgram::template_classes`.
+#[derive(Debug, Clone)]
+pub struct TemplateClass {
+    /// The declared name, as written.
+    pub name: String,
+    /// `<declaring file>$<name>` — the class's identity (its `__source_file`,
+    /// cache key and the base for resolving its own `extends`).
+    pub path: Arc<str>,
+    pub program: Arc<BytecodeProgram>,
 }
 
 #[derive(Debug, Clone)]
@@ -2001,6 +2018,7 @@ impl CfmlCompiler {
             chain_tier: 0,
             slot_names: Vec::new(),
                 })],
+                template_classes: Default::default(),
             },
             loop_stack: Vec::new(),
             tag_pair_stack: Vec::new(),
@@ -2120,6 +2138,20 @@ impl CfmlCompiler {
         self.program.functions.len() - 1
     }
 
+    /// Compile a template class as the CFC it would be in a file of its own.
+    fn compile_template_class(&self, component: &Component, location: &cfml_common::position::SourceLocation) -> TemplateClass {
+        let path = format!("{}${}", self.source_file.as_deref().unwrap_or(""), component.name);
+        let mut own = component.clone();
+        own.is_template_class = false;
+        let program = CfmlCompiler::new().with_source_file(Some(path.clone())).compile(Program {
+            statements: vec![CfmlNode::Statement(Statement::ComponentDecl(Box::new(ComponentDecl {
+                component: own,
+            })))],
+            location: location.clone(),
+        });
+        TemplateClass { name: component.name.clone(), path: Arc::from(path), program: Arc::new(program) }
+    }
+
     pub fn compile(mut self, ast: Program) -> BytecodeProgram {
         let mut instructions = Vec::new();
 
@@ -2148,8 +2180,39 @@ impl CfmlCompiler {
                 hoisted_indices.push(idx);
             }
         }
+        // Template classes (`class Dog { … }` among other code) are not code that
+        // runs where it is written: each compiles to a CFC program of its own
+        // (see `BytecodeProgram::template_classes`), which the VM consults when
+        // `new Dog()` names no file. That also hoists them, as on BoxLang —
+        // `new Dog()` works above the declaration.
+        // Never in a `.cfc`: its component IS the file's class and must build
+        // the file's own program, even if something else sits at top level
+        // beside it (the parser cannot see the file type).
+        let in_cfc = self
+            .source_file
+            .as_deref()
+            .is_some_and(|f| f.len() >= 4 && f[f.len() - 4..].eq_ignore_ascii_case(".cfc"));
+        let is_template_class = |node: &CfmlNode| {
+            !in_cfc
+                && matches!(node, CfmlNode::Statement(Statement::ComponentDecl(cd)) if cd.component.is_template_class)
+        };
+        let template_classes: Vec<TemplateClass> = ast
+            .statements
+            .iter()
+            .filter(|node| is_template_class(node))
+            .filter_map(|node| match node {
+                CfmlNode::Statement(Statement::ComponentDecl(cd)) => {
+                    Some(self.compile_template_class(&cd.component, &ast.location))
+                }
+                _ => None,
+            })
+            .collect();
+        self.program.template_classes = template_classes.into();
         let mut hoist_iter = hoisted_indices.into_iter();
         for node in &ast.statements {
+            if is_template_class(node) {
+                continue;
+            }
             if let CfmlNode::Statement(Statement::FunctionDecl(fd)) = node {
                 let idx = hoist_iter.next().expect("hoist index");
                 instructions.push(BytecodeOp::DefineFunction(idx));

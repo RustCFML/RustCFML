@@ -278,6 +278,14 @@ pub fn write_to_disk_cache(
     let source_hash = compute_cache_key(source_bytes, source_file);
     let cache_file = cache_file_path(cache_dir, &source_hash);
 
+    // A file that declares template classes carries their compiled programs
+    // in-memory only (`BytecodeProgram::template_classes`); the on-disk format
+    // has no place for them. Skip the entry rather than store a copy that
+    // would load without its classes — such a file just compiles fresh.
+    if !program.template_classes.is_empty() {
+        return Ok(());
+    }
+
     // Serialize all functions
     let functions: Result<Vec<_>, _> = program
         .functions
@@ -399,7 +407,7 @@ pub fn read_from_disk_cache(
         Err(_) => return Ok(None), // Deserialization failed → miss
     };
 
-    Ok(Some(BytecodeProgram { functions }))
+    Ok(Some(BytecodeProgram { functions, template_classes: Default::default() }))
 }
 
 #[cfg(test)]
@@ -464,6 +472,7 @@ mod tests {
                 chain_tier: 0,
                 slot_names: vec![],
             })],
+            template_classes: Default::default(),
         };
 
         write_to_disk_cache(cache_dir, source, None, &program).unwrap();
@@ -669,6 +678,7 @@ mod tests {
 
         let program = BytecodeProgram {
             functions: vec![main_func, init_func, inner_func],
+            template_classes: Default::default(),
         };
 
         // Write to cache

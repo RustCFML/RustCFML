@@ -3282,6 +3282,12 @@ pub struct CfmlVirtualMachine {
     /// registered into this VM, so a re-swap of a cached program skips the
     /// per-function walk (see `register_program_fns`).
     registered_programs: FxHashSet<u32>,
+    /// Template classes (`class Dog { … }` in a script or template), by the file
+    /// that declares them. Filled as programs are registered; consulted by
+    /// `new`/`createObject` before the filesystem, for code running in that
+    /// file or in one of its classes (`<file>$<Name>`). See
+    /// `BytecodeProgram::template_classes`.
+    template_classes: FxHashMap<Arc<str>, Arc<[cfml_codegen::TemplateClass]>>,
     /// (The v0.442/Lever-A/Lever-C per-VM memo caches that lived here moved
     /// onto `BytecodeFunction` itself as `OnceLock` fields — computed once per
     /// PROCESS instead of probed via SipHash per call and rebuilt per request.)
@@ -5885,6 +5891,7 @@ impl CfmlVirtualMachine {
             pending_app_fns: Vec::new(),
             fn_registry: Vec::new(),
             registered_programs: FxHashSet::default(),
+            template_classes: FxHashMap::default(),
             app_fn_table_dirty: false,
             cache: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             cache_hits: 0,
@@ -6159,6 +6166,40 @@ impl CfmlVirtualMachine {
             self.register_fn_local(f);
         }
         publish_shared_fns(prog.functions.iter());
+        if let Some(tc) = prog.template_classes.first() {
+            // `path` is `<declaring file>$<name>`.
+            let owner = &tc.path[..tc.path.len() - tc.name.len() - 1];
+            self.template_classes
+                .insert(Arc::from(owner), Arc::clone(&prog.template_classes));
+        }
+    }
+
+    /// The template class `class_name` names from the code running now, if
+    /// any: one declared in the current file, or — when the current code is
+    /// itself a template class (`<file>$<Name>`) — a sibling declared in the
+    /// same file. Case-insensitive, like every CFML class name.
+    fn find_template_class(&self, class_name: &str) -> Option<cfml_codegen::TemplateClass> {
+        if self.template_classes.is_empty() || class_name.contains(['.', '/', '\\']) {
+            return None;
+        }
+        // Code compiled without a file path registers its classes under ""
+        // (codegen's prefix for `<file>$<Name>` is then empty too).
+        let current = self.source_file.as_deref().unwrap_or("");
+        // Strip a class suffix: `/site/page.cfm$Dog` belongs to `/site/page.cfm`.
+        // Every `$` is tried, since a directory name may contain one too.
+        let owner = if self.template_classes.contains_key(current) {
+            current
+        } else {
+            current
+                .match_indices('$')
+                .map(|(i, _)| &current[..i])
+                .find(|o| self.template_classes.contains_key(*o))?
+        };
+        self.template_classes
+            .get(owner)?
+            .iter()
+            .find(|tc| tc.name.eq_ignore_ascii_case(class_name))
+            .cloned()
     }
 
     /// Register a single function Arc into `fn_registry` by its `global_id`,
@@ -15526,8 +15567,34 @@ impl CfmlVirtualMachine {
                             }
                         };
 
-                        // Resolve inheritance chain
-                        let instance = self.resolve_inheritance(template, &locals)?;
+                        // An abstract component cannot be instantiated, and the
+                        // inheritance chain can fail (a parent that cannot be
+                        // found, or one that is final). Both are raised through
+                        // the try stack like a missing component, so a
+                        // surrounding try/catch sees them — a bare `?` here
+                        // unwound past the handler and ended the request.
+                        let resolved = Self::check_instantiable(&template)
+                            .and_then(|()| self.resolve_inheritance(template, &locals));
+                        let instance = match resolved {
+                            Ok(instance) => instance,
+                            Err(err) => {
+                                let err = self.wrap_error(err);
+                                if Self::is_control_flow_error(&err) {
+                                    return Err(err);
+                                }
+                                if let Some(handler) = self.try_stack.pop() {
+                                    while stack.len() > handler.stack_depth {
+                                        stack.pop();
+                                    }
+                                    self.restore_capture_state(&handler);
+                                    let error_val = self.resolve_catch_error_val(&err);
+                                    stack.push(error_val);
+                                    ip = handler.catch_ip;
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                        };
 
                         // Attach a Rust-class parent if extends="rust:Name"
                         let instance = self.attach_native_parent(instance)?;
@@ -22558,6 +22625,7 @@ impl CfmlVirtualMachine {
                                 self.resolve_component_template(&comp_name, parent_locals)
                             {
                                 _co.reset();
+                                Self::check_instantiable(&template)?;
                                 let instance = self.resolve_inheritance(template, parent_locals)?;
                                 _co.lap(13);
                                 let instance = self.attach_native_parent(instance)?;
@@ -40190,7 +40258,20 @@ impl CfmlVirtualMachine {
              component-resolution cache keys would go stale (GH #301)"
         );
         let mappings_fp = self.mappings_fingerprint;
-        let (cache_key, cached): (u64, Option<Arc<str>>) = {
+        // A template class declared in the calling file (or a sibling of the
+        // calling class) wins over the filesystem. It resolves to its synthetic
+        // path `<file>$<Name>` and is keyed by that path alone — NOT by the
+        // directory-keyed path caches, which would hand it to every other file
+        // in the same folder. Treated as a warm hit so none of the probing or
+        // path-cache inserts below run; the program comes from the declaring
+        // file instead of a compile of the path.
+        let template_class = self.find_template_class(class_name);
+        let (cache_key, cached): (u64, Option<Arc<str>>) = if let Some(tc) = &template_class {
+            (
+                component_cache_hash(&tc.path, "", COMPONENT_CACHE_NONE, 0),
+                Some(Arc::clone(&tc.path)),
+            )
+        } else {
             let source_dir = component_cache_source_dir(self.source_file.as_deref());
             let base_template = self
                 .base_template_path
@@ -40334,9 +40415,10 @@ impl CfmlVirtualMachine {
             None
         };
         _ct.lap(0);
-        let compiled = match &record {
-            Some(r) => Ok(r.program.clone()),
-            None => self.compile_file_cached_req(&cfc_path),
+        let compiled = match (&record, &template_class) {
+            (Some(r), _) => Ok(r.program.clone()),
+            (None, Some(tc)) => Ok((*tc.program).clone()),
+            (None, None) => self.compile_file_cached_req(&cfc_path),
         };
         _ct.lap(1);
         // A parse/tag error inside an EXISTING component file must not be silently
@@ -41487,7 +41569,7 @@ impl CfmlVirtualMachine {
                 let rec = ClassRecord {
                     program: match program_for_record {
                         Some(p) => p,
-                        None => BytecodeProgram { functions: Vec::new() },
+                        None => BytecodeProgram::default(),
                     },
                     main_idx,
                     cfc_func: cfc_func.clone(),
@@ -42328,6 +42410,33 @@ impl CfmlVirtualMachine {
         instance
     }
 
+    /// Whether a component template declares `flag` (`abstract` / `final`) in
+    /// its own metadata: `abstract component {`, `final class X {`,
+    /// `@abstract class X`, or `component abstract="true" {`.
+    fn component_declares(template: &CfmlValue, flag: &str) -> bool {
+        let CfmlValue::Struct(s) = template else { return false };
+        match s.get("__metadata") {
+            Some(CfmlValue::Struct(m)) => m.get_ci(flag).is_some_and(|v| v.is_true()),
+            _ => false,
+        }
+    }
+
+    /// `new X()` / `createObject("component", X)` of an abstract component
+    /// throws, as on Lucee (whose message this is). Extending one is fine.
+    fn check_instantiable(template: &CfmlValue) -> Result<(), CfmlError> {
+        if !Self::component_declares(template, "abstract") {
+            return Ok(());
+        }
+        let path = match template {
+            CfmlValue::Struct(s) => s.get("__source_file").map(|v| v.as_string()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        Err(CfmlError::application(format!(
+            "you cannot instantiate an abstract component [{}], this component can only be extended by other components",
+            path
+        )))
+    }
+
     fn resolve_inheritance_chain(
         &mut self,
         child: CfmlValue,
@@ -42448,6 +42557,18 @@ impl CfmlVirtualMachine {
         parent: CfmlValue,
         parent_name: &str,
     ) -> CfmlResult {
+        // A final component may not be extended (Lucee; its message). Checked
+        // here, where both the fresh and the pre-resolved parent paths meet.
+        if Self::component_declares(&parent, "final") {
+            let path = match &parent {
+                CfmlValue::Struct(s) => s.get("__source_file").map(|v| v.as_string()).unwrap_or_default(),
+                _ => parent_name.to_string(),
+            };
+            return Err(CfmlError::application(format!(
+                "you cannot extend a final component [{}]",
+                path
+            )));
+        }
 
         // Record which members the parent exposes as ONE shared reference in
         // both its `this` scope (a top-level key) and its `variables` scope
@@ -49425,7 +49546,7 @@ mod debug_footer_gate_tests {
     use super::*;
 
     fn vm() -> CfmlVirtualMachine {
-        CfmlVirtualMachine::new(BytecodeProgram { functions: vec![] })
+        CfmlVirtualMachine::new(BytecodeProgram::default())
     }
 
     fn scope(pairs: &[(&str, &str)]) -> CfmlValue {
@@ -50139,9 +50260,7 @@ mod vm_join_thread_tests {
     use cfml_codegen::BytecodeProgram;
 
     fn make_empty_program() -> BytecodeProgram {
-        BytecodeProgram {
-            functions: vec![],
-        }
+        BytecodeProgram::default()
     }
 
     #[test]

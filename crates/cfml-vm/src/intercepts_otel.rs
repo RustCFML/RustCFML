@@ -144,7 +144,7 @@ mod tests {
     const INNER: &str = "00f067aa0ba902b7";
 
     fn vm() -> CfmlVirtualMachine {
-        CfmlVirtualMachine::new(BytecodeProgram { functions: vec![] })
+        CfmlVirtualMachine::new(BytecodeProgram::default())
     }
 
     fn get(v: &CfmlValue, key: &str) -> CfmlValue {

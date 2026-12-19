@@ -23,6 +23,9 @@ pub struct Parser {
     /// `parse_statement` without ever re-entering `parse_expression`, so the
     /// expression guard alone does not bound them.
     stmt_depth: usize,
+    /// How many function/closure bodies enclose the current position. A class
+    /// may not be declared inside one (BoxLang's rule for template classes).
+    fn_body_depth: usize,
 }
 
 /// Maximum expression nesting depth. Deeply nested untrusted source would
@@ -120,6 +123,7 @@ impl Parser {
             doc_comments,
             expr_depth: 0,
             stmt_depth: 0,
+            fn_body_depth: 0,
         }
     }
 
@@ -142,11 +146,73 @@ impl Parser {
         while !self.is_at_end() {
             statements.push(self.parse_statement()?);
         }
+        Self::resolve_template_classes(&mut statements)?;
 
         Ok(Program {
             statements,
             location: self.current_location(),
         })
+    }
+
+    /// Decide, now that the whole file is known, which top-level component
+    /// declarations are BoxLang-style template classes.
+    ///
+    /// A file whose only code is one component (plus imports and the whitespace
+    /// a tag-based CFC leaves around `<cfcomponent>`) is a CFC: a bare word after
+    /// `component` there is a boolean attribute, so `component singleton {`
+    /// keeps meaning `singleton="true"` (a6ee6325). Anywhere else the component
+    /// sits among other code, so it is a template class and that bare word is
+    /// its NAME — `component Dog { … }  new Dog()` — as it was before that
+    /// change and as BoxLang has it. Two template classes may not share a name
+    /// (case-insensitively).
+    fn resolve_template_classes(statements: &mut [CfmlNode]) -> Result<(), ParseError> {
+        let is_ws_text = |st: &Statement| {
+            let Statement::Expression(es) = st else { return false };
+            let Expression::FunctionCall(fc) = &es.expr else { return false };
+            matches!(fc.name.as_ref(), Expression::Identifier(id) if id.name.eq_ignore_ascii_case("__writeText"))
+                && fc.arguments.len() == 1
+                && matches!(&fc.arguments[0], Expression::Literal(Literal { value: LiteralValue::String(s), .. }) if s.trim().is_empty())
+        };
+        let mut components = 0;
+        let mut other_code = false;
+        for node in statements.iter() {
+            match node {
+                CfmlNode::Statement(Statement::ComponentDecl(_)) => components += 1,
+                CfmlNode::Statement(Statement::InterfaceDecl(_) | Statement::Import(_)) => {}
+                CfmlNode::Statement(st) if is_ws_text(st) => {}
+                _ => other_code = true,
+            }
+        }
+        if components == 0 || (components == 1 && !other_code) {
+            return Ok(());
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for node in statements.iter_mut() {
+            let CfmlNode::Statement(Statement::ComponentDecl(cd)) = node else { continue };
+            let c = &mut cd.component;
+            if c.name == "Anonymous" {
+                if let Some(bare) = c.leading_bare_name.take() {
+                    if let Some(i) = c.metadata.iter().position(|(k, v)| k == &bare && v == "true") {
+                        c.metadata.remove(i);
+                    }
+                    c.name = bare;
+                }
+            }
+            c.is_template_class = true;
+            if c.name == "Anonymous" {
+                continue;
+            }
+            let lower = c.name.to_lowercase();
+            if seen.contains(&lower) {
+                return Err(ParseError {
+                    message: format!("Duplicate class name [{}]: a class of that name is already declared in this file", c.name),
+                    line: c.location.start.line as usize,
+                    column: c.location.start.column as usize,
+                });
+            }
+            seen.push(lower);
+        }
+        Ok(())
     }
 
     fn is_at_end(&self) -> bool {
@@ -484,10 +550,41 @@ impl Parser {
         // the `component` attribute of a script-statement cfinvoke — it is an
         // ordinary identifier and must fall through to expression parsing. This
         // matches Lucee/ACF/BoxLang, which all treat `component` as soft.
-        if self.check(&Token::Component) && self.is_component_declaration() {
+        //
+        // `class` (BoxLang) is a synonym, and just as soft: `class = "x"` and
+        // `class.foo` stay ordinary code. Either keyword may be preceded by the
+        // modifiers `abstract` and `final` — `@abstract class Shape` reaches here
+        // as `abstract class Shape`, because the lexer drops the `@`. They used
+        // to parse as a separate expression statement and be thrown away, so
+        // neither was ever enforced.
+        let mut modifier_count = 0;
+        while matches!(self.peek(modifier_count), Token::Abstract | Token::Final) {
+            modifier_count += 1;
+        }
+        if self.is_class_keyword_at(modifier_count)
+            && self.is_component_declaration_at(modifier_count)
+        {
             let comp_doc_idx = self.current;
-            self.advance(); // consume `component`
+            if self.fn_body_depth > 0 {
+                let at = self.current_location();
+                return Err(ParseError {
+                    message: "A class cannot be declared inside a function".to_string(),
+                    line: at.start.line as usize,
+                    column: at.start.column as usize,
+                });
+            }
+            let mut modifiers: Vec<&'static str> = Vec::new();
+            for _ in 0..modifier_count {
+                modifiers.push(if matches!(self.peek(0), Token::Abstract) { "abstract" } else { "final" });
+                self.advance();
+            }
+            self.advance(); // consume `component` / `class`
             let mut component = self.parse_component()?;
+            for m in modifiers {
+                if !component.metadata.iter().any(|(k, _)| k.eq_ignore_ascii_case(m)) {
+                    component.metadata.push((m.to_string(), "true".to_string()));
+                }
+            }
             self.apply_doc_to_metadata(comp_doc_idx, &mut component.metadata);
             return Ok(CfmlNode::Statement(Statement::ComponentDecl(
                 Box::new(ComponentDecl { component }),
@@ -5352,7 +5449,7 @@ impl Parser {
         }
 
         let body = if self.check(&Token::LBrace) {
-            self.parse_block()?
+            self.parse_fn_body_block()?
         } else {
             Vec::new()
         };
@@ -5478,6 +5575,10 @@ impl Parser {
 
     fn parse_component(&mut self) -> Result<Component, ParseError> {
         let loc = self.current_location();
+        // Where a bare leading name (`component Dog {`) would sit; see
+        // `Component::leading_bare_name`.
+        let header_start = self.current;
+        let mut leading_bare_name: Option<String> = None;
         // Parse component name: can be `component Name extends=...` (rare,
         // RustCFML-tolerant — CFML normally derives the name from the
         // filename). Consume an identifier as the name only when it's
@@ -5604,9 +5705,13 @@ impl Parser {
                 break;
             }
             if is_bare_bool {
+                let at_header_start = self.current == header_start;
                 let key = match self.peek(0).clone() {
                     Token::Identifier(s) => {
                         self.advance();
+                        if at_header_start && name == "Anonymous" {
+                            leading_bare_name = Some(s.clone());
+                        }
                         s
                     }
                     ref t => {
@@ -5786,6 +5891,8 @@ impl Parser {
             location: loc,
             metadata,
             accessors,
+            leading_bare_name,
+            is_template_class: false,
         })
     }
 
@@ -6223,6 +6330,15 @@ impl Parser {
         Ok(params)
     }
 
+    /// `parse_block` for the body of a function, closure or block arrow: the
+    /// body counts towards `fn_body_depth`, which forbids class declarations.
+    fn parse_fn_body_block(&mut self) -> Result<Vec<Statement>, ParseError> {
+        self.fn_body_depth += 1;
+        let result = self.parse_block();
+        self.fn_body_depth -= 1;
+        result
+    }
+
     fn parse_block(&mut self) -> Result<Vec<Statement>, ParseError> {
         self.consume(&Token::LBrace)?;
         let mut statements = Vec::new();
@@ -6404,9 +6520,22 @@ impl Parser {
     /// Anything else (`=`, `.`, `[`, `(`, `;`, an operator, EOF) means `component`
     /// is an identifier — e.g. `component = "x"` or a cfinvoke `component="..."`
     /// attribute — so it is NOT a declaration and falls through to expressions.
-    fn is_component_declaration(&self) -> bool {
-        self.is_identifier_like_at(1)
-            || matches!(self.peek(1), Token::LBrace | Token::Extends | Token::Implements)
+    /// Is the token at `offset` a keyword that may open a class declaration:
+    /// `component`, or BoxLang's `class` (an ordinary identifier to the lexer)?
+    fn is_class_keyword_at(&self, offset: usize) -> bool {
+        match self.peek(offset) {
+            Token::Component => true,
+            Token::Identifier(s) => s.eq_ignore_ascii_case("class"),
+            _ => false,
+        }
+    }
+
+    /// Does the class keyword at `offset` actually begin a declaration (a name,
+    /// an attribute, `extends`/`implements` or the body follows), rather than
+    /// being used as a variable?
+    fn is_component_declaration_at(&self, offset: usize) -> bool {
+        self.is_identifier_like_at(offset + 1)
+            || matches!(self.peek(offset + 1), Token::LBrace | Token::Extends | Token::Implements)
     }
 
     /// Check if the token at offset can be used as an identifier.
@@ -8133,7 +8262,7 @@ impl Parser {
                     // Block-bodied arrow function: `(p) => { stmt; stmt; }`
                     // Compile as a closure so statements are supported.
                     if self.check(&Token::LBrace) {
-                        let body = self.parse_block()?;
+                        let body = self.parse_fn_body_block()?;
                         return Ok(Expression::Closure(Box::new(Closure {
                             params,
                             body,
@@ -8195,7 +8324,7 @@ impl Parser {
             }
         }
 
-        let body = self.parse_block()?;
+        let body = self.parse_fn_body_block()?;
 
         Ok(Expression::Closure(Box::new(Closure {
             params,
