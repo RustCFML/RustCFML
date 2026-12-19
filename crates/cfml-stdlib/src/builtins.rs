@@ -3626,6 +3626,11 @@ fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
         // comparisons. `sort_by` is stable and the keys order identically,
         // so the result is unchanged.
         arr.with_write(|v| {
+            // 0 or 1 elements: already sorted (and reversing is a no-op) —
+            // don't pay for building a key vector.
+            if v.len() < 2 {
+                return;
+            }
             match sort_type.as_str() {
                 "numeric" => {
                     let mut keyed: Vec<(f64, CfmlValue)> = std::mem::take(v)
@@ -3639,7 +3644,18 @@ fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
                     v.sort_by_cached_key(|x| x.as_string().to_lowercase());
                 }
                 _ => {
-                    v.sort_by_cached_key(|x| x.as_string());
+                    // All plain strings (the common case): compare the borrowed
+                    // text — no key allocation, no extra memory. Anything else
+                    // (numbers, booleans, ...) goes through its string form,
+                    // keyed once per element.
+                    if v.iter().all(|x| matches!(x, CfmlValue::String(_))) {
+                        v.sort_by(|a, b| match (a, b) {
+                            (CfmlValue::String(x), CfmlValue::String(y)) => x.as_str().cmp(y.as_str()),
+                            _ => std::cmp::Ordering::Equal,
+                        });
+                    } else {
+                        v.sort_by_cached_key(|x| x.as_string());
+                    }
                 }
             }
             if sort_order == "desc" {
