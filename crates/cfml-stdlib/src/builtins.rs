@@ -6880,18 +6880,22 @@ fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
     let delimiter = if args.len() > 3 { get_str(&args, 3) } else { ",".to_string() };
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
     let mut items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| s.trim().to_string()).collect();
-    match sort_type.as_str() {
-        "numeric" => {
-            items.sort_by(|a, b| {
-                let fa: f64 = a.parse().unwrap_or(0.0);
-                let fb: f64 = b.parse().unwrap_or(0.0);
-                fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-            });
+    // Sort keys are computed once per element, not inside the comparator
+    // (a parse / lowercase allocation on each of the ~n·log n comparisons).
+    // Fewer than 2 items are already sorted.
+    if items.len() > 1 {
+        match sort_type.as_str() {
+            "numeric" => {
+                let mut keyed: Vec<(f64, String)> = std::mem::take(&mut items)
+                    .into_iter()
+                    .map(|s| (s.parse().unwrap_or(0.0), s))
+                    .collect();
+                keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                items = keyed.into_iter().map(|(_, s)| s).collect();
+            }
+            "textnocase" => items.sort_by_cached_key(|s| s.to_lowercase()),
+            _ => items.sort(), // "text" - case-sensitive
         }
-        "textnocase" => {
-            items.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-        }
-        _ => items.sort(), // "text" - case-sensitive
     }
     if sort_order == "desc" {
         items.reverse();
