@@ -32,5 +32,17 @@ argArr = [ "[%s]|", "a b" ];
 <cfexecute name="/usr/bin/printf" arguments="#argArr#" variable="t" timeout="10" />
 <cfscript>
 assert( "tag form with an array expression", t, "[a b]|" );
+// variable= / errorVariable= must land in a function-LOCAL var, not variables
+// (the by-name delivery could not see slotted locals).
+function execIntoLocals() {
+    var lo = "init";
+    var le = "init";
+    cfexecute( name = "/bin/sh", arguments = [ "-c", "printf hi; printf x >&2" ], variable = "lo", errorVariable = "le", timeout = 10 );
+    return { out: lo, err: le, leaked: structKeyExists( variables, "lo" ) };
+}
+localRes = execIntoLocals();
+assert( "variable= writes a function-local var", localRes.out, "hi" );
+assert( "errorVariable= writes a function-local var", localRes.err, "x" );
+assertFalse( "nothing leaked into variables", localRes.leaked );
 suiteEnd();
 </cfscript>

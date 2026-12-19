@@ -14563,6 +14563,16 @@ impl CfmlVirtualMachine {
                                             locals.insert(var, result.clone());
                                         }
                                     }
+                                    // Intercepts that deliver by name (cfexecute's
+                                    // `variable=`/`errorVariable=`, GH #583) queue into
+                                    // `pending_result_writeback`; a slotted local is
+                                    // invisible to that by-name store, so the value
+                                    // landed in the map while reads kept hitting the
+                                    // stale slot. Spill first, as the Call/CallNamed
+                                    // arms do.
+                                    if !slots.is_empty() && self.pending_result_writeback.is_some() {
+                                        Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                    }
                                     self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern)?;
                                     stack.push(result);
                                 }
