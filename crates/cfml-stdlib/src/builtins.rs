@@ -2222,7 +2222,8 @@ fn fn_reverse(args: Vec<CfmlValue>) -> CfmlResult {
 }
 
 fn fn_repeat_string(args: Vec<CfmlValue>) -> CfmlResult {
-    let s = get_str(&args, 0);
+    let (sarc, enc) = arc_str_enc(&args, 0);
+    let s: &str = sarc.as_str();
     let count = get_int(&args, 1)?.max(0) as u64;
     cfml_common::container_size::check_string_bytes_per_call(
         "repeatString",
@@ -2230,7 +2231,9 @@ fn fn_repeat_string(args: Vec<CfmlValue>) -> CfmlResult {
         s.len(),
         count,
     )?;
-    Ok(CfmlValue::string(s.repeat(count as usize)))
+    // Repeating a string keeps its class (an empty result is ASCII).
+    let enc = if count == 0 || s.is_empty() { Enc::Ascii } else { enc };
+    Ok(CfmlValue::string_with_enc(s.repeat(count as usize), enc))
 }
 
 fn fn_insert(args: Vec<CfmlValue>) -> CfmlResult {
