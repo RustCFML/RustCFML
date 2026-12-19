@@ -953,7 +953,7 @@ pub(crate) fn op_unset_path(
 ) -> Result<(), cfml_common::vm::CfmlError> {
     // `nullSupport = true`: the assignment is a real null variable, not a delete.
     // Cold path — only reached when the RHS actually evaluated to null.
-    if vm.null_support {
+    if vm.null_keeps_key(path) {
         return op_store_null_path(vm, func, locals, slots, closure_env, inherited_or_param_keys, effective_local_mode_modern, path);
     }
     // CFML null-assignment: `x = voidFn()` (Null RHS) must DELETE
