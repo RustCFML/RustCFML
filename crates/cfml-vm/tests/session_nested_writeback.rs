@@ -263,22 +263,19 @@ fn nested_session_write_as_first_touch_is_persisted() {
     );
 }
 
-/// Coverage for the delete (null-assignment) shape: deleting a nested session
-/// key must leave the sibling intact in the persisted payload. Note this is
-/// behavioural coverage, not a regression guard for the v0.143.0 fix — nested
-/// deletes mutate a reference-typed (Arc-backed) intermediate in place, so they
-/// persist regardless; the defensive store-back in delete_scope_path only
-/// matters if a future change makes an intermediate value-typed.
+/// Coverage for the null-assignment shape: assigning null to a nested session
+/// member keeps the key as a null value (the container is a struct, as in
+/// Lucee) and must leave the sibling intact in the persisted payload.
 const DELETE_PAGE: &str = r#"<cfscript>
     session.auth = {};
     session.auth.isLoggedIn = true;
     session.auth.user = "mat";
     function voidFn() {}
-    session.auth.user = voidFn();   // null assignment -> delete the nested key
+    session.auth.user = voidFn();   // null assignment -> the nested key stays, null-valued
 </cfscript>"#;
 
 #[test]
-fn nested_session_delete_leaves_sibling() {
+fn nested_session_null_keeps_key_and_sibling() {
     let spy = Arc::new(SpyStore::new());
     let sid = "sid-nested-delete";
 
@@ -291,8 +288,8 @@ fn nested_session_delete_leaves_sibling() {
         .expect("session.auth must persist as a struct");
 
     assert!(
-        ci_get(&auth, "user").is_none(),
-        "deleted nested key session.auth.user must be absent — \
+        matches!(ci_get(&auth, "user"), Some(CfmlValue::Null)),
+        "nested null session.auth.user must persist as a null-valued key — \
          auth persisted as {:?}",
         auth.keys().collect::<Vec<_>>()
     );
