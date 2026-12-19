@@ -11408,7 +11408,12 @@ impl CfmlVirtualMachine {
                     if build_arguments_eager {
                         arguments_map.insert(param_keys[i].clone(), CfmlValue::Null);
                     }
-                    let _ = has_default;
+                    // `nullSupport = true`: an omitted declared parameter is a defined
+                    // null (reads null, `isDefined` true) instead of undefined. A
+                    // parameter with a default is filled by the preamble instead.
+                    if self.null_support && !has_default {
+                        locals.insert(param_keys[i].clone(), CfmlValue::Null);
+                    }
                 }
             }
         }

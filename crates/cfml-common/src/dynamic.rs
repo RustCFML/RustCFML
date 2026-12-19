@@ -3952,7 +3952,8 @@ impl CfmlQueryData {
             // type="string"` (Preside sitetree `_node.cfm`) would wrongly see the
             // column as missing. Lucee/ACF include it as "".
             let cell = match &self.data[ci][row] {
-                CfmlValue::Null => CfmlValue::string(String::new()),
+                // `nullSupport = true`: the cell stays a null, a present key.
+                CfmlValue::Null if !crate::null_support::enabled() => CfmlValue::string(String::new()),
                 other => other.clone(),
             };
             if keys_current {
@@ -4246,6 +4247,7 @@ impl CfmlQuery {
         let data = self.0.read();
         if let Some(col) = data.column_index_ci(name) {
             return Some(match data.cell(data.current_row() - 1, col) {
+                Some(CfmlValue::Null) if crate::null_support::enabled() => CfmlValue::Null,
                 Some(CfmlValue::Null) | None => CfmlValue::string(String::new()),
                 Some(v) => v.clone(),
             });
