@@ -50,5 +50,11 @@ assert("mid whole-string result is independent", orig, "hello");
 assert("mid whole-string result appended", m, "hello?");
 assert("mid slice unchanged", mid( orig, 2, 3 ), "ell");
 assert("mid start past end", mid( orig, 9 ), "");
+// multibyte: count between the character count and the byte count is still the whole string
+mb = "h" & chr(233) & "llo";           // 5 chars, 6 bytes
+assert("right count == chars", right( mb, 5 ), mb);
+assert("right count between chars and bytes", right( mb, 6 ), mb);
+assert("right count > bytes", right( mb, 99 ), mb);
+assert("left count between chars and bytes", left( mb, 6 ), mb);
 suiteEnd();
 </cfscript>
