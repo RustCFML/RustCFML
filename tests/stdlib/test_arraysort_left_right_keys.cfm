@@ -34,5 +34,21 @@ u = "h" & chr(233) & "llo w" & chr(246) & "rld";
 assert("left multibyte", left( u, 2 ), "h" & chr(233));
 assert("right multibyte", right( u, 3 ), "rld");
 assert("right multibyte across non-ascii", right( u, 5 ), "w" & chr(246) & "rld");
+// A whole-string result may share storage with its source: mutating one must
+// never show through in the other (copy-on-write).
+orig = "hello";
+l = left( orig, 10 );
+l &= " world";
+assert("left whole-string result is independent (append)", orig, "hello");
+assert("left whole-string result appended", l, "hello world");
+r2 = right( orig, 10 );
+r2 &= "!";
+assert("right whole-string result is independent", orig, "hello");
+m = mid( orig, 1 );
+m &= "?";
+assert("mid whole-string result is independent", orig, "hello");
+assert("mid whole-string result appended", m, "hello?");
+assert("mid slice unchanged", mid( orig, 2, 3 ), "ell");
+assert("mid start past end", mid( orig, 9 ), "");
 suiteEnd();
 </cfscript>
