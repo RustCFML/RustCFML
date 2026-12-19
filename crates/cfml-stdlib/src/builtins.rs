@@ -1976,7 +1976,12 @@ fn char_offset_from_end(s: &str, n: usize) -> usize {
     if n == 0 {
         return s.len();
     }
-    if n <= s.len() && s.as_bytes()[s.len() - n..].is_ascii() {
+    // A string never has more characters than bytes, so `n >= byte length`
+    // means "the whole string" — without walking it backwards char by char.
+    if n >= s.len() {
+        return 0;
+    }
+    if s.as_bytes()[s.len() - n..].is_ascii() {
         return s.len() - n;
     }
     s.char_indices().rev().nth(n - 1).map(|(b, _)| b).unwrap_or(0)
