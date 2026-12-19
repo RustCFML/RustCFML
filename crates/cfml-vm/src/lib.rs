@@ -14563,6 +14563,16 @@ impl CfmlVirtualMachine {
                                             locals.insert(var, result.clone());
                                         }
                                     }
+                                    // Intercepts that deliver by name (cfexecute's
+                                    // `variable=`/`errorVariable=`, GH #583) queue into
+                                    // `pending_result_writeback`; a slotted local is
+                                    // invisible to that by-name store, so the value
+                                    // landed in the map while reads kept hitting the
+                                    // stale slot. Spill first, as the Call/CallNamed
+                                    // arms do.
+                                    if !slots.is_empty() && self.pending_result_writeback.is_some() {
+                                        Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                    }
                                     self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern)?;
                                     stack.push(result);
                                 }
@@ -25415,8 +25425,11 @@ impl CfmlVirtualMachine {
                     if let Some(CfmlValue::Struct(opts)) = args.get(0) {
                         let cmd_name = opts.data_get("name").map(|v| v.as_string())
                             .unwrap_or_default();
-                        let arguments = opts.data_get("arguments").map(|v| v.as_string())
-                            .unwrap_or_default();
+                        // An ARRAY `arguments` is already tokenized: each element
+                        // is exactly one argv entry (Lucee parity, GH #581), with
+                        // no quote processing and no whitespace splitting. Only a
+                        // string goes through the shell-style tokenizer below.
+                        let arguments_attr = opts.data_get("arguments");
                         // `variable` arrives in one of two shapes. The TAG
                         // lowering emits `variable: true` — a capture flag — and
                         // does the caller-scope assignment itself in generated
@@ -25453,7 +25466,13 @@ impl CfmlVirtualMachine {
                         // span is ONE argument with the quotes stripped. See
                         // `cmdline` for the rules and why a whitespace split
                         // breaks every conventionally-quoted call site.
-                        let cmd_args: Vec<String> = cmdline::tokenize_arguments(&arguments);
+                        let cmd_args: Vec<String> = match arguments_attr {
+                            Some(CfmlValue::Array(arr)) => {
+                                arr.iter().map(|v| v.as_string()).collect()
+                            }
+                            Some(v) => cmdline::tokenize_arguments(&v.as_string()),
+                            None => Vec::new(),
+                        };
 
                         self.host_exec_guard("cfexecute()")?;
                         let mut command = std::process::Command::new(&cmd_name);
