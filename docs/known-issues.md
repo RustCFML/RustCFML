@@ -606,6 +606,13 @@ the real character by `&`, `"#a##b#"` and `&=`. On output (files, `charsetDecode
 encoders do. `serializeJSON` writes every surrogate as `\uXXXX` (an astral character is a pair) and
 DEL as `\u007f`, as Lucee does; other non-ASCII text stays raw.
 
+Whether a string is ASCII / BMP-only / wide is cached on the string itself
+(`cfml_common::cfmstr::CfmStr`, an encoding class kept in a relaxed atomic): set at compile time
+for literals, derived through `&`, `mid`/`left`/`right`/`trim`/`lCase`/`uCase`/`repeatString`, and
+scanned once (then cached) for anything else, so `len`/`mid`/`find` do not rescan per call. Strings
+are immutable, so the class never needs resetting; debug builds re-scan and assert every claimed
+class.
+
 Still different from Lucee:
 
 | Behaviour | Lucee 7.1 | RustCFML |
