@@ -62,8 +62,8 @@ function nullSupportCases( required box ) {
     r[ "required named omitted first" ] = nsT( function() { return ( function( required a, required b ) { return nsB( isNull( b ) ); } )( b = nsNull() ); } );
     r[ "required argColl null + omitted" ] = nsT( function() { return ( function( required a, required b ) { return nsB( isNull( a ) ); } )( argumentCollection = { a: nsNull() } ); } );
     r[ "required gap omitted (a,c named)" ] = nsT( function() { return ( function( required a, required b, required c ) { return nsB( isNull( a ) ); } )( a = nsNull(), c = 3 ); } );
-    r[ "required cfc positional null" ] = nsT( function() { return box.reqA( nsNull() ); } );
-    r[ "required cfc named null" ] = nsT( function() { return box.reqA( a = nsNull() ); } );
+    r[ "required cfc positional null" ] = nsT( function() { return nsB( box.reqA( nsNull() ) ); } );
+    r[ "required cfc named null" ] = nsT( function() { return nsB( box.reqA( a = nsNull() ) ); } );
     r[ "required cfc missing" ] = nsT( function() { return box.reqA(); } );
     r[ "required cfc 2nd omitted named" ] = nsT( function() { return box.reqAB( b = nsNull() ); } );
     r[ "required invoke struct null" ] = nsT( function() { return nsB( invoke( box, 'reqA', { a: nsNull() } ) ); } );
