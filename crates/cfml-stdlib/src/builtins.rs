@@ -7040,7 +7040,7 @@ fn fn_list_qualify(args: Vec<CfmlValue>) -> CfmlResult {
     let qualifier = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
-    let items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| format!("{}{}{}", qualifier, s.trim(), qualifier)).collect();
+    let items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| format!("{}{}{}", qualifier, list_item(s), qualifier)).collect();
     Ok(CfmlValue::string(items.join(&first_delim)))
 }
 
