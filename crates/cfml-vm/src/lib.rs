@@ -355,6 +355,19 @@ fn lever_c_untracking_enabled() -> bool {
 /// upgrades to `None` and behaves as it did before.
 static SHARED_FN_REGISTRY: RwLock<Vec<std::sync::Weak<BytecodeFunction>>> = RwLock::new(Vec::new());
 
+/// Template classes and inner classes by the file or class that declares them
+/// (see `BytecodeProgram::template_classes`), across every request. An
+/// instance can outlive the request that built it — an application-scoped
+/// singleton — and its methods may then run `new Inner()` in a request whose
+/// VM never registered the program holding `Inner`; this is where that VM
+/// finds it. Each VM keeps its own copy as a lock-free first look.
+static SHARED_TEMPLATE_CLASSES: std::sync::LazyLock<
+    RwLock<FxHashMap<Arc<str>, Arc<[cfml_codegen::TemplateClass]>>>,
+> = std::sync::LazyLock::new(|| RwLock::new(FxHashMap::default()));
+/// Whether any template class has been registered at all, so every ordinary
+/// `new` skips the shared lookup until one exists.
+static ANY_TEMPLATE_CLASSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Publish function `Arc`s into [`SHARED_FN_REGISTRY`], taking the write lock
 /// at most once for the whole batch. Idempotent: re-publishing the same id is a
 /// no-op while the existing entry is still live (ids never rebind, so a live
@@ -628,6 +641,19 @@ fn absolute_metadata_path(src: &str) -> String {
     }
 }
 
+/// For an inner class (a name with `$`, BoxLang's `path.to.Outer$Inner`):
+/// `simpleName` is the last segment and `enclosingClass` everything before it.
+/// Other components get `simpleName` = the last dotted segment and an empty
+/// `enclosingClass`, BoxLang's shape for a top-level class — but only when the
+/// name has a `$`, so ordinary CFC metadata stays exactly Lucee's.
+fn insert_nesting_metadata(meta: &mut ValueMap, name: &CfmlValue) {
+    let CfmlValue::String(name) = name else { return };
+    if let Some(i) = name.rfind('$') {
+        meta.insert("simpleName".to_string(), CfmlValue::string(name[i + 1..].to_string()));
+        meta.insert("enclosingClass".to_string(), CfmlValue::string(name[..i].to_string()));
+    }
+}
+
 fn component_leaf_metadata(s: &ValueMap, fallback_name: &str) -> ValueMap {
     let mut meta = ValueMap::default();
     let name_val = s
@@ -635,6 +661,7 @@ fn component_leaf_metadata(s: &ValueMap, fallback_name: &str) -> ValueMap {
         .cloned()
         .unwrap_or(CfmlValue::string(fallback_name.to_string()));
     meta.insert("name".to_string(), name_val.clone());
+    insert_nesting_metadata(&mut meta, &name_val);
     meta.insert("fullname".to_string(), name_val);
     meta.insert("type".to_string(), CfmlValue::string("component".to_string()));
     if let Some(CfmlValue::String(src)) = s.get("__source_file") {
@@ -6166,40 +6193,101 @@ impl CfmlVirtualMachine {
             self.register_fn_local(f);
         }
         publish_shared_fns(prog.functions.iter());
-        if let Some(tc) = prog.template_classes.first() {
-            // `path` is `<declaring file>$<name>`.
-            let owner = &tc.path[..tc.path.len() - tc.name.len() - 1];
-            self.template_classes
-                .insert(Arc::from(owner), Arc::clone(&prog.template_classes));
-        }
+        self.register_template_classes(prog);
     }
 
-    /// The template class `class_name` names from the code running now, if
-    /// any: one declared in the current file, or — when the current code is
-    /// itself a template class (`<file>$<Name>`) — a sibling declared in the
-    /// same file. Case-insensitive, like every CFML class name.
-    fn find_template_class(&self, class_name: &str) -> Option<cfml_codegen::TemplateClass> {
-        if self.template_classes.is_empty() || class_name.contains(['.', '/', '\\']) {
+    /// Record the template / inner classes a program declares, per VM and
+    /// process-wide (`SHARED_TEMPLATE_CLASSES`).
+    fn register_template_classes(&mut self, prog: &BytecodeProgram) {
+        let Some(tc) = prog.template_classes.first() else { return };
+        // `path` is `<declaring file or class>$<name>`.
+        let owner: Arc<str> = Arc::from(&tc.path[..tc.path.len() - tc.name.len() - 1]);
+        if let Ok(mut shared) = SHARED_TEMPLATE_CLASSES.write() {
+            shared.insert(Arc::clone(&owner), Arc::clone(&prog.template_classes));
+        }
+        ANY_TEMPLATE_CLASSES.store(true, std::sync::atomic::Ordering::Release);
+        self.template_classes.insert(owner, Arc::clone(&prog.template_classes));
+    }
+
+    /// The classes declared directly in `owner` (a file, or a class path
+    /// `<file>$<Name>…`), from this VM or else from the shared registry.
+    fn template_classes_of(&mut self, owner: &str) -> Option<Arc<[cfml_codegen::TemplateClass]>> {
+        if let Some(list) = self.template_classes.get(owner) {
+            return Some(Arc::clone(list));
+        }
+        let list = SHARED_TEMPLATE_CLASSES.read().ok()?.get(owner).cloned()?;
+        self.template_classes.insert(Arc::from(owner), Arc::clone(&list));
+        Some(list)
+    }
+
+    /// The template or inner class `class_name` names from the code running
+    /// now, searched lexically: classes declared in the current class or file
+    /// first, then in each enclosing one. Running in `/site/page.cfm$Outer$Inner`
+    /// that is Inner's own inner classes, then Outer's (Inner's siblings), then
+    /// the page's. A `$` path (`Outer$Inner`, `path.to.Outer$Inner`) names an
+    /// inner class from outside. Case-insensitive, like every CFML class name.
+    fn find_template_class(&mut self, class_name: &str) -> Option<cfml_codegen::TemplateClass> {
+        // A `$` path may name an inner class of a CFC nobody has loaded yet, so
+        // it is tried before the "nothing registered" short-cut.
+        if class_name.contains('$') {
+            return self.find_inner_class_by_path(class_name);
+        }
+        if !ANY_TEMPLATE_CLASSES.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        if class_name.contains(['.', '/', '\\']) {
             return None;
         }
         // Code compiled without a file path registers its classes under ""
         // (codegen's prefix for `<file>$<Name>` is then empty too).
-        let current = self.source_file.as_deref().unwrap_or("");
-        // Strip a class suffix: `/site/page.cfm$Dog` belongs to `/site/page.cfm`.
-        // Every `$` is tried, since a directory name may contain one too.
-        let owner = if self.template_classes.contains_key(current) {
-            current
-        } else {
-            current
-                .match_indices('$')
-                .map(|(i, _)| &current[..i])
-                .find(|o| self.template_classes.contains_key(*o))?
+        let current: Arc<str> = self.source_file.clone().unwrap_or_else(|| Arc::from(""));
+        let owners = std::iter::once(&current[..])
+            .chain(current.rmatch_indices('$').map(|(i, _)| &current[..i]));
+        for owner in owners {
+            if let Some(list) = self.template_classes_of(owner) {
+                if let Some(tc) = list.iter().find(|tc| tc.name.eq_ignore_ascii_case(class_name)) {
+                    return Some(tc.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// `Outer$Inner` / `path.to.Outer$First$Second`: resolve the outer class —
+    /// a template class visible here, or a CFC by the usual rules — then walk
+    /// down its inner classes. Each program on the way is registered, so code
+    /// inside the inner class finds its own siblings.
+    fn find_inner_class_by_path(&mut self, class_name: &str) -> Option<cfml_codegen::TemplateClass> {
+        let (outer, rest) = class_name.split_once('$')?;
+        if outer.is_empty() || rest.is_empty() {
+            return None;
+        }
+        let mut list: Arc<[cfml_codegen::TemplateClass]> = match self.find_template_class(outer) {
+            Some(tc) => {
+                self.register_template_classes(&tc.program);
+                Arc::clone(&tc.program.template_classes)
+            }
+            None => {
+                let mut path = self.probe_component_template_path(outer, false);
+                if !self.exists_cached_path(&path) {
+                    path = self.probe_component_template_path(outer, true);
+                    if !self.exists_cached_path(&path) {
+                        return None;
+                    }
+                }
+                let program = self.compile_file_cached_req(&path).ok()?;
+                self.register_program_fns(&program);
+                Arc::clone(&program.template_classes)
+            }
         };
-        self.template_classes
-            .get(owner)?
-            .iter()
-            .find(|tc| tc.name.eq_ignore_ascii_case(class_name))
-            .cloned()
+        let mut found = None;
+        for segment in rest.split('$') {
+            let tc = list.iter().find(|tc| tc.name.eq_ignore_ascii_case(segment))?.clone();
+            self.register_template_classes(&tc.program);
+            list = Arc::clone(&tc.program.template_classes);
+            found = Some(tc);
+        }
+        found
     }
 
     /// Register a single function Arc into `fn_registry` by its `global_id`,
@@ -22198,6 +22286,7 @@ impl CfmlVirtualMachine {
                             .cloned()
                             .unwrap_or(CfmlValue::string(fallback_name.to_string()));
                         meta.insert("name".to_string(), name_val.clone());
+                        insert_nesting_metadata(&mut meta, &name_val);
                         // fullname mirrors getMetadata(): the dotted component path.
                         meta.insert("fullname".to_string(), name_val);
                         // `type` = "component" — Lucee/ACF include it in EVERY
@@ -39096,7 +39185,35 @@ impl CfmlVirtualMachine {
     /// relative to the webroot (serve) or the process directory (CLI), without
     /// the extension and with separators as dots. `None` when the file is not
     /// under that root, so callers keep whatever name they already had.
+    /// The `getMetadata().name` of a template or inner class, from its path
+    /// `<file>$<Outer>…$<Name>`. Inner classes of a CFC are named after the
+    /// CFC, as on BoxLang (`pkg.OuterClass$Widget`); a class declared in a page
+    /// is named by its declaration alone (`Person`, `Box$Lid`).
+    fn template_class_dotted_name(&self, path: &str) -> String {
+        let file_start = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+        let Some(dollar) = path[file_start..].find('$').map(|i| i + file_start) else {
+            return path.to_string();
+        };
+        let (file, classes) = (&path[..dollar], &path[dollar..]);
+        if file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".cfc") {
+            let outer = self.webroot_relative_component_name(file).unwrap_or_else(|| {
+                let stem = &file[file_start..file.len() - 4];
+                stem.to_string()
+            });
+            format!("{}{}", outer, classes)
+        } else {
+            classes[1..].to_string()
+        }
+    }
+
     fn webroot_relative_component_name(&self, file: &str) -> Option<String> {
+        // An inner class's path is `<file>.cfc$Inner…`: name the file, then
+        // keep the class suffix (`pkg.Outer$Inner`).
+        let file_start = file.rfind(['/', '\\']).map_or(0, |i| i + 1);
+        if let Some(dollar) = file[file_start..].find('$').map(|i| i + file_start) {
+            let outer = self.webroot_relative_component_name(&file[..dollar])?;
+            return Some(format!("{}{}", outer, &file[dollar..]));
+        }
         let path = std::path::Path::new(file);
         let abs = if path.is_absolute() {
             path.to_path_buf()
@@ -40561,6 +40678,7 @@ impl CfmlVirtualMachine {
             // anchor the parent's own name on it. Applied at the finalize.
             let dotted_name: String = match record.as_ref().and_then(|r| r.dotted_name.clone()) {
                 Some(d) => d,
+                None if template_class.is_some() => self.template_class_dotted_name(&cfc_path),
                 None => self.qualified_template_name(
                     class_name,
                     &cfc_path,
@@ -40573,9 +40691,12 @@ impl CfmlVirtualMachine {
             // caller: a relative name is qualified with the CALLER's package,
             // which differs for two callers in one directory loaded under two
             // mappings (GH #452).
+            // A template class's name never depends on the caller (its record
+            // is keyed by its own path), so it is always recorded.
             let dotted_name_for_record: Option<String> = (record.is_none()
-                && class_name.contains(['.', '/', '\\'])
-                && dotted_name == Self::dotted_component_name(class_name))
+                && (template_class.is_some()
+                    || (class_name.contains(['.', '/', '\\'])
+                        && dotted_name == Self::dotted_component_name(class_name))))
             .then(|| dotted_name.clone());
             _ct.lap(3);
             let mut resolved_parent_stash: Option<CfmlValue> = None;
@@ -41245,6 +41366,7 @@ impl CfmlVirtualMachine {
                 // write-back's chained-CFC identity guard compares
                 // `__instance_id` and only falls back to `ptr_eq` when absent.
                 let id_val = CfmlValue::Int(Self::next_component_id() as i64);
+                let is_template_class = template_class.is_some();
                 s.with_write(|m| {
                     // Strip captured_scope from CFC methods: they resolve via
                     // `__variables`, not closures, and the scope DefineFunction
@@ -41275,10 +41397,14 @@ impl CfmlVirtualMachine {
                     // Anonymous `component { ... }` declarations get __name =
                     // "Anonymous" baked in by the parser. Override with the dotted
                     // path the caller used so getMetadata(cfc).name matches Lucee.
-                    let needs_override = match m.get(&*cfml_common::key::well_known::NAME_MARKER) {
-                        Some(CfmlValue::String(n)) => n.as_str() == "Anonymous",
-                        _ => true,
-                    };
+                    // A template / inner class compiles with its declared name
+                    // (`Widget`); its metadata name is the qualified one
+                    // (`pkg.OuterClass$Widget`), decided above.
+                    let needs_override = is_template_class
+                        || match m.get(&*cfml_common::key::well_known::NAME_MARKER) {
+                            Some(CfmlValue::String(n)) => n.as_str() == "Anonymous",
+                            _ => true,
+                        };
                     if needs_override {
                         m.insert(&*cfml_common::key::well_known::NAME_MARKER, CfmlValue::string(dotted_name));
                     }

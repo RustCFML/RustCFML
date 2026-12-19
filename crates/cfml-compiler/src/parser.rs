@@ -5876,6 +5876,46 @@ impl Parser {
 
         self.consume(&Token::RBrace)?;
 
+        // A class declared in the body is an inner class, not pseudo-constructor
+        // code. Like a template class it is always named by the word after its
+        // keyword (`class Inner {`), and two may not share a name.
+        let mut inner_classes: Vec<Component> = Vec::new();
+        let mut rest = Vec::with_capacity(body.len());
+        for st in body {
+            match st {
+                Statement::ComponentDecl(cd) => {
+                    let mut inner = cd.component;
+                    if inner.name == "Anonymous" {
+                        if let Some(bare) = inner.leading_bare_name.take() {
+                            if let Some(i) = inner.metadata.iter().position(|(k, v)| k == &bare && v == "true") {
+                                inner.metadata.remove(i);
+                            }
+                            inner.name = bare;
+                        }
+                    }
+                    if inner.name == "Anonymous" {
+                        return Err(ParseError {
+                            message: "An inner class needs a name: class Name { ... }".to_string(),
+                            line: inner.location.start.line as usize,
+                            column: inner.location.start.column as usize,
+                        });
+                    }
+                    if inner_classes.iter().any(|c| c.name.eq_ignore_ascii_case(&inner.name))
+                        || inner.name.eq_ignore_ascii_case(&name)
+                    {
+                        return Err(ParseError {
+                            message: format!("Duplicate class name [{}]: a class of that name is already declared here", inner.name),
+                            line: inner.location.start.line as usize,
+                            column: inner.location.start.column as usize,
+                        });
+                    }
+                    inner_classes.push(inner);
+                }
+                other => rest.push(other),
+            }
+        }
+        let body = rest;
+
         // Check for accessors="true" attribute
         let accessors = metadata.iter()
             .any(|(key, value)| key.to_lowercase() == "accessors" && value.to_lowercase() == "true");
@@ -5893,6 +5933,7 @@ impl Parser {
             accessors,
             leading_bare_name,
             is_template_class: false,
+            inner_classes,
         })
     }
 

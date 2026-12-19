@@ -54,6 +54,17 @@ These are *not* bugs; they are guarded only so the shared suite stays green.
   In a `.cfc` whose only code is the component, a bare word after `component`
   is still a boolean attribute (`component singleton {` means
   `singleton="true"`), so CFC files mean what they mean on Lucee.
+- **Inner classes** (`tests/oop/test_inner_classes.cfm`) — as on BoxLang, a
+  class declared inside a class body (`class Outer { class Inner { … } }`) is
+  an inner class. Code in the outer class, in its other inner classes and in
+  their own inner classes uses it by name (`new Inner()`), and inner classes
+  may extend one another and nest. From outside it is reached by its `$` path:
+  `new path.to.Outer$Inner()`, `createObject("component",
+  "path.to.Outer$Inner")`, `path.to.Outer$Inner::STATIC`. Its metadata `name`
+  is that path, with `simpleName` and `enclosingClass`. Not implemented yet:
+  BoxLang's `Outer.Inner` / `Outer::Inner` class references, `import` of an
+  inner class, the `innerClasses` metadata key, and the reserved-name rules for
+  the outer class.
 
 ### B1. Timezone display names — verified table, not full CLDR
 RustCFML backs `getTimeZoneInfo()`, `setTimeZone()`/`getTimeZone()`,

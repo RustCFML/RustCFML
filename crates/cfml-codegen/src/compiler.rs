@@ -2193,18 +2193,29 @@ impl CfmlCompiler {
             .as_deref()
             .is_some_and(|f| f.len() >= 4 && f[f.len() - 4..].eq_ignore_ascii_case(".cfc"));
         let is_template_class = |node: &CfmlNode| {
-            !in_cfc
-                && matches!(node, CfmlNode::Statement(Statement::ComponentDecl(cd)) if cd.component.is_template_class)
+            matches!(node, CfmlNode::Statement(Statement::ComponentDecl(cd)) if is_template_class_decl(in_cfc, cd))
         };
+        // The program also carries the inner classes of the component this file
+        // defines (`class Outer { class Inner { … } }`), under
+        // `<this file>$<Inner>` — for a template class's own program that is
+        // `<page>$<Outer>$<Inner>`. Same lookup, one level further in.
         let template_classes: Vec<TemplateClass> = ast
             .statements
             .iter()
-            .filter(|node| is_template_class(node))
             .filter_map(|node| match node {
-                CfmlNode::Statement(Statement::ComponentDecl(cd)) => {
-                    Some(self.compile_template_class(&cd.component, &ast.location))
-                }
+                CfmlNode::Statement(Statement::ComponentDecl(cd)) => Some(cd),
                 _ => None,
+            })
+            .flat_map(|cd| {
+                if is_template_class_decl(in_cfc, cd) {
+                    vec![self.compile_template_class(&cd.component, &ast.location)]
+                } else {
+                    cd.component
+                        .inner_classes
+                        .iter()
+                        .map(|inner| self.compile_template_class(inner, &ast.location))
+                        .collect()
+                }
             })
             .collect();
         self.program.template_classes = template_classes.into();
@@ -7434,6 +7445,12 @@ fn component_output_disabled(component: &Component) -> bool {
 
 /// A `__writeText("literal")` statement — what the tag preprocessor emits for
 /// template text between tags.
+/// Is this top-level declaration a template class (compiled to a program of
+/// its own) rather than the component the file defines? Never in a `.cfc`.
+fn is_template_class_decl(in_cfc: bool, cd: &ComponentDecl) -> bool {
+    !in_cfc && cd.component.is_template_class
+}
+
 fn is_literal_text_output(st: &Statement) -> bool {
     let Statement::Expression(es) = st else { return false };
     let Expression::FunctionCall(fc) = &es.expr else { return false };

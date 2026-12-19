@@ -40,6 +40,10 @@ pub struct Component {
     /// the one component a CFC file defines. Template classes are hoisted:
     /// `new Dog()` works above the declaration.
     pub is_template_class: bool,
+    /// Classes declared inside this one's body (BoxLang inner classes):
+    /// `class Outer { class Inner { … } }`. Each compiles as a class of its own
+    /// under `<outer path>$<Name>`; see `BytecodeProgram::template_classes`.
+    pub inner_classes: Vec<Component>,
 }
 
 #[derive(Debug, Clone)]
