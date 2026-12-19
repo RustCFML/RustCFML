@@ -61,7 +61,21 @@ expectedTrue = {
     "omitted arg isDefined(c)": "T",
     "r=f() null isDefined": "T",
     "required arg null": "T",
-    "required arg missing": "THROW"
+    "required arg missing": "THROW",
+    "required named a=null": "T",
+    "required argColl a=null": "T",
+    "required 2nd positional null": "T",
+    "required 2nd named null": "T",
+    "required named null + omitted": "THROW",
+    "required named omitted first": "THROW",
+    "required argColl null + omitted": "THROW",
+    "required gap omitted (a,c named)": "THROW",
+    "required cfc positional null": "T",
+    "required cfc named null": "T",
+    "required cfc missing": "THROW",
+    "required cfc 2nd omitted named": "THROW",
+    "required invoke struct null": "T",
+    "required after named call (no leak)": "THROW"
 };
 
 expectedFalse = {
@@ -111,7 +125,21 @@ expectedFalse = {
     "omitted arg isDefined(c)": "F",
     "r=f() null isDefined": "F",
     "required arg null": "THROW",
-    "required arg missing": "THROW"
+    "required arg missing": "THROW",
+    "required named a=null": "THROW",
+    "required argColl a=null": "THROW",
+    "required 2nd positional null": "THROW",
+    "required 2nd named null": "THROW",
+    "required named null + omitted": "THROW",
+    "required named omitted first": "THROW",
+    "required argColl null + omitted": "THROW",
+    "required gap omitted (a,c named)": "THROW",
+    "required cfc positional null": "THROW",
+    "required cfc named null": "THROW",
+    "required cfc missing": "THROW",
+    "required cfc 2nd omitted named": "THROW",
+    "required invoke struct null": "THROW",
+    "required after named call (no leak)": "THROW"
 };
 
 include "null_support/cases.cfm";
