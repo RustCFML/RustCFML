@@ -99,7 +99,7 @@ pub(crate) fn op_concat(
         // operand is written straight into the buffer.
         let mut out: String = match a {
             CfmlValue::String(arc) => match std::sync::Arc::try_unwrap(arc) {
-                Ok(s) => s,
+                Ok(s) => s.into_string(),
                 Err(arc) => {
                     let mut s = String::with_capacity(arc.len() + 16);
                     s.push_str(&arc);
@@ -139,7 +139,7 @@ pub(crate) fn op_concat(
                 },
             },
         }
-        stack.push(CfmlValue::String(std::sync::Arc::new(out)));
+        stack.push(CfmlValue::string(out));
     }
     Ok(())
 }

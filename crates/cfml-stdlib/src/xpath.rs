@@ -380,8 +380,8 @@ impl Dom {
         &mut self,
         node: CfmlStruct,
         kind: LeafKind,
-        value: Arc<String>,
-        target: Option<Arc<String>>,
+        value: Arc<cfml_common::cfmstr::CfmStr>,
+        target: Option<Arc<cfml_common::cfmstr::CfmStr>>,
         parent: usize,
     ) -> usize {
         let kind = match kind {
@@ -424,7 +424,7 @@ impl Dom {
 
     /// A text node for an element's `xmlText` when there is no parsed record
     /// of its text nodes, shaped as `xmlParse` records one.
-    fn build_text(&mut self, text: Arc<String>, parent: usize) -> usize {
+    fn build_text(&mut self, text: Arc<cfml_common::cfmstr::CfmStr>, parent: usize) -> usize {
         let text = text.to_string();
         let mut tmap = ValueMap::default();
         tmap.insert(

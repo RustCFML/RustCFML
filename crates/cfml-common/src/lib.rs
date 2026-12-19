@@ -5,6 +5,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod builtin_params;
 pub mod builtins_meta;
+pub mod cfmstr;
 pub mod cfhttp;
 pub mod charset;
 pub mod clock;

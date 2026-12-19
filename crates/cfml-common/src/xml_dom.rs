@@ -44,12 +44,12 @@ pub enum XmlChild {
     Leaf {
         node: CfmlStruct,
         kind: LeafKind,
-        value: Arc<String>,
-        target: Option<Arc<String>>,
+        value: Arc<crate::cfmstr::CfmStr>,
+        target: Option<Arc<crate::cfmstr::CfmStr>>,
     },
     /// The element's `xmlText`, when it no longer matches the text nodes
     /// recorded in `xmlNodes` (CFML code assigned it) or there is no record.
-    Text(Arc<String>),
+    Text(Arc<crate::cfmstr::CfmStr>),
 }
 
 /// The `xmlType` values `xmlParse` gives the non-element nodes.
@@ -58,16 +58,16 @@ pub const CDATA_SECTION: &str = "CDATA_SECTION";
 pub const COMMENT: &str = "COMMENT";
 pub const PROCESSING_INSTRUCTION: &str = "PROCESSING_INSTRUCTION";
 
-fn string_arc(v: &CfmlValue) -> Arc<String> {
+fn string_arc(v: &CfmlValue) -> Arc<crate::cfmstr::CfmStr> {
     match v {
         CfmlValue::String(s) => s.clone(),
-        other => Arc::new(other.as_string()),
+        other => Arc::new(other.as_string().into()),
     }
 }
 
 /// Read a recorded node under one lock: `None` for an element (or anything
 /// that is not a leaf node).
-fn read_leaf(node: &CfmlStruct) -> Option<(LeafKind, Arc<String>, Option<Arc<String>>)> {
+fn read_leaf(node: &CfmlStruct) -> Option<(LeafKind, Arc<crate::cfmstr::CfmStr>, Option<Arc<crate::cfmstr::CfmStr>>)> {
     node.with_read(|m| {
         let kind = match m.get("xmlType") {
             Some(CfmlValue::String(t)) => {
@@ -137,7 +137,7 @@ pub fn ordered_children(node: &CfmlStruct) -> Vec<XmlChild> {
             structs_of(m.get("xmlChildren"))
         };
         let text = if is_document {
-            Arc::new(String::new())
+            Arc::new(Default::default())
         } else {
             m.get("xmlText").map(string_arc).unwrap_or_default()
         };

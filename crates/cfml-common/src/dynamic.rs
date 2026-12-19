@@ -987,8 +987,8 @@ fn xml_serialize_node(s: &CfmlStruct, out: &mut String) {
     let (name, attrs) = s.with_read(|m| {
         let name = match m.get("xmlName") {
             Some(CfmlValue::String(n)) => n.clone(),
-            Some(other) => Arc::new(other.as_string()),
-            None => Arc::new(String::new()),
+            Some(other) => Arc::new(other.as_string().into()),
+            None => Arc::new(String::new().into()),
         };
         let attrs = match m.get("xmlAttributes") {
             Some(CfmlValue::Struct(a)) => Some(a.clone()),
@@ -1008,7 +1008,7 @@ fn xml_serialize_node(s: &CfmlStruct, out: &mut String) {
                 out.push_str(k.as_str());
                 out.push_str("=\"");
                 match v {
-                    CfmlValue::String(sv) => xml_escape_into(sv, true, out),
+                    CfmlValue::String(sv) => xml_escape_into(sv.as_str(), true, out),
                     other => xml_escape_into(&other.as_string(), true, out),
                 }
                 out.push('"');
@@ -1056,7 +1056,7 @@ fn xml_serialize_children(s: &CfmlStruct, out: &mut String) {
                 }
                 LeafKind::ProcessingInstruction => {
                     out.push_str("<?");
-                    out.push_str(target.as_deref().map(String::as_str).unwrap_or_default());
+                    out.push_str(target.as_deref().map(|t| t.as_str()).unwrap_or_default());
                     if !value.is_empty() {
                         out.push(' ');
                         out.push_str(&value);
@@ -2259,7 +2259,7 @@ pub enum CfmlValue {
     /// are usually returned as new values from `uCase`/`trim`/...) should
     /// use `Arc::make_mut` for copy-on-write. The prerequisite for Option-γ
     /// tag-pointer polymorphic values.
-    String(Arc<String>),
+    String(Arc<crate::cfmstr::CfmStr>),
     /// Reference-typed array (Lucee semantics): a shared, interior-mutable
     /// handle. Aliases see each other's mutations. See `CfmlArray`.
     Array(CfmlArray),
@@ -2673,8 +2673,8 @@ impl CfmlValue {
     pub fn into_string(self) -> String {
         match self {
             CfmlValue::String(s) => match Arc::try_unwrap(s) {
-                Ok(owned) => owned,
-                Err(shared) => (*shared).clone(),
+                Ok(owned) => owned.into_string(),
+                Err(shared) => (**shared).clone(),
             },
             other => other.as_string(),
         }
@@ -2919,7 +2919,7 @@ impl CfmlValue {
             // concatenation and number-via-string coercion are unchanged.
             CfmlValue::TimeSpan(d) => (format_double(*d), true),
             CfmlValue::DateTime(d) => (d.to_cfml_string(), true),
-            CfmlValue::String(s) => ((**s).clone(), true),
+            CfmlValue::String(s) => (s.text().clone(), true),
             CfmlValue::Array(a) => {
                 let ptr = a.backing_ptr();
                 if path.contains(&ptr) {
@@ -3060,7 +3060,7 @@ impl CfmlValue {
     /// row, NULL cell — compared `!=` to `""` and reported as non-simple.)
     pub fn query_column_scalar(&self) -> &CfmlValue {
         static EMPTY: std::sync::LazyLock<CfmlValue> =
-            std::sync::LazyLock::new(|| CfmlValue::String(Arc::new(String::new())));
+            std::sync::LazyLock::new(|| CfmlValue::string(String::new()));
         match self {
             CfmlValue::QueryColumn(a, row) => match a.get(*row).or_else(|| a.first()) {
                 Some(CfmlValue::Null) | None => &*EMPTY,
@@ -3142,7 +3142,29 @@ impl CfmlValue {
     /// `Arc`'s `Deref<Target = String>`.
     #[inline]
     pub fn string(s: impl Into<String>) -> Self {
-        CfmlValue::String(Arc::new(s.into()))
+        CfmlValue::String(Arc::new(crate::cfmstr::CfmStr::new(s.into())))
+    }
+
+    /// A string whose encoding class is already known (see `cfmstr`). The
+    /// claim must be provable; debug builds re-scan and assert.
+    #[inline]
+    pub fn string_with_enc(s: String, enc: crate::cfmstr::Enc) -> Self {
+        CfmlValue::String(Arc::new(crate::cfmstr::CfmStr::with_enc(s, enc)))
+    }
+
+    /// A string scanned now (ingress paths: an `is_ascii` fast path sets the class).
+    #[inline]
+    pub fn string_scanned(s: String) -> Self {
+        CfmlValue::String(Arc::new(crate::cfmstr::CfmStr::scanned(s)))
+    }
+
+    /// The string's shared handle, when this is a string.
+    #[inline]
+    pub fn as_cfm_str(&self) -> Option<&Arc<crate::cfmstr::CfmStr>> {
+        match self {
+            CfmlValue::String(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// Construct a `CfmlValue::Binary` from owned bytes.
@@ -4647,10 +4669,10 @@ impl<'de> serde::de::Visitor<'de> for CfmlValueVisitor {
         }
     }
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<CfmlValue, E> {
-        Ok(CfmlValue::String(Arc::new(v.to_string())))
+        Ok(CfmlValue::string(v.to_string()))
     }
     fn visit_string<E: serde::de::Error>(self, v: String) -> Result<CfmlValue, E> {
-        Ok(CfmlValue::String(Arc::new(v)))
+        Ok(CfmlValue::string(v))
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<CfmlValue, A::Error> {
         let mut vec = Vec::new();
@@ -4896,14 +4918,14 @@ pub fn expand_list_param(value: &CfmlValue, separator: &str) -> Vec<CfmlValue> {
 pub fn intern_metadata_string_values(v: &CfmlValue) {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static POOL: OnceLock<Mutex<HashMap<String, Arc<String>>>> = OnceLock::new();
+    static POOL: OnceLock<Mutex<HashMap<String, Arc<crate::cfmstr::CfmStr>>>> = OnceLock::new();
     const CAP: usize = 32_768;
     const MAX_LEN: usize = 48;
     const MAX_DEPTH: usize = 32;
 
     fn walk(
         v: &CfmlValue,
-        pool: &mut HashMap<String, Arc<String>>,
+        pool: &mut HashMap<String, Arc<crate::cfmstr::CfmStr>>,
         seen: &mut rustc_hash::FxHashSet<usize>,
         depth: usize,
     ) {
@@ -4950,7 +4972,7 @@ pub fn intern_metadata_string_values(v: &CfmlValue) {
         }
     }
 
-    fn intern_leaf(val: &mut CfmlValue, pool: &mut HashMap<String, Arc<String>>) {
+    fn intern_leaf(val: &mut CfmlValue, pool: &mut HashMap<String, Arc<crate::cfmstr::CfmStr>>) {
         if let CfmlValue::String(a) = val {
             if a.len() > MAX_LEN {
                 return;
@@ -4958,7 +4980,7 @@ pub fn intern_metadata_string_values(v: &CfmlValue) {
             if let Some(shared) = pool.get(a.as_str()) {
                 *a = shared.clone();
             } else if pool.len() < CAP {
-                pool.insert((**a).clone(), a.clone());
+                pool.insert(a.text().clone(), a.clone());
             }
         }
     }
@@ -4991,12 +5013,12 @@ mod metadata_value_intern {
         let CfmlValue::Struct(s) = &meta else { unreachable!() };
         let Some(CfmlValue::Array(params)) = s.get("parameters") else { unreachable!() };
         let (a, b) = params.with_read(|v| (v[0].clone(), v[1].clone()));
-        let get = |p: &CfmlValue, k: &str| -> Arc<String> {
+        let get = |p: &CfmlValue, k: &str| -> Arc<crate::cfmstr::CfmStr> {
             let CfmlValue::Struct(ps) = p else { unreachable!() };
             let Some(CfmlValue::String(st)) = ps.get(k) else { unreachable!() };
             st
         };
-        assert_eq!(*get(&a, "type"), "any".to_string());
+        assert_eq!(get(&a, "type").as_str(), "any");
         assert!(Arc::ptr_eq(&get(&a, "type"), &get(&b, "type")), "values must share one Arc");
         assert!(Arc::ptr_eq(&get(&a, "name"), &get(&b, "name")));
     }
