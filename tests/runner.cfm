@@ -344,6 +344,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_json.cfm" />
 <cf_runtest file="stdlib/test_serialize.cfm" />
 <cf_runtest file="stdlib/test_serializejson_control_chars.cfm" />
+<cf_runtest file="stdlib/test_utf16_code_units.cfm" />
 <cf_runtest file="stdlib/test_json_query_roundtrip.cfm" />
 <cf_runtest file="stdlib/test_arraysort_callback_reverse.cfm" />
 <cf_runtest file="stdlib/test_lucee_structfindvalue_paths.cfm" />
