@@ -2561,8 +2561,13 @@ impl CfmlCompiler {
         match target {
             AssignTarget::Variable(name) => Some(name.clone()),
             AssignTarget::StructAccess(obj, member) => {
-                if let Some(path) = Self::scope_rooted_nested_path(obj, member) {
-                    Some(path)
+                if Self::scope_rooted_nested_path(obj, member).is_some() {
+                    // `variables.s.x.k = null`: the container is a STRUCT, so
+                    // the key stays as an enumerable null (same as the
+                    // single-level `s.k = null` below and Lucee). No unset
+                    // guard: the value goes through `SetScopePath`, whose
+                    // store keeps a null leaf when the path is nested.
+                    None
                 } else if let Expression::Identifier(ref ident) = **obj {
                     // Single-level `base.member = null`. A reserved SCOPE root
                     // (variables/local/request/this/…) keeps scope

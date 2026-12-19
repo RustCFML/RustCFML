@@ -27877,7 +27877,8 @@ impl CfmlVirtualMachine {
     /// other roots. Containers are reference-typed, so mutating the one the frame
     /// holds is the same write without the round trip.
     ///
-    /// Only taken when the answer is certain: non-null value (null deletes),
+    /// Only taken when the answer is certain: non-null value (a scope-level null
+    /// deletes; a nested null goes through the generic store),
     /// root already a struct/component in the frame, and the root is one of —
     /// `local.<v>` (in a function frame; not a parameter or inherited key),
     /// `variables` (the frame's live struct), `arguments` (the live struct on an
@@ -27923,7 +27924,7 @@ impl CfmlVirtualMachine {
         inherited: &InheritedKeys,
         declared: &DeclaredLocals,
     ) -> bool {
-        if matches!(value, CfmlValue::Null) || parts.len() < 2 || parts.iter().any(|p| p.as_ref().is_empty()) {
+        if (matches!(value, CfmlValue::Null) && parts.len() < 3) || parts.len() < 2 || parts.iter().any(|p| p.as_ref().is_empty()) {
             return false;
         }
         let is_container = |v: &CfmlValue| {
@@ -28102,7 +28103,11 @@ impl CfmlVirtualMachine {
         // CFML null-assignment: storing Null through a scope path (a dynamic
         // `"variables.x" = voidFn()` LHS, or a null result-writeback delivery)
         // DELETES the target rather than materializing a null-valued key.
-        if matches!(value, CfmlValue::Null) {
+        // Only a SCOPE-level target (`<scope>.x` / bare `x`) is deleted. A
+        // nested target (`<root>.a.k`, 3+ segments) names a key of a plain
+        // struct, where a null value stays an enumerable null key — like the
+        // top-level `s.k = null`, a struct literal, and Lucee.
+        if matches!(value, CfmlValue::Null) && parts.len() < 3 {
             self.check_scope_path_writable(path, locals)?;
             self.delete_scope_path(path, locals, local_mode_modern)?;
             return Ok(());
