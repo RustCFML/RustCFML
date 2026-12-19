@@ -190,6 +190,7 @@ pub fn footprint_source() -> &'static str {
 /// Compared against the limit that closes admission (503) on a healthy server.
 /// The OOM killer reclaims inactive cache before it kills anything, so it is
 /// not pressure. This is what Kubernetes reports as the working set.
+#[cfg(any(target_os = "linux", test))]
 fn cgroup_working_set(usage: u64, stat: &str, inactive_file_key: &str) -> u64 {
     let inactive = stat
         .lines()
