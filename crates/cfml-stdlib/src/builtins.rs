@@ -4137,10 +4137,11 @@ fn fn_array_is_empty(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_array_delete(args: Vec<CfmlValue>) -> CfmlResult {
     if args.len() >= 2 {
         if let CfmlValue::Array(arr) = &args[0] {
-            let value_str = args[1].as_string().to_lowercase();
+            let raw = args[1].as_string();
+            let value_str = raw.to_lowercase();
             arr.with_write(|v| {
                 if let Some(pos) =
-                    v.iter().position(|x| x.as_string().to_lowercase() == value_str)
+                    v.iter().position(|x| x.eq_string_nocase(&raw, &value_str))
                 {
                     v.remove(pos);
                 }
@@ -4835,22 +4836,28 @@ fn struct_find_value_recursive_inner(
 ) -> Result<(), CfmlError> {
     let search_lower = search_value.to_lowercase();
     for (k, v) in s.iter() {
+        // The dotted path is only needed on a match or to recurse; building it
+        // (a `format!`) for every key visited was an allocation per key.
         // Lucee paths start with a dot (".A", ".B.D[1].E"); only the root is empty.
-        let current_path =
-            if path.is_empty() { format!(".{}", k) } else { format!("{}.{}", path, k) };
-        if v.as_string().to_lowercase() == search_lower {
+        let path_of = || {
+            if path.is_empty() { format!(".{}", k) } else { format!("{}.{}", path, k) }
+        };
+        if v.eq_string_nocase(search_value, &search_lower) {
+            let current_path = path_of();
             let mut result_struct = ValueMap::default();
             result_struct.insert("owner".to_string(), CfmlValue::Struct(s.clone()));
-            result_struct.insert("path".to_string(), CfmlValue::string(current_path.clone()));
+            result_struct.insert("path".to_string(), CfmlValue::string(current_path));
             result_struct.insert("key".to_string(), CfmlValue::string(k.clone()));
             results.push(CfmlValue::strukt(result_struct));
             if scope == "one" { return Ok(()); }
         }
         if let CfmlValue::Struct(nested) = &v {
+            let current_path = path_of();
             struct_find_value_recursive(nested, search_value, &current_path, scope, results, visited)?;
             if scope == "one" && !results.is_empty() { return Ok(()); }
         }
         if let CfmlValue::Array(arr) = &v {
+            let current_path = path_of();
             struct_find_value_in_array(arr, search_value, &current_path, scope, results, visited)?;
             if scope == "one" && !results.is_empty() { return Ok(()); }
         }
@@ -7027,10 +7034,11 @@ fn fn_list_find(args: Vec<CfmlValue>) -> CfmlResult {
 
 fn fn_list_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
-    let value = get_str(&args, 1).to_lowercase();
+    let raw = get_str(&args, 1);
+    let value = raw.to_lowercase();
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.to_lowercase() == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if cfml_common::nocase::str_eq_nocase(item, &raw, &value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -7047,10 +7055,11 @@ fn fn_list_contains(args: Vec<CfmlValue>) -> CfmlResult {
 
 fn fn_list_contains_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
-    let value = get_str(&args, 1).to_lowercase();
+    let raw = get_str(&args, 1);
+    let value = raw.to_lowercase();
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.to_lowercase().contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if cfml_common::nocase::str_contains_nocase(item, &raw, &value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -20662,12 +20671,13 @@ fn fn_array_to_struct(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_array_delete_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     match args.get(0) {
         Some(CfmlValue::Array(arr)) => {
-            let target = get_str(&args, 1).to_lowercase();
+            let raw = get_str(&args, 1);
+            let target = raw.to_lowercase();
             // In-place: remove the first case-insensitive match from the shared
             // array (consistent with the VM-intercepted arrayDelete path).
             let removed = arr.with_write(|v| {
                 if let Some(pos) =
-                    v.iter().position(|x| x.as_string().to_lowercase() == target)
+                    v.iter().position(|x| x.eq_string_nocase(&raw, &target))
                 {
                     v.remove(pos);
                     true
