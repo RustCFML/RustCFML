@@ -51,6 +51,9 @@ function nullSupportCases( required box ) {
     r[ "omitted arg ske(arguments)" ]  = nsT( function() { return ( function( a, c ) { return nsB( structKeyExists( arguments, "c" ) ); } )( 1 ); } );
     r[ "var r=f() null ske(local)" ]   = nsT( function() { var f = function() { return nsNull(); }; var res = f(); return nsB( structKeyExists( local, "res" ) ); } );
     r[ "r=f() null isDefined" ]        = nsT( function() { var f = function() { return nsNull(); }; nsRes1 = f(); var d = isDefined( "nsRes1" ); structDelete( variables, "nsRes1" ); return nsB( d ); } );
+    // A null handed to a `required` parameter counts as passed under nullSupport=true.
+    r[ "required arg null" ]           = nsT( function() { return ( function( required a ) { return nsB( isNull( a ) ); } )( nsNull() ); } );
+    r[ "required arg missing" ]        = nsT( function() { return ( function( required a ) { return "ran"; } )(); } );
     // ---- queries
     r[ "query for-in null cell" ]      = nsT( function() { var q = queryNew( "a", "varchar", [ { a: nsNull() } ] ); for ( var row in q ) { return nsB( isNull( row.a ) ); } } );
     r[ "query for-in row ske" ]        = nsT( function() { var q = queryNew( "a", "varchar", [ { a: nsNull() } ] ); for ( var row in q ) { return nsB( structKeyExists( row, "a" ) ); } } );
