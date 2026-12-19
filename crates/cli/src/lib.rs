@@ -1444,12 +1444,12 @@ fn execute_code_with_file(source: &str, debug: bool, source_file: Option<String>
     match result {
         Ok(response) => {
             if !response.output.is_empty() {
-                print!("{}", response.output);
+                print!("{}", cfml_common::utf16::lossy_java(&response.output));
             }
         }
         Err(e) => {
             if !e.output.is_empty() {
-                print!("{}", e.output);
+                print!("{}", cfml_common::utf16::lossy_java(&e.output));
             }
             eprintln!("{}", e.message);
             exit(1);
@@ -5217,10 +5217,10 @@ fn build_success_response(
     let body = if let Some(ref body_override) = response.response_body {
         match body_override {
             CfmlValue::Binary(bytes) => axum::body::Body::from(bytes.to_vec()),
-            other => axum::body::Body::from(other.as_string()),
+            other => axum::body::Body::from(lossy_body(other.as_string())),
         }
     } else {
-        axum::body::Body::from(response.output)
+        axum::body::Body::from(lossy_body(response.output))
     };
 
     // Determine status code
@@ -5411,7 +5411,7 @@ fn render_error_response(
                     builder = builder.header(k, v);
                 }
                 return builder
-                    .body(axum::body::Body::from(resp.output))
+                    .body(axum::body::Body::from(lossy_body(resp.output)))
                     .unwrap();
             }
         }
@@ -6497,12 +6497,12 @@ fn run_embedded_cli(vfs: Arc<dyn Vfs>, base_dir: &str, entry: &str, file_count: 
     ) {
         Ok(response) => {
             if !response.output.is_empty() {
-                print!("{}", response.output);
+                print!("{}", cfml_common::utf16::lossy_java(&response.output));
             }
         }
         Err(e) => {
             if !e.output.is_empty() {
-                print!("{}", e.output);
+                print!("{}", cfml_common::utf16::lossy_java(&e.output));
             }
             eprintln!("{}", e.message);
             exit(1);
@@ -6810,3 +6810,13 @@ fn embedded_status(pid_file: &str) {
     exit(0);
 }
 
+
+/// A response body as Java's UTF-8 encoder would write it: a lone surrogate
+/// (a private-use marker inside the engine) becomes `?`.
+fn lossy_body(s: String) -> String {
+    let owned = match cfml_common::utf16::lossy_java(&s) {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(o) => Some(o),
+    };
+    owned.unwrap_or(s)
+}
