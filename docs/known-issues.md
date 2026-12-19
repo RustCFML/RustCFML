@@ -127,7 +127,7 @@ Accepted but **ignored** (no error, no effect):
 | `this.applicationTimeout` | Per-app value ignored — **and so is the cfconfig `runtime.applicationTimeout`**. The key parses and is seeded into thread contexts, but nothing ever reads it: applications do not time out. |
 | `this.scriptProtect` | No script-protection filtering of scopes. |
 | `this.secureJSON` / `this.secureJSONPrefix` | Per-app value ignored. cfconfig `security.secureJSON*` IS applied (process-global — see §4). |
-| `this.nullSupport` / `this.enableNullSupport` | Per-app value ignored — **and so is the cfconfig `runtime.nullSupport`**. The key parses and is seeded into thread contexts but has no consumer; with `"nullSupport": true` an unset variable still throws `expression` rather than returning null. |
+| `this.nullSupport` | **Implemented** — see §124. (`this.enableNullSupport` is not read.) |
 | `this.clientManagement`, `this.setClientCookies`, `this.setDomainCookies`, `this.clientStorage` | The **client scope is not implemented** at all. |
 | `this.invokeImplicitAccessor` | Ignored. |
 | `this.serialization`, `this.javaSettings`, `this.compileExtForCFCDirectory`, `this.blockedExtForFileUpload`, `this.triggerDataMember`, `this.sameFormFieldsAsArray`, `this.searchImplicitScopes`, `this.proxyServer`, `this.smtpServerSettings` | No references in the engine — accepted into the component, never consulted. |
@@ -1014,6 +1014,51 @@ RustCFML names, and an unlisted locale falls back to its language's conventions 
 to `en_US`. Locale-specific **date** formatting (month/day names, date field order) is
 **not** yet driven by the locale — `lsDateFormat`/`lsTimeFormat`/`lsParseDateTime` still
 behave as `en_US`. Extend the table rather than letting a caller's locale be dropped.
+
+---
+
+<a id="124"></a>
+
+## 124. `nullSupport` — real null values when on; the default is unchanged 🏗
+
+`runtime.nullSupport` (cfconfig) / `this.nullSupport` (Application.cfc, wins when
+declared) is now honoured, matching Lucee 7.1.2.191 in **both** modes. Default `false`:
+a null assignment removes the variable, exactly as before. With `true` a null is a value:
+
+| | `false` (default) | `true` |
+|---|---|---|
+| `x = null`, `var x = null`, `variables.x = null`, `local.x = null`, `arguments.k = null`, `application.x/server.x/session.x/url.x/form.x = null`, `this.x = null`, `r = f()` returning null | variable is removed | variable **kept** as a null: `structKeyExists`/`isDefined` true, `isNull` true, reads return null |
+| `request.x = null` | removed | **still removed** (Lucee quirk) |
+| read of a null variable / `x & ""` / `len(x)` / `x == ""` / `x + 1` | throws | returns null / `""` / `0` / true / `1` |
+| `structKeyExists(s,k)`, `isDefined("s.k")`, `structFind`/`structGet` on a null-valued key | false / false / throws | true / true / null |
+| a passed-null or **omitted** declared argument | `isDefined` false; omitted read throws | `isDefined` true; reads null |
+| a NULL query cell in a row (`for row in q`, `queryEach`, `row.col`) | `""` | null (a present key) |
+| `cfparam` over a variable that holds null | default applied | stays null |
+
+**Where it lives.** The VM owns the flag (`CfmlVirtualMachine::null_support`, a `bool`),
+seeded from `runtime.nullSupport`, overridden by `this.nullSupport` when the application
+is set up (`extract_app_config` step 3a), and carried in the thread seed. The pure
+builtins have no VM handle, so the flag is mirrored to a thread-local
+(`cfml_common::null_support`), republished wherever the VM's flag changes; only the
+cold, null-specific branch of `structKeyExists`, `isDefined`, `structFind`, `structGet`,
+`==`, arithmetic and `Query::row_at` reads it. The codegen is mode-independent (bytecode
+is cached per file, an application sets the mode): the null-assignment guard
+`JumpIfNotNull; Pop; UnsetPath; Jump(end); <store>` is unchanged, and in true mode the
+`UnsetPath` arm pushes the null back and steps over the `Jump`, so the **ordinary store
+op** (slot, closure env, scope routing) runs with a null value. Nothing is added to a
+variable read or a non-null store; false mode pays one `bool` test on the (cold)
+null-assignment arm and one on the omitted-parameter arm of a call.
+
+**Not done** (each differs from Lucee `true`, called out rather than guessed):
+`required` argument given an explicit null (still "not passed in": a positional null is
+indistinguishable from the named-argument rebinder's padding); `if (nullVar)` and
+`arrayLen(nullVar)` / `nullVar.y` messages (we return false / a different message);
+`structKeyExists(variables, k)` *inside a CFC* is false in Lucee for a null (we say true);
+`cfloop query` + `isNull(q.col)`; `cfthread` bodies run on a VM seeded with the flag, but
+a *plain* Rust thread that is not seeded reads the default; `this.enableNullSupport`.
+Known false-mode differences from Lucee that predate this work and were left alone:
+reading a null struct member returns null instead of throwing, and the `null` keyword
+works in both modes (Lucee throws `variable [NULL] doesn't exist` when off).
 
 ---
 
