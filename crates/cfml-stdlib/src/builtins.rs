@@ -2002,18 +2002,15 @@ fn fn_left(args: Vec<CfmlValue>) -> CfmlResult {
         return Err(CfmlError::runtime("Parameter 2 of function left which is now 0 must be a positive integer".to_string()));
     }
     
+    // A positive count never needs the total length: `char_offset` already
+    // clamps to the end of the string, so `left(big, 5)` is O(5), not O(len).
+    if count > 0 {
+        return Ok(CfmlValue::string(string[..char_offset(&string, count as usize)].to_string()));
+    }
     let char_count = string.chars().count();
-    let take = if count < 0 {
-        let abs_count = count.unsigned_abs() as usize;
-        if abs_count >= char_count {
-            char_count
-        } else {
-            char_count - abs_count
-        }
-    } else {
-        count.min(char_count as i64) as usize
-    };
-    
+    let abs_count = count.unsigned_abs() as usize;
+    let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
+
     Ok(CfmlValue::string(string[..char_offset(&string, take)].to_string()))
 }
 
@@ -2025,18 +2022,14 @@ fn fn_right(args: Vec<CfmlValue>) -> CfmlResult {
         return Err(CfmlError::runtime("Parameter 2 of function right which is now 0 must be a positive integer".to_string()));
     }
     
+    // Positive count: walk back from the end, no full-length count needed.
+    if count > 0 {
+        return Ok(CfmlValue::string(string[char_offset_from_end(&string, count as usize)..].to_string()));
+    }
     let char_count = string.chars().count();
-    let take = if count < 0 {
-        let abs_count = count.unsigned_abs() as usize;
-        if abs_count >= char_count {
-            char_count
-        } else {
-            char_count - abs_count
-        }
-    } else {
-        count.min(char_count as i64) as usize
-    };
-    
+    let abs_count = count.unsigned_abs() as usize;
+    let take = if abs_count >= char_count { char_count } else { char_count - abs_count };
+
     Ok(CfmlValue::string(string[char_offset_from_end(&string, take)..].to_string()))
 }
 
@@ -3627,20 +3620,26 @@ fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
         let sort_type = if args.len() > 1 { get_str(&args, 1).to_lowercase() } else { "text".to_string() };
         let sort_order = if args.len() > 2 { get_str(&args, 2).to_lowercase() } else { "asc".to_string() };
         // In-place sort on the shared handle (Lucee sorts the original array).
+        // Sort keys are computed ONCE per element (decorate-sort-undecorate).
+        // They used to be recomputed inside the comparator — a parse /
+        // lowercase / `as_string` allocation on every one of the ~n·log n
+        // comparisons. `sort_by` is stable and the keys order identically,
+        // so the result is unchanged.
         arr.with_write(|v| {
             match sort_type.as_str() {
                 "numeric" => {
-                    v.sort_by(|a, b| {
-                        let fa = a.as_string().parse::<f64>().unwrap_or(0.0);
-                        let fb = b.as_string().parse::<f64>().unwrap_or(0.0);
-                        fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    let mut keyed: Vec<(f64, CfmlValue)> = std::mem::take(v)
+                        .into_iter()
+                        .map(|x| (x.as_string().parse::<f64>().unwrap_or(0.0), x))
+                        .collect();
+                    keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    v.extend(keyed.into_iter().map(|(_, x)| x));
                 }
                 "textnocase" => {
-                    v.sort_by(|a, b| a.as_string().to_lowercase().cmp(&b.as_string().to_lowercase()));
+                    v.sort_by_cached_key(|x| x.as_string().to_lowercase());
                 }
                 _ => {
-                    v.sort_by(|a, b| a.as_string().cmp(&b.as_string()));
+                    v.sort_by_cached_key(|x| x.as_string());
                 }
             }
             if sort_order == "desc" {
