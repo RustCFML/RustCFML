@@ -24,6 +24,7 @@ pub mod mem_guard;
 pub mod nocase;
 pub mod logging;
 pub mod name;
+pub mod null_support;
 pub mod numeric;
 pub mod objcodec;
 pub mod perf_counters;
