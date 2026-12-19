@@ -38,4 +38,22 @@ t("json_bmp", function(){ for (var i = 1; i <= 100000; i++) serializeJSON(bmp); 
 t("wide_len", function(){ for (var i = 1; i <= n; i++) len(wide); });
 t("wide_mid", function(){ for (var i = 1; i <= n; i++) mid(wide, 50, 20); });
 t("wide_find", function(){ for (var i = 1; i <= 100000; i++) find("cd", wide, 100); });
+
+// --- Scenarios for a per-string encoding class (literals, concat, long strings) ---
+// Strings built only from literals and `&` (the class is known with no scan).
+t("built_from_literals_len", function(){ for (var i = 1; i <= n; i++) { var x = "alpha" & "-" & "beta" & i; len(x); } });
+t("built_from_literals_mid", function(){ for (var i = 1; i <= n; i++) { var x = "alpha" & "-" & "beta" & i; mid(x, 3, 4); } });
+// A fresh long string per call: `len` cannot reuse a per-string answer unless the
+// class travels with the value.
+t("fresh_long_len_ascii", function(){ for (var i = 1; i <= 3000; i++) len(asciiLong & i); });
+t("fresh_long_len_bmp", function(){ for (var i = 1; i <= 3000; i++) len(bmpLong & i); });
+// Scan loops over a long ASCII string: len() in the loop condition and mid(s,i,1).
+mid20k = left(asciiLong, 20000);
+t("scan_loop_len_mid_ascii", function(){
+  var c = 0;
+  for (var r = 1; r <= 3; r++) for (var i = 1; i <= len(mid20k); i++) { if (mid(mid20k, i, 1) == "q") c++; }
+});
+t("scan_loop_len_only_ascii", function(){ for (var r = 1; r <= 3; r++) for (var i = 1; i <= len(asciiLong); i++) { if (i > 20000) break; } });
+t("find_from_ascii_long", function(){ for (var i = 1; i <= 20000; i++) find("lazy", asciiLong, i * 5); });
+t("trim_lcase_chain", function(){ for (var i = 1; i <= n; i++) len(lCase(trim(ascii))); });
 </cfscript>
