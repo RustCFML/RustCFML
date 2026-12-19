@@ -59,7 +59,9 @@ expectedTrue = {
     "variables.x=null ske": "T",
     "null var eq 0": "F",
     "omitted arg isDefined(c)": "T",
-    "r=f() null isDefined": "T"
+    "r=f() null isDefined": "T",
+    "required arg null": "T",
+    "required arg missing": "THROW"
 };
 
 expectedFalse = {
@@ -107,7 +109,9 @@ expectedFalse = {
     "variables.x=null ske": "F",
     "null var eq 0": "THROW",
     "omitted arg isDefined(c)": "F",
-    "r=f() null isDefined": "F"
+    "r=f() null isDefined": "F",
+    "required arg null": "THROW",
+    "required arg missing": "THROW"
 };
 
 include "null_support/cases.cfm";
