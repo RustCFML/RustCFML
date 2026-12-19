@@ -118,7 +118,12 @@ pub(crate) fn op_concat(
             },
         };
         match &b {
-            CfmlValue::String(sb) => out.push_str(sb),
+            CfmlValue::String(sb) => {
+                let seam = out.len();
+                out.push_str(sb);
+                // `chr(55357) & chr(56832)` is one astral char in Java.
+                cfml_common::utf16::join_seam(&mut out, seam);
+            }
             CfmlValue::Int(i) => {
                 use std::fmt::Write;
                 let _ = write!(out, "{}", i);
