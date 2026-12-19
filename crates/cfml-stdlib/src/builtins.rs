@@ -6873,12 +6873,28 @@ fn fn_list_delete_at(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::string(format!("{}{}", &list[..from], &list[to..])))
 }
 
+/// Whether `listFind` / `listFindNoCase` / `listContains` / `listContainsNoCase`
+/// trim each item before comparing it with the needle.
+///
+/// Lucee does NOT (probed against Lucee 7.1.2): `listFind("a, B ,c", "B")` is 0 and
+/// `listFind("a, B ,c", " B ")` is 2, because the padding is part of the item. RustCFML
+/// used to trim; it now follows Lucee. This is the single place that decides it — set
+/// it to `true` to go back to trimming (the tests in
+/// `tests/stdlib/test_lucee_list_untrimmed.cfm` pin the Lucee behaviour
+/// and would need their padded expectations flipped).
+const LIST_ITEMS_TRIM: bool = false;
+
+#[inline]
+fn list_item(item: &str) -> &str {
+    if LIST_ITEMS_TRIM { item.trim() } else { item }
+}
+
 fn fn_list_find(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let value = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim() == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item) == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -6888,7 +6904,7 @@ fn fn_list_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let value = get_str(&args, 1).to_lowercase();
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim().to_lowercase() == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item).to_lowercase() == value { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -6898,7 +6914,7 @@ fn fn_list_contains(args: Vec<CfmlValue>) -> CfmlResult {
     let value = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim().contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item).contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
@@ -6908,7 +6924,7 @@ fn fn_list_contains_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let value = get_str(&args, 1).to_lowercase();
     let delimiter = get_delimiter(&args, 2);
     for (i, item) in cfml_list_split(&list, &delimiter).iter().enumerate() {
-        if item.trim().to_lowercase().contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
+        if list_item(item).to_lowercase().contains(&value) { return Ok(CfmlValue::Int((i + 1) as i64)); }
     }
     Ok(CfmlValue::Int(0))
 }
