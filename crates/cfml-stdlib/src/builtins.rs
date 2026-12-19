@@ -6818,15 +6818,17 @@ fn fn_list_delete_at(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::string(format!("{}{}", &list[..from], &list[to..])))
 }
 
-/// Whether `listFind` / `listFindNoCase` / `listContains` / `listContainsNoCase`
-/// trim each item before comparing it with the needle.
+/// Whether the list functions that compare, sort or re-emit a list's items
+/// (`listFind*`, `listContains*`, `listValueCount*`, `listSort`, `listQualify`) trim each
+/// item first.
 ///
 /// Lucee does NOT (probed against Lucee 7.1.2): `listFind("a, B ,c", "B")` is 0 and
-/// `listFind("a, B ,c", " B ")` is 2, because the padding is part of the item. RustCFML
+/// `listFind("a, B ,c", " B ")` is 2, `listSort("b, a ,c", "text")` is `" a ,b,c"` and
+/// `listQualify("a, B ", '"')` is `"a"," B "` — the padding is part of the item. RustCFML
 /// used to trim; it now follows Lucee. This is the single place that decides it — set
 /// it to `true` to go back to trimming (the tests in
-/// `tests/stdlib/test_lucee_list_untrimmed.cfm` pin the Lucee behaviour
-/// and would need their padded expectations flipped).
+/// `tests/stdlib/test_lucee_list_*untrimmed.cfm`
+/// pin the Lucee behaviour and would need their padded expectations flipped).
 const LIST_ITEMS_TRIM: bool = false;
 
 #[inline]
@@ -7014,7 +7016,7 @@ fn fn_list_value_count(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let value = get_str(&args, 1);
     let delimiter = get_delimiter(&args, 2);
-    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| s.trim() == value).count();
+    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| list_item(s) == value).count();
     Ok(CfmlValue::Int(count as i64))
 }
 
@@ -7022,7 +7024,7 @@ fn fn_list_value_count_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let value = get_str(&args, 1).to_lowercase();
     let delimiter = get_delimiter(&args, 2);
-    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| s.trim().to_lowercase() == value).count();
+    let count = cfml_list_split(&list, &delimiter).iter().filter(|s| list_item(s).to_lowercase() == value).count();
     Ok(CfmlValue::Int(count as i64))
 }
 

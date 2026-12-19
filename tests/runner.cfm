@@ -331,6 +331,8 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_json_query_roundtrip.cfm" />
 <cf_runtest file="stdlib/test_arraysort_callback_reverse.cfm" />
 <cf_runtest file="stdlib/test_lucee_list_untrimmed.cfm" />
+<cf_runtest file="stdlib/test_lucee_list_valuecount_untrimmed.cfm" />
+<cf_runtest file="stdlib/test_lucee_structfindvalue_paths.cfm" />
 <cf_runtest file="stdlib/test_file_io.cfm" />
 <cf_runtest file="stdlib/test_gettempfile.cfm" />
 <cf_runtest file="security/test_allocation_caps.cfm" rustcfmlOnly="true" why="Lucee has no per-call cap; it relies on the JVM heap limit" />
