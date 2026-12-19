@@ -6013,7 +6013,14 @@ fn fn_cfparam_validate(args: Vec<CfmlValue>) -> CfmlResult {
 fn fn_to_string(args: Vec<CfmlValue>) -> CfmlResult {
     match args.first() {
         Some(CfmlValue::Binary(bytes)) => {
-            Ok(CfmlValue::string(String::from_utf8_lossy(bytes).to_string()))
+            // `toString(binary, charset)` is a plain decode in that charset (it
+            // used to ignore the argument and always read UTF-8). No BOM strip.
+            let name = get_str(&args, 1);
+            if name.trim().is_empty() {
+                return Ok(CfmlValue::string(String::from_utf8_lossy(bytes).to_string()));
+            }
+            let cs = charset_name_arg(&args, 1, "toString")?;
+            Ok(CfmlValue::string(cfml_common::charset::decode_plain(bytes, cs)))
         }
         // Lucee parity: `toString()` of a complex value throws
         // `Can't cast Complex Object Type [Struct] to String` (type `expression`)
@@ -10116,9 +10123,10 @@ fn fn_charset_encode(args: Vec<CfmlValue>) -> CfmlResult {
         Some(other) => other.as_string().into_bytes(),
         None => Vec::new(),
     };
-    // The encoding used to be ignored, so bytes were always read as UTF-8.
+    // A plain decode — no BOM sniffing (that is the file-reading rule): a leading
+    // EF BB BF stays as U+FEFF, as in Lucee.
     let cs = charset_name_arg(&args, 1, "charsetEncode")?;
-    Ok(CfmlValue::string(cfml_common::charset::decode(&bytes, cs)))
+    Ok(CfmlValue::string(cfml_common::charset::decode_plain(&bytes, cs)))
 }
 
 fn fn_encode_for_html_attribute(args: Vec<CfmlValue>) -> CfmlResult {

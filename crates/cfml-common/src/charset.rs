@@ -151,6 +151,29 @@ pub fn decode_vec(mut bytes: Vec<u8>, cs: Charset) -> String {
     decode(&bytes, cs)
 }
 
+/// Decode bytes the way a plain Java `new String(bytes, charset)` does — the
+/// behaviour of `charsetEncode` and `toString(binary, charset)`. Unlike
+/// [`decode`] (the *file reading* rule) there is no BOM sniff, so the bytes the
+/// caller hands over survive untouched: a leading `EF BB BF` is the character
+/// U+FEFF, and `charsetEncode( charsetDecode( s, cs ), cs )` is `s` even when
+/// `s` starts with U+FEFF. Probed against Lucee 7.1.2: the one exception is the
+/// unmarked `UTF-16`, which (as Java's decoder does) consumes a leading
+/// `FE FF`/`FF FE` mark to choose the byte order, and is big-endian without one.
+pub fn decode_plain(bytes: &[u8], cs: Charset) -> String {
+    match cs {
+        Charset::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+        Charset::Utf16Be => decode_utf16(bytes, true),
+        Charset::Utf16Le => decode_utf16(bytes, false),
+        Charset::Utf16Bom => match bytes {
+            [0xFE, 0xFF, rest @ ..] => decode_utf16(rest, true),
+            [0xFF, 0xFE, rest @ ..] => decode_utf16(rest, false),
+            _ => decode_utf16(bytes, true),
+        },
+        // Single-byte encodings never sniffed anyway.
+        _ => decode(bytes, cs),
+    }
+}
+
 pub fn decode(bytes: &[u8], cs: Charset) -> String {
     match cs {
         Charset::Latin1 => bytes.iter().map(|&b| b as char).collect(),
@@ -380,6 +403,19 @@ fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `decode_plain` keeps a BOM as U+FEFF (only the unmarked UTF-16 consumes one).
+    #[test]
+    fn decode_plain_keeps_bom() {
+        assert_eq!(decode_plain(b"\xEF\xBB\xBFabc", Charset::Utf8), "\u{FEFF}abc");
+        assert_eq!(decode_plain(b"\xFF\xFEa\0", Charset::Utf16Le), "\u{FEFF}a");
+        assert_eq!(decode_plain(b"\xFE\xFF\0a", Charset::Utf16Be), "\u{FEFF}a");
+        assert_eq!(decode_plain(b"\xFE\xFF\0a", Charset::Utf16Bom), "a");
+        assert_eq!(decode_plain(b"\xFF\xFEa\0", Charset::Utf16Bom), "a");
+        assert_eq!(decode_plain(b"\0a", Charset::Utf16Bom), "a");
+        // and the file rule is unchanged
+        assert_eq!(decode(b"\xEF\xBB\xBFabc", Charset::Utf8), "abc");
+    }
 
     /// A `StreamDecoder` fed one byte at a time must produce exactly what
     /// `decode` produces from the whole slice — that equivalence is the only
