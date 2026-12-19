@@ -265,11 +265,11 @@ unsafe fn make(raw: *mut Ctx, v: CfmlValue) -> ValueHandle {
 /// Every borrowed `StrRef` the host returns must point at something the slab
 /// keeps alive for the rest of the call — a pointer into a struct's key map or
 /// a query's column list would be a read of shared state with no lock held.
-/// The `Arc<CfmStr>` buffer does not move when the slab's `Vec` grows, so the
+/// The `CfmString` buffer does not move when the slab's `Vec` grows, so the
 /// pointer stays valid even as the module keeps creating values.
 unsafe fn intern(raw: *mut Ctx, s: String) -> Option<StrRef> {
     let state = state_of(raw)?;
-    let arc = Arc::new(cfml_common::cfmstr::CfmStr::new(s));
+    let arc = cfml_common::cfmstr::CfmString::new(s);
     let r = StrRef { ptr: arc.as_ptr(), len: arc.len() };
     state.slab.push(CfmlValue::String(arc));
     Some(r)

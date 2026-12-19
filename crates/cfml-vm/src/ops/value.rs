@@ -51,10 +51,10 @@ pub(crate) fn op_double(stack: &mut Vec<CfmlValue>, d: f64) {
 }
 
 #[inline(always)]
-pub(crate) fn op_string(stack: &mut Vec<CfmlValue>, s: &std::sync::Arc<cfml_common::cfmstr::CfmStr>) {
+pub(crate) fn op_string(stack: &mut Vec<CfmlValue>, s: &cfml_common::cfmstr::CfmString) {
     // The literal is shared with the compiled function: a refcount bump, not a
     // fresh allocation and copy per execution (it was `Arc::new(s.to_string())`).
-    stack.push(CfmlValue::String(std::sync::Arc::clone(s)))
+    stack.push(CfmlValue::String(s.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -316,9 +316,9 @@ pub(crate) fn op_build_struct(stack: &mut Vec<CfmlValue>, count: usize) {
         // A `String` key still owned by the constant pool is interned from a
         // borrow (one allocation); copying it to a `String` first cost two.
         match key {
-            CfmlValue::String(arc) => match std::sync::Arc::try_unwrap(arc) {
+            CfmlValue::String(arc) => match arc.try_unwrap() {
                 Ok(owned) => {
-                    map.insert(owned.into_string(), value);
+                    map.insert(owned, value);
                 }
                 Err(shared) => {
                     map.insert(shared.as_str(), value);

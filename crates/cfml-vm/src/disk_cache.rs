@@ -113,7 +113,7 @@ impl From<&cfml_common::dynamic::CfmlValue> for SerializableCfmlValue {
             CfmlValue::Bool(b) => SerializableCfmlValue::Bool(*b),
             CfmlValue::Int(n) => SerializableCfmlValue::Int(*n),
             CfmlValue::Double(f) => SerializableCfmlValue::Double(*f),
-            CfmlValue::String(s) => SerializableCfmlValue::String(s.text().clone()),
+            CfmlValue::String(s) => SerializableCfmlValue::String((**s).clone()),
             _ => SerializableCfmlValue::Other,
         }
     }

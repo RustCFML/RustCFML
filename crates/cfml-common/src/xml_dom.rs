@@ -23,7 +23,7 @@
 use crate::dynamic::{CfmlStruct, CfmlValue, StructInner};
 use parking_lot::RwLock as PlRwLock;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{LazyLock, Mutex, Weak};
 
 /// The kind of a non-element child node, from its `xmlType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,12 +44,12 @@ pub enum XmlChild {
     Leaf {
         node: CfmlStruct,
         kind: LeafKind,
-        value: Arc<crate::cfmstr::CfmStr>,
-        target: Option<Arc<crate::cfmstr::CfmStr>>,
+        value: crate::cfmstr::CfmString,
+        target: Option<crate::cfmstr::CfmString>,
     },
     /// The element's `xmlText`, when it no longer matches the text nodes
     /// recorded in `xmlNodes` (CFML code assigned it) or there is no record.
-    Text(Arc<crate::cfmstr::CfmStr>),
+    Text(crate::cfmstr::CfmString),
 }
 
 /// The `xmlType` values `xmlParse` gives the non-element nodes.
@@ -58,16 +58,16 @@ pub const CDATA_SECTION: &str = "CDATA_SECTION";
 pub const COMMENT: &str = "COMMENT";
 pub const PROCESSING_INSTRUCTION: &str = "PROCESSING_INSTRUCTION";
 
-fn string_arc(v: &CfmlValue) -> Arc<crate::cfmstr::CfmStr> {
+fn string_arc(v: &CfmlValue) -> crate::cfmstr::CfmString {
     match v {
         CfmlValue::String(s) => s.clone(),
-        other => Arc::new(other.as_string().into()),
+        other => other.as_string().into(),
     }
 }
 
 /// Read a recorded node under one lock: `None` for an element (or anything
 /// that is not a leaf node).
-fn read_leaf(node: &CfmlStruct) -> Option<(LeafKind, Arc<crate::cfmstr::CfmStr>, Option<Arc<crate::cfmstr::CfmStr>>)> {
+fn read_leaf(node: &CfmlStruct) -> Option<(LeafKind, crate::cfmstr::CfmString, Option<crate::cfmstr::CfmString>)> {
     node.with_read(|m| {
         let kind = match m.get("xmlType") {
             Some(CfmlValue::String(t)) => {
@@ -137,7 +137,7 @@ pub fn ordered_children(node: &CfmlStruct) -> Vec<XmlChild> {
             structs_of(m.get("xmlChildren"))
         };
         let text = if is_document {
-            Arc::new(Default::default())
+            Default::default()
         } else {
             m.get("xmlText").map(string_arc).unwrap_or_default()
         };

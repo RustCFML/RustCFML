@@ -1071,7 +1071,7 @@ pub enum BytecodeOp {
     /// A string literal. Carries a [`CfmStr`] whose encoding class is
     /// computed once at compile time, so every execution that pushes the
     /// shared literal already knows it is ASCII (or BMP, or wide).
-    String(std::sync::Arc<cfml_common::cfmstr::CfmStr>),
+    String(cfml_common::cfmstr::CfmString),
 
     // Variables
     LoadLocal(Name),
@@ -1604,7 +1604,7 @@ impl BytecodeOp {
     /// A string-literal op, its encoding class scanned once here.
     #[inline]
     pub fn str(s: impl Into<String>) -> Self {
-        BytecodeOp::String(std::sync::Arc::new(cfml_common::cfmstr::CfmStr::scanned(s.into())))
+        BytecodeOp::String(cfml_common::cfmstr::CfmString::scanned(s.into()))
     }
 
     /// Heap carried by this op's OPERANDS, for memory reporting only.
@@ -1630,7 +1630,7 @@ impl BytecodeOp {
         match self {
             BytecodeOp::String(a) => once(
                 seen,
-                std::sync::Arc::as_ptr(a) as *const () as usize,
+                a.identity_ptr() as *const () as usize,
                 40 + a.len() as u64,
             ),
             BytecodeOp::UnsetPath(a) | BytecodeOp::Include(a) => once(
@@ -7359,7 +7359,7 @@ fn plain_variable_path_expr(text: &str, location: &cfml_common::position::Source
 fn pool_operand_strings(program: &mut BytecodeProgram) {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type LitPool = HashMap<String, std::sync::Arc<cfml_common::cfmstr::CfmStr>>;
+    type LitPool = HashMap<String, cfml_common::cfmstr::CfmString>;
     static POOL: OnceLock<Option<Mutex<(HashMap<String, std::sync::Arc<String>>, LitPool)>>> =
         OnceLock::new();
     static CAP: OnceLock<usize> = OnceLock::new();
@@ -7384,14 +7384,14 @@ fn pool_operand_strings(program: &mut BytecodeProgram) {
             pool.insert((**a).clone(), a.clone());
         }
     };
-    let mut dedupe_lit = |a: &mut std::sync::Arc<cfml_common::cfmstr::CfmStr>| {
+    let mut dedupe_lit = |a: &mut cfml_common::cfmstr::CfmString| {
         if a.len() > 96 {
             return;
         }
         if let Some(shared) = lit_pool.get(a.as_str()) {
             *a = shared.clone();
         } else if lit_pool.len() < cap {
-            lit_pool.insert(a.text().clone(), a.clone());
+            lit_pool.insert((**a).clone(), a.clone());
         }
     };
     for func in &mut program.functions {

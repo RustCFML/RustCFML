@@ -113,8 +113,8 @@ pub(crate) fn op_concat(
             _ => Enc::Unknown,
         };
         let mut out: String = match a {
-            CfmlValue::String(arc) => match std::sync::Arc::try_unwrap(arc) {
-                Ok(s) => s.into_string(),
+            CfmlValue::String(arc) => match arc.try_unwrap() {
+                Ok(s) => s,
                 Err(arc) => {
                     let mut s = String::with_capacity(arc.len() + 16);
                     s.push_str(&arc);

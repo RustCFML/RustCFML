@@ -2679,7 +2679,7 @@ pub fn handle_java_stringbuilder(
                 // sharing it costs one copy, then appends are cheap again.
                 let mut buf = match shim.insert("__buffer", CfmlValue::Null) {
                     Some(CfmlValue::String(arc)) => {
-                        std::sync::Arc::try_unwrap(arc).map(|c| c.into_string()).unwrap_or_else(|a| a.text().clone())
+                        arc.into_string()
                     }
                     Some(CfmlValue::Null) | None => String::new(),
                     Some(other) => other.as_string(),

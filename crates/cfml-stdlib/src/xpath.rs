@@ -29,7 +29,7 @@ use cfml_common::xml_dom::{self, LeafKind, XmlChild};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+
 
 // ---------------------------------------------------------------------------
 // Public entry
@@ -380,8 +380,8 @@ impl Dom {
         &mut self,
         node: CfmlStruct,
         kind: LeafKind,
-        value: Arc<cfml_common::cfmstr::CfmStr>,
-        target: Option<Arc<cfml_common::cfmstr::CfmStr>>,
+        value: cfml_common::cfmstr::CfmString,
+        target: Option<cfml_common::cfmstr::CfmString>,
         parent: usize,
     ) -> usize {
         let kind = match kind {
@@ -424,7 +424,7 @@ impl Dom {
 
     /// A text node for an element's `xmlText` when there is no parsed record
     /// of its text nodes, shaped as `xmlParse` records one.
-    fn build_text(&mut self, text: Arc<cfml_common::cfmstr::CfmStr>, parent: usize) -> usize {
+    fn build_text(&mut self, text: cfml_common::cfmstr::CfmString, parent: usize) -> usize {
         let text = text.to_string();
         let mut tmap = ValueMap::default();
         tmap.insert(

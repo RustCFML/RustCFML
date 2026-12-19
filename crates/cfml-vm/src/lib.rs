@@ -1871,8 +1871,8 @@ pub struct ClassRecord {
     program: BytecodeProgram,
     main_idx: usize,
     cfc_func: Arc<BytecodeFunction>,
-    parent_name: Option<Arc<cfml_common::cfmstr::CfmStr>>,
-    template_name: Option<Arc<cfml_common::cfmstr::CfmStr>>,
+    parent_name: Option<cfml_common::cfmstr::CfmString>,
+    template_name: Option<cfml_common::cfmstr::CfmString>,
     /// Only for a qualified (dotted/slashed) class path: an UNQUALIFIED name
     /// is package-qualified from the constructing `this`, which is per call.
     dotted_name: Option<String>,
@@ -4402,7 +4402,7 @@ custom_tag={} app_cfc_path={} app_cfconfig={} named_locks={} names_interned={}",
         fn walk(v: &CfmlValue, seen: &mut std::collections::HashSet<usize>, acc: &mut Acc) {
             match v {
                 CfmlValue::String(st) => {
-                    let p = std::sync::Arc::as_ptr(st) as *const () as usize;
+                    let p = st.identity_ptr() as *const () as usize;
                     if seen.insert(p) { acc.str_b += 24 + st.len(); }
                 }
                 CfmlValue::Struct(st) => {
@@ -5708,7 +5708,7 @@ fn include_changed_value(seeded: &CfmlValue, after: &CfmlValue) -> bool {
         (CfmlValue::Struct(_), _) | (CfmlValue::Array(_), _) | (CfmlValue::Query(_), _) => {
             !same_reference(seeded, after)
         }
-        (CfmlValue::String(a), CfmlValue::String(b)) => !Arc::ptr_eq(a, b) && a != b,
+        (CfmlValue::String(a), CfmlValue::String(b)) => !a.ptr_eq(b) && a != b,
         (CfmlValue::Int(a), CfmlValue::Int(b)) => a != b,
         (CfmlValue::Double(a), CfmlValue::Double(b)) => a.to_bits() != b.to_bits(),
         (CfmlValue::Bool(a), CfmlValue::Bool(b)) => a != b,
@@ -15741,7 +15741,7 @@ impl CfmlVirtualMachine {
                         // The name as written, for the instance's call name (a
                         // refcount bump of the operand, not a copy).
                         #[allow(unused_variables)]
-                        let call_name: Option<Arc<cfml_common::cfmstr::CfmStr>> = match &class_ref {
+                        let call_name: Option<cfml_common::cfmstr::CfmString> = match &class_ref {
                             CfmlValue::String(s) => Some(s.clone()),
                             _ => None,
                         };
@@ -15766,7 +15766,7 @@ impl CfmlVirtualMachine {
                         } else {
                             let class_name = match &class_ref {
                                 CfmlValue::Function(f) => f.name.clone(),
-                                CfmlValue::String(s) => s.text().clone(),
+                                CfmlValue::String(s) => (**s).clone(),
                                 _ => class_ref.as_string(),
                             };
                             match self.resolve_component_template(&class_name, &locals) {
@@ -38648,18 +38648,18 @@ impl CfmlVirtualMachine {
             CfmlValue::Struct(s) => s.clone(),
             _ => return marker,
         };
-        // Both marker strings are held as the values' own `Arc<cfml_common::cfmstr::CfmStr>`s —
+        // Both marker strings are held as the values' own `cfml_common::cfmstr::CfmString`s —
         // copying them out cost two allocations per construction (GH #425).
-        let arc_string = |v: &CfmlValue| -> Arc<cfml_common::cfmstr::CfmStr> {
+        let arc_string = |v: &CfmlValue| -> cfml_common::cfmstr::CfmString {
             match v {
                 CfmlValue::String(a) => a.clone(),
-                other => Arc::new(other.as_string().into()),
+                other => other.as_string().into(),
             }
         };
         // ONE read lock for the backing test and the three marker probes; they
         // took five separate locks on every construction (GH #425).
         use cfml_common::key::well_known as wk;
-        let probed: Option<(Arc<cfml_common::cfmstr::CfmStr>, Option<u64>, Arc<cfml_common::cfmstr::CfmStr>)> = s.with_map(|m| {
+        let probed: Option<(cfml_common::cfmstr::CfmString, Option<u64>, cfml_common::cfmstr::CfmString)> = s.with_map(|m| {
             let is_backing = m.contains_key(&*wk::VARIABLES)
                 && (m.contains_key(&*wk::THIS) || m.contains_key(&*wk::NAME_MARKER));
             if !is_backing {
@@ -38724,7 +38724,7 @@ impl CfmlVirtualMachine {
                 if self.component_blueprints.contains_key(source_file.as_str()) {
                     format!("{}\u{0}{}", source_file, bp_name)
                 } else {
-                    source_file.text().clone()
+                    (*source_file).clone()
                 }
             };
             if let Some(bp) = bare_hit {
@@ -38740,7 +38740,7 @@ impl CfmlVirtualMachine {
                 let bp = build_bp(self, &s, &source_file);
                 let k = cache_key();
                 self.component_blueprints.insert(k, bp.clone());
-                let (n, published) = (bp_name.text().clone(), bp.clone());
+                let (n, published) = ((*bp_name).clone(), bp.clone());
                 self.publish_class_cache(&source_file, move |e| {
                     if !e.blueprints.iter().any(|(k, _)| *k == n) {
                         e.blueprints.push((n, published));
@@ -39622,9 +39622,9 @@ impl CfmlVirtualMachine {
         // Cache key: the CFC's physical source file (stable per class, like
         // `static_stores`). Without one (rare hand-built struct) leave methods
         // inline — correctness over the memory win.
-        // Held as the value's own `Arc<cfml_common::cfmstr::CfmStr>`; the `String` copy this used to
+        // Held as the value's own `cfml_common::cfmstr::CfmString`; the `String` copy this used to
         // make served only as a lookup key (GH #425).
-        let src: Arc<cfml_common::cfmstr::CfmStr> = match s.get("__source_file") {
+        let src: cfml_common::cfmstr::CfmString = match s.get("__source_file") {
             Some(CfmlValue::String(p)) if !p.is_empty() => p,
             _ => return,
         };
@@ -39650,7 +39650,7 @@ impl CfmlVirtualMachine {
                         .unwrap_or_default(),
                 );
                 let pair = (this_table.clone(), vars_table.clone());
-                self.class_method_tables.insert(src.text().clone(), pair.clone());
+                self.class_method_tables.insert((*src).clone(), pair.clone());
                 let published = pair.clone();
                 self.publish_class_cache(&src, move |e| e.method_tables = Some(published));
                 pair
@@ -40735,10 +40735,10 @@ impl CfmlVirtualMachine {
             // emits `String("__name"); String(<that name>)` first). The finalize
             // takes the template out of globals by THIS key, so it never has to
             // scan page globals for it.
-            // Both are refcount bumps of the constant-pool `Arc<cfml_common::cfmstr::CfmStr>`; copying
+            // Both are refcount bumps of the constant-pool `cfml_common::cfmstr::CfmString`; copying
             // them out cost an allocation each per construction (GH #425).
-            let mut parent_name: Option<Arc<cfml_common::cfmstr::CfmStr>> = None;
-            let mut template_name: Option<Arc<cfml_common::cfmstr::CfmStr>> = None;
+            let mut parent_name: Option<cfml_common::cfmstr::CfmString> = None;
+            let mut template_name: Option<cfml_common::cfmstr::CfmString> = None;
             if let Some(r) = &record {
                 parent_name = r.parent_name.clone();
                 template_name = r.template_name.clone();
@@ -40746,8 +40746,8 @@ impl CfmlVirtualMachine {
                 for w in cfc_func.instructions.windows(2) {
                     if let [BytecodeOp::String(s1), BytecodeOp::String(s2)] = w {
                         match s1.as_str() {
-                            "__extends" if parent_name.is_none() => parent_name = Some(Arc::clone(s2)),
-                            "__name" if template_name.is_none() => template_name = Some(Arc::clone(s2)),
+                            "__extends" if parent_name.is_none() => parent_name = Some(s2.clone()),
+                            "__name" if template_name.is_none() => template_name = Some(s2.clone()),
                             _ => {}
                         }
                         if parent_name.is_some() && template_name.is_some() {
@@ -41376,7 +41376,7 @@ impl CfmlVirtualMachine {
             // `new X()` — no constructor run, shared `this` state (Lucee runs it
             // every time). Remember what the candidate keys held so the finalize
             // can TAKE the template out and put any prior value back.
-            let template_name_arc: Option<Arc<cfml_common::cfmstr::CfmStr>> = template_name.clone();
+            let template_name_arc: Option<cfml_common::cfmstr::CfmString> = template_name.clone();
             let template_name: &str = template_name.as_ref().map(|s| s.as_str()).unwrap_or("Anonymous");
             let prev_class_global: Option<CfmlValue> = self.globals.get(template_name).cloned();
             _ct.lap(7);
@@ -41471,11 +41471,11 @@ impl CfmlVirtualMachine {
             // is captured with the other body locals below; it must not become a
             // `variables.<ClassName>` self-reference on the instance (Lucee has
             // no such key — and it made every instance a reference cycle).
-            let baked_local_name: Option<Arc<cfml_common::cfmstr::CfmStr>> = match &result {
+            let baked_local_name: Option<cfml_common::cfmstr::CfmString> = match &result {
                 Some(CfmlValue::Struct(s)) => s.get("__name").map(|v| match v {
                     // Refcount bump, not a copy (GH #425).
                     CfmlValue::String(a) => a,
-                    other => Arc::new(other.as_string().into()),
+                    other => other.as_string().into(),
                 }),
                 _ => None,
             };
@@ -42110,7 +42110,7 @@ impl CfmlVirtualMachine {
                     meta.insert("extends".to_string(), CfmlValue::strukt(e));
                 } else {
                     let parent_src = match snap.get("__source_file") {
-                        Some(CfmlValue::String(s)) => Some(s.text().clone()),
+                        Some(CfmlValue::String(s)) => Some((**s).clone()),
                         _ => None,
                     };
                     match self_.build_inheritance_metadata_memo(
@@ -42297,7 +42297,7 @@ impl CfmlVirtualMachine {
         meta.insert("fullname".to_string(), CfmlValue::string(name));
         meta.insert("type".to_string(), CfmlValue::string("interface".to_string()));
         if let Some(CfmlValue::String(src)) = iface_struct.get("__source_file") {
-            meta.insert("path".to_string(), CfmlValue::string(src.text().clone()));
+            meta.insert("path".to_string(), CfmlValue::string((**src).clone()));
         }
 
         // functions: the interface's declared signatures (already built in the
@@ -45659,7 +45659,7 @@ impl CfmlVirtualMachine {
         let parent_name: Option<String> =
             cfc_func.instructions.windows(2).find_map(|w| match w {
                 [BytecodeOp::String(s1), BytecodeOp::String(s2)] if s1.as_str() == "__extends" => {
-                    Some(s2.text().clone())
+                    Some((**s2).clone())
                 }
                 _ => None,
             });

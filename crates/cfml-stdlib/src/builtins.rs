@@ -15,7 +15,7 @@
 //! - System functions
 
 use cfml_common::dynamic::{build_implements_meta, CfmlAccess, CfmlClosureBody, CfmlFunction, CfmlQuery, CfmlQueryData, CfmlStruct, CfmlValue, ValueMap};
-use cfml_common::cfmstr::{CfmStr, Enc};
+use cfml_common::cfmstr::{CfmStr, CfmString, Enc};
 use cfml_common::vm::{CfmlError, CfmlErrorType, CfmlResult};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1638,7 +1638,7 @@ fn sub_value(text: String, parent: Enc) -> CfmlValue {
 /// Argument `idx` as a string handle together with its (cached) class; the
 /// handle is the caller's own `Arc` when it already is a string.
 #[inline]
-fn arc_str_enc(args: &[CfmlValue], idx: usize) -> (Arc<CfmStr>, Enc) {
+fn arc_str_enc(args: &[CfmlValue], idx: usize) -> (CfmString, Enc) {
     let a = arc_str_arg(args, idx);
     let e = a.enc();
     (a, e)
@@ -1818,11 +1818,11 @@ fn byte_to_char_index(s: &str, byte_idx: usize) -> usize {
 
 /// Argument `idx` as a shared string handle: the caller's own `Arc` when it is
 /// already a string (no copy), otherwise its string coercion.
-fn arc_str_arg(args: &[CfmlValue], idx: usize) -> Arc<CfmStr> {
+fn arc_str_arg(args: &[CfmlValue], idx: usize) -> CfmString {
     match args.get(idx) {
         Some(CfmlValue::String(a)) => a.clone(),
-        Some(v) => Arc::new(CfmStr::new(v.as_string())),
-        None => Arc::new(CfmStr::default()),
+        Some(v) => v.as_string().into(),
+        None => CfmString::default(),
     }
 }
 
@@ -1866,7 +1866,7 @@ const CHAR_INDEX_MEMO_MIN_LEN: usize = 256;
 ///
 /// ASCII is answered from the string's cached class with no walk at all; the
 /// memo only serves long non-ASCII strings (a char-index cursor).
-fn char_to_byte_memo(s: &Arc<CfmStr>, char_idx: usize) -> Option<usize> {
+fn char_to_byte_memo(s: &CfmString, char_idx: usize) -> Option<usize> {
     let text: &str = s.as_str();
     if s.enc() == Enc::Ascii {
         return if char_idx <= text.len() { Some(char_idx) } else { None };
@@ -1883,9 +1883,9 @@ fn char_to_byte_memo(s: &Arc<CfmStr>, char_idx: usize) -> Option<usize> {
     }
     CHAR_INDEX_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        let hit = matches!(&*memo, Some(m) if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)));
+        let hit = matches!(&*memo, Some(m) if std::ptr::eq(m.string.as_ptr(), s.identity_ptr()));
         if !hit {
-            *memo = Some(CharIndexMemo { string: Arc::downgrade(s), char_idx: 0, byte_off: 0 });
+            *memo = Some(CharIndexMemo { string: s.downgrade(), char_idx: 0, byte_off: 0 });
         }
         let m = memo.as_mut().expect("memo set above");
         // Walk forward from the memoised position when the target is at or
@@ -1912,7 +1912,7 @@ fn char_to_byte_memo(s: &Arc<CfmStr>, char_idx: usize) -> Option<usize> {
 /// Whether `s` holds a 4-byte char, so positions are UTF-16 code units rather
 /// than chars. Read from the string's cached class (one scan per string, ever).
 #[inline]
-fn is_wide_arc(s: &Arc<CfmStr>) -> bool {
+fn is_wide_arc(s: &CfmString) -> bool {
     s.enc() == Enc::Wide
 }
 
@@ -1931,7 +1931,7 @@ fn wide_mid(s: &str, start: usize, len: Option<usize>) -> String {
 
 /// Character index of byte offset `byte_off` in `s`, given a known
 /// (character, byte) position at or before it. Records the result in the memo.
-fn byte_to_char_memo(s: &Arc<CfmStr>, from_char: usize, from_byte: usize, byte_off: usize) -> usize {
+fn byte_to_char_memo(s: &CfmString, from_char: usize, from_byte: usize, byte_off: usize) -> usize {
     let text: &str = s.as_str();
     if s.enc() == Enc::Ascii {
         return from_char + (byte_off - from_byte);
@@ -1940,7 +1940,7 @@ fn byte_to_char_memo(s: &Arc<CfmStr>, from_char: usize, from_byte: usize, byte_o
     if text.len() >= CHAR_INDEX_MEMO_MIN_LEN {
         CHAR_INDEX_MEMO.with(|memo| {
             if let Some(m) = memo.borrow_mut().as_mut() {
-                if std::ptr::eq(m.string.as_ptr(), Arc::as_ptr(s)) {
+                if std::ptr::eq(m.string.as_ptr(), s.identity_ptr()) {
                     m.char_idx = ci;
                     m.byte_off = byte_off;
                 }
@@ -1955,7 +1955,7 @@ fn byte_to_char_memo(s: &Arc<CfmStr>, from_char: usize, from_byte: usize, byte_o
 /// all character-based (Len/Mid/Left/Right are already char-based here), so
 /// Find must be too — a byte-based position desynced with Mid on any non-ASCII
 /// string (GitHub #248).
-fn find_substr_char(haystack: &Arc<CfmStr>, needle: &str, start_char: usize) -> i64 {
+fn find_substr_char(haystack: &CfmString, needle: &str, start_char: usize) -> i64 {
     if is_wide_arc(haystack) || cfml_common::utf16::has_wide(needle) {
         return wide_find(haystack, needle, start_char, false);
     }
@@ -2024,7 +2024,7 @@ fn fn_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
             if string.enc() != Enc::Ascii {
                 // Unicode case folding can match a non-ASCII haystack char to
                 // an ASCII needle (the Kelvin sign); keep the general path.
-                let string = Arc::new(CfmStr::new(string.to_lowercase()));
+                let string = CfmString::new(string.to_lowercase());
                 return Ok(CfmlValue::Int(find_substr_char(&string, &substring.to_lowercase(), start)));
             }
             let hay = &string.as_bytes()[byte_start..];
@@ -2041,7 +2041,7 @@ fn fn_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
             }));
         }
         let substring = substring.to_lowercase();
-        let string = Arc::new(CfmStr::new(string.to_lowercase()));
+        let string = CfmString::new(string.to_lowercase());
         Ok(CfmlValue::Int(find_substr_char(&string, &substring, start)))
     } else {
         Ok(CfmlValue::Int(0))
@@ -2672,7 +2672,7 @@ fn fn_to_base64(args: Vec<CfmlValue>) -> CfmlResult {
 
 fn fn_to_binary(args: Vec<CfmlValue>) -> CfmlResult {
     // Borrow the base64 text rather than `get_str`-ing it: `as_string()` clones
-    // the whole `Arc<CfmStr>`, which on ColdBox's DiskStore meant copying a
+    // the whole `CfmString`, which on ColdBox's DiskStore meant copying a
     // ~26KB cached page purely to read it once.
     let bytes = match args.first() {
         Some(CfmlValue::String(s)) => base64_decode_bytes(s.as_str()),
@@ -11446,7 +11446,7 @@ fn fn_cfhttp(args: Vec<CfmlValue>) -> CfmlResult {
 
     // Parse arguments: either a URL string or an options struct
     let (mut url, method, headers, body, timeout_secs, throw_on_error, follow_redirects, encode_url, port, proxy_server, proxy_port, get_as_binary) = match &arg {
-        CfmlValue::String(url) => (url.text().clone(), "GET".to_string(), HashMap::<String, String>::new(), None::<Vec<u8>>, 30u64, false, true, true, None::<u16>, None::<String>, None::<u16>, false),
+        CfmlValue::String(url) => ((**url).clone(), "GET".to_string(), HashMap::<String, String>::new(), None::<Vec<u8>>, 30u64, false, true, true, None::<u16>, None::<String>, None::<u16>, false),
         CfmlValue::Struct(opts) => {
             let mut url = opts.data_get("url").map(|v| v.as_string())
                 .unwrap_or_default();
@@ -15746,7 +15746,7 @@ fn cfml_to_sqlite(val: &CfmlValue) -> rusqlite::types::Value {
         CfmlValue::Bool(b) => SqlValue::Integer(if *b { 1 } else { 0 }),
         CfmlValue::Int(i) => SqlValue::Integer(*i),
         CfmlValue::Double(d) => SqlValue::Real(*d),
-        CfmlValue::String(s) => SqlValue::Text(s.text().clone()),
+        CfmlValue::String(s) => SqlValue::Text((**s).clone()),
         CfmlValue::Binary(b) => SqlValue::Blob(b.to_vec()),
         // SQLite has no date type: store the plain text form, not `{ts '…'}`.
         CfmlValue::DateTime(d) => SqlValue::Text(d.to_db_text()),
@@ -16834,7 +16834,7 @@ fn cfml_to_pg_param(val: &CfmlValue) -> PgParam {
         CfmlValue::Bool(b) => PgParam::Bool(*b),
         CfmlValue::Int(i) => PgParam::Int(*i),
         CfmlValue::Double(d) => PgParam::Double(*d),
-        CfmlValue::String(s) => PgParam::Text(s.text().clone()),
+        CfmlValue::String(s) => PgParam::Text((**s).clone()),
         CfmlValue::Binary(b) => PgParam::Bytes(b.to_vec()),
         CfmlValue::DateTime(d) => PgParam::Date(*d),
         // A query-column proxy stands in for its first-row scalar (defensive:
@@ -19718,7 +19718,7 @@ fn fn_jwt_sign(args: Vec<CfmlValue>) -> CfmlResult {
             let mut visited = Vec::new();
             serialize_value(&CfmlValue::strukt(map), &mut visited, QueryJsonFormat::Row)?
         }
-        CfmlValue::String(s) => s.text().clone(),
+        CfmlValue::String(s) => (**s).clone(),
         CfmlValue::Null => "{}".to_string(),
         other => {
             let mut visited = Vec::new();
@@ -20668,7 +20668,7 @@ fn fn_html_parse(args: Vec<CfmlValue>) -> CfmlResult {
                             if let Some(CfmlValue::String(ref t)) = cs.get("xmlType") {
                                 if t.as_str() == "TEXT" {
                                     if let Some(CfmlValue::String(ref txt)) = cs.get("xmlText") {
-                                        text_parts.push(txt.text().clone());
+                                        text_parts.push((**txt).clone());
                                     }
                                 }
                             }
@@ -23321,7 +23321,7 @@ fn cfml_to_yaml(v: &CfmlValue) -> serde_yaml::Value {
         CfmlValue::Bool(b) => Y::Bool(*b),
         CfmlValue::Int(i) => Y::Number((*i).into()),
         CfmlValue::Double(d) => Y::Number((*d).into()),
-        CfmlValue::String(s) => Y::String(s.text().clone()),
+        CfmlValue::String(s) => Y::String((**s).clone()),
         CfmlValue::Array(a) => {
             Y::Sequence(a.snapshot().iter().map(cfml_to_yaml).collect())
         }
