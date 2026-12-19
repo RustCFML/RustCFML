@@ -6498,6 +6498,7 @@ impl CfmlVirtualMachine {
     pub fn apply_cfconfig(&mut self, cfg: &cfml_config::RustCfmlConfig) {
         let r = &cfg.runtime;
         self.null_support = r.null_support;
+        cfml_common::null_support::set(self.null_support);
         self.dot_notation_upper = r.dot_notation_upper_case;
         if !r.locale.is_empty() {
             // Canonicalise so `"en-GB"`, `"en_GB"` and `"English (UK)"` in a
@@ -7427,6 +7428,7 @@ impl CfmlVirtualMachine {
         self.app_local_mode_modern = seed.app_local_mode_modern;
         self.sandbox = seed.sandbox;
         self.null_support = seed.null_support;
+        cfml_common::null_support::set(self.null_support);
         self.dot_notation_upper = seed.dot_notation_upper;
         self.locale = seed.locale;
         // Republish to the thread-local the ls* formatters read: a serve-mode
@@ -28450,7 +28452,8 @@ impl CfmlVirtualMachine {
         // nested target (`<root>.a.k`, 3+ segments) names a key of a plain
         // struct, where a null value stays an enumerable null key — like the
         // top-level `s.k = null`, a struct literal, and Lucee.
-        if matches!(value, CfmlValue::Null) && parts.len() < 3 {
+        // Under `nullSupport` a scope-level null is a real null variable.
+        if matches!(value, CfmlValue::Null) && parts.len() < 3 && !self.null_support {
             self.check_scope_path_writable(path, locals)?;
             self.delete_scope_path(path, locals, local_mode_modern)?;
             return Ok(());
@@ -35781,6 +35784,10 @@ impl CfmlVirtualMachine {
                     // normally hold Null (null assignment deletes the key), so
                     // this only ever fires for that scope.
                     match s.get_ci(&seg_lower) {
+                        // `nullSupport = true`: a null is a real, defined value.
+                        Some(CfmlValue::Null) if cfml_common::null_support::enabled() => {
+                            current = CfmlValue::Null
+                        }
                         Some(CfmlValue::Null) | None => return false,
                         Some(v) => current = v,
                     }
@@ -47698,6 +47705,13 @@ impl CfmlVirtualMachine {
         // without an explicit `localMode` attribute inherit this at runtime.
         if let Some(modern) = local_mode_modern_default {
             self.app_local_mode_modern = modern;
+        }
+
+        // 3a-null. `this.nullSupport` overrides the server's `runtime.nullSupport`
+        // for this application (the default stays the server value).
+        if let Some(v) = config.get("nullsupport").map(|v| v.is_true()) {
+            self.null_support = v;
+            cfml_common::null_support::set(v);
         }
 
         // 3a-bis. Apply `this.timezone` / `this.locale` (docs/known-issues.md §1).
