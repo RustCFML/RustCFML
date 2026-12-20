@@ -515,7 +515,10 @@ pub fn parse_query_string(qs: &str) -> ValueMap {
     if qs.is_empty() {
         return ValueMap::default();
     }
-    let mut map = ValueMap::with_capacity(qs.bytes().filter(|&b| b == b'&').count() + 1);
+    // Pre-size from the pair count, but never trust it far: `?&&&&…` has a million
+    // separators and no pairs, and must not allocate a million slots.
+    let pairs = qs.bytes().filter(|&b| b == b'&').count() + 1;
+    let mut map = ValueMap::with_capacity(pairs.min(64));
     for pair in qs.split('&') {
         let mut parts = pair.splitn(2, '=');
         if let Some(key) = parts.next() {
