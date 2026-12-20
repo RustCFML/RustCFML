@@ -3631,6 +3631,72 @@ fn fn_array_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::Int(0))
 }
 
+/// Lucee's error when `arraySort`/`listSort` meets an element it cannot order:
+/// a complex value in any sort, or a non-numeric one in a numeric sort.
+fn unsortable_error() -> CfmlError {
+    CfmlError::expression("can only sort arrays with simple values".to_string())
+}
+
+/// The sort types `arraySort` and `listSort` accept; anything else throws
+/// Lucee's error naming the type as it was passed.
+fn check_sort_type(raw: &str, lower: &str) -> Result<(), CfmlError> {
+    match lower {
+        "text" | "textnocase" | "numeric" => Ok(()),
+        _ => Err(CfmlError::expression(format!(
+            "invalid sort type [{raw}], sort types are [text, textNoCase, numeric]"
+        ))),
+    }
+}
+
+/// Whether Lucee refuses to sort this value at all (any sort type): structs,
+/// arrays, queries, functions and objects. Simple values, binary and null sort.
+/// (Listed by what IS sortable, so every complex variant, including the
+/// feature-gated ones, is refused without naming it.)
+fn is_unsortable(v: &CfmlValue) -> bool {
+    !matches!(
+        v.query_column_scalar(),
+        CfmlValue::Null
+            | CfmlValue::Bool(_)
+            | CfmlValue::Int(_)
+            | CfmlValue::Double(_)
+            | CfmlValue::TimeSpan(_)
+            | CfmlValue::DateTime(_)
+            | CfmlValue::String(_)
+            | CfmlValue::Binary(_)
+    )
+}
+
+/// The key a numeric sort orders a value by, as Lucee's `Caster.toDoubleValue`
+/// reads it: numbers, numeric strings (trimmed; never `NaN`/`Infinity`, which
+/// Lucee rejects), booleans and boolean strings, dates and time spans. Null
+/// sorts as 0. `None` means Lucee throws for this value.
+///
+/// Rust parses `"NaN"` as a float, and a NaN key compared "equal" to every
+/// other value broke the total order the standard sort requires: with enough
+/// of them `arraySort(a, "numeric")` PANICKED instead of throwing.
+fn numeric_sort_key(v: &CfmlValue) -> Option<f64> {
+    match v.query_column_scalar() {
+        CfmlValue::Null => Some(0.0),
+        CfmlValue::Int(i) => Some(*i as f64),
+        CfmlValue::Double(d) | CfmlValue::TimeSpan(d) => Some(*d).filter(|d| !d.is_nan()),
+        CfmlValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        CfmlValue::DateTime(d) => Some(d.to_numeric()),
+        CfmlValue::String(s) => numeric_string_key(s),
+        _ => None,
+    }
+}
+
+/// `numeric_sort_key` for a string (also every `listSort` item).
+fn numeric_string_key(s: &str) -> Option<f64> {
+    cfml_common::numeric::numeric_string_value(s).or_else(|| {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" => Some(1.0),
+            "false" | "no" => Some(0.0),
+            _ => None,
+        }
+    })
+}
+
 fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
     // GH #429: arraySort is the one array BIF Lucee does NOT extend to a
     // struct-as-array, and it says so rather than sorting nothing.
@@ -3641,9 +3707,13 @@ fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
         ));
     }
     if let Some(CfmlValue::Array(arr)) = args.first() {
-        let sort_type = if args.len() > 1 { get_str(&args, 1).to_lowercase() } else { "text".to_string() };
+        let raw_type = if args.len() > 1 { get_str(&args, 1) } else { "text".to_string() };
+        let sort_type = raw_type.to_lowercase();
+        check_sort_type(&raw_type, &sort_type)?;
         let sort_order = if args.len() > 2 { get_str(&args, 2).to_lowercase() } else { "asc".to_string() };
         // In-place sort on the shared handle (Lucee sorts the original array).
+        // An element Lucee cannot order makes it throw, leaving the array as it
+        // was — a single element is never compared, so it never throws.
         // Sort keys are computed ONCE per element (decorate-sort-undecorate).
         // They used to be recomputed inside the comparator — a parse /
         // lowercase / `as_string` allocation on every one of the ~n·log n
@@ -3653,17 +3723,20 @@ fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
             // 0 or 1 elements: already sorted (and reversing is a no-op) —
             // don't pay for building a key vector.
             if v.len() < 2 {
-                return;
+                return Ok(());
             }
             match sort_type.as_str() {
                 "numeric" => {
-                    let mut keyed: Vec<(f64, CfmlValue)> = std::mem::take(v)
-                        .into_iter()
-                        .map(|x| (x.as_string().parse::<f64>().unwrap_or(0.0), x))
-                        .collect();
+                    // Keys first, so a refused element leaves `v` untouched.
+                    let keys: Vec<f64> = v.iter().map(numeric_sort_key).collect::<Option<_>>().ok_or_else(unsortable_error)?;
+                    let mut keyed: Vec<(f64, CfmlValue)> = keys.into_iter().zip(std::mem::take(v)).collect();
+                    // Keys are never NaN, so `partial_cmp` always answers and
+                    // the order is total. (`total_cmp` would also be total, but
+                    // it puts -0 before 0, which CFML treats as equal.)
                     keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                     v.extend(keyed.into_iter().map(|(_, x)| x));
                 }
+                _ if v.iter().any(is_unsortable) => return Err(unsortable_error()),
                 "textnocase" => {
                     v.sort_by_cached_key(|x| x.as_string().to_lowercase());
                 }
@@ -3685,7 +3758,8 @@ fn fn_array_sort(args: Vec<CfmlValue>) -> CfmlResult {
             if sort_order == "desc" {
                 v.reverse();
             }
-        });
+            Ok(())
+        })?;
         Ok(CfmlValue::Bool(true)) // GH #430 — see `fn_array_append`.
     } else {
         Ok(CfmlValue::array(Vec::new()))
@@ -6983,7 +7057,9 @@ fn fn_list_contains_no_case(args: Vec<CfmlValue>) -> CfmlResult {
 
 fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
-    let sort_type = if args.len() > 1 { get_str(&args, 1).to_lowercase() } else { "text".to_string() };
+    let raw_type = if args.len() > 1 { get_str(&args, 1) } else { "text".to_string() };
+    let sort_type = raw_type.to_lowercase();
+    check_sort_type(&raw_type, &sort_type)?;
     let sort_order = if args.len() > 2 { get_str(&args, 2).to_lowercase() } else { "asc".to_string() };
     let delimiter = if args.len() > 3 { get_str(&args, 3) } else { ",".to_string() };
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
@@ -6994,10 +7070,9 @@ fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
     if items.len() > 1 {
         match sort_type.as_str() {
             "numeric" => {
-                let mut keyed: Vec<(f64, String)> = std::mem::take(&mut items)
-                    .into_iter()
-                    .map(|s| (s.trim().parse().unwrap_or(0.0), s))
-                    .collect();
+                // A non-numeric item throws, as on Lucee (it used to sort as 0).
+                let keys: Vec<f64> = items.iter().map(|s| numeric_string_key(s)).collect::<Option<_>>().ok_or_else(unsortable_error)?;
+                let mut keyed: Vec<(f64, String)> = keys.into_iter().zip(std::mem::take(&mut items)).collect();
                 keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                 items = keyed.into_iter().map(|(_, s)| s).collect();
             }

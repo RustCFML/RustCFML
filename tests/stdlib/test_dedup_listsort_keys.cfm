@@ -21,8 +21,7 @@ assert("list dedup empty", listRemoveDuplicates( "" ), "");
 // listSort
 assert("listSort numeric asc", listSort( "10,9,2.5,-1,9", "numeric" ), "-1,2.5,9,9,10");
 assert("listSort numeric desc", listSort( "10,9,2.5,-1,9", "numeric", "desc" ), "10,9,9,2.5,-1");
-// A non-numeric item: Lucee throws; RustCFML sorts it as 0. Pin RustCFML only.
-if ( isRustCFML() ) assert("listSort numeric: non-numeric sorts as 0 (RustCFML)", listSort( "10,x,-1", "numeric" ), "-1,x,10");
+// A non-numeric item throws, as on Lucee; see test_sort_unsortable_values.cfm.
 assert("listSort textnocase asc is stable", listSort( "b,B,a,C,A", "textnocase" ), "a,A,b,B,C");
 // Tied keys come out in a different order on Lucee in descending sorts; use tie-free data.
 assert("listSort textnocase desc", listSort( "b,a,C", "textnocase", "desc" ), "C,b,a");

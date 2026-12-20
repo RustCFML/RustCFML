@@ -7,13 +7,7 @@ arraySort( n, "numeric" );
 assert("numeric asc", n.toList(), "-1,2.5,9,9,10");
 arraySort( n, "numeric", "desc" );
 assert("numeric desc", n.toList(), "10,9,9,2.5,-1");
-// A non-numeric element: Lucee throws ("can only sort arrays with simple values");
-// RustCFML sorts it as 0. Pin RustCFML's behaviour only.
-if ( isRustCFML() ) {
-    nx = [ "10", "x", "-1" ];
-    arraySort( nx, "numeric" );
-    assert("numeric: non-numeric sorts as 0 (RustCFML)", nx.toList(), "-1,x,10");
-}
+// A non-numeric element throws, as on Lucee; see test_sort_unsortable_values.cfm.
 
 t = [ "b", "B", "a", "C", "A" ];
 arraySort( t, "text" );
