@@ -6,10 +6,76 @@
 //! multipart temp files (and that one is `cfg(not(target_arch = "wasm32"))`).
 
 use cfml_common::dynamic::{CfmlValue, ValueMap};
+use cfml_common::key::Key;
 use cfml_common::vfs::Vfs;
 use cfml_common::vm::{CfmlError, CfmlErrorType};
 use indexmap::IndexMap;
 use std::path::{Path, PathBuf};
+
+/// The fixed key names `build_web_scopes` writes on every request, built (hashed
+/// and interned) once. Inserting a `Key` moves it into the map; inserting a
+/// `String` hashed it, took an interner shard lock and dropped the string, ~30
+/// times per request.
+struct WebKeys {
+    cgi: Key,
+    url: Key,
+    form: Key,
+    cookie: Key,
+    request_method: Key,
+    path_info: Key,
+    script_name: Key,
+    query_string: Key,
+    remote_addr: Key,
+    remote_host: Key,
+    content_type: Key,
+    server_name: Key,
+    server_port: Key,
+    https: Key,
+    server_protocol: Key,
+    server_port_secure: Key,
+    request_url: Key,
+    empty_default_marker: Key,
+    headers: Key,
+    content: Key,
+    method: Key,
+    protocol: Key,
+}
+
+static WEB_KEYS: std::sync::LazyLock<WebKeys> = std::sync::LazyLock::new(|| WebKeys {
+    cgi: Key::new("cgi"),
+    url: Key::new("url"),
+    form: Key::new("form"),
+    cookie: Key::new("cookie"),
+    request_method: Key::new("request_method"),
+    path_info: Key::new("path_info"),
+    script_name: Key::new("script_name"),
+    query_string: Key::new("query_string"),
+    remote_addr: Key::new("remote_addr"),
+    remote_host: Key::new("remote_host"),
+    content_type: Key::new("content_type"),
+    server_name: Key::new("server_name"),
+    server_port: Key::new("server_port"),
+    https: Key::new("https"),
+    server_protocol: Key::new("server_protocol"),
+    server_port_secure: Key::new("server_port_secure"),
+    request_url: Key::new("request_url"),
+    empty_default_marker: Key::new(cfml_common::dynamic::EMPTY_DEFAULT_SCOPE_MARKER),
+    headers: Key::new("headers"),
+    content: Key::new("content"),
+    method: Key::new("method"),
+    protocol: Key::new("protocol"),
+});
+
+/// `name.to_lowercase() == lower_name`, without allocating for the (always, on a
+/// real connection) ASCII header name.
+#[inline]
+fn header_is(name: &str, lower_name: &str) -> bool {
+    if name.is_ascii() {
+        name.eq_ignore_ascii_case(lower_name)
+    } else {
+        name.to_lowercase() == lower_name
+    }
+}
 
 /// Per-request registry of uploaded `multipart/form-data` file parts, keyed by
 /// lower-cased field name. Multiple parts under one name are kept in arrival
@@ -253,21 +319,25 @@ pub fn build_web_scopes(
     port: u16,
     remote_addr: &str,
 ) -> (ValueMap, CfmlValue, UploadRegistry) {
-    let mut globals = ValueMap::default();
+    let wk = &*WEB_KEYS;
+    // url, form, cookie, cgi (the four scopes written below)
+    let mut globals = ValueMap::with_capacity(4);
 
-    let mut cgi = ValueMap::default();
-    cgi.insert("request_method".to_string(), CfmlValue::string(method.to_string()));
+    // 13 fixed keys + content_type + one `http_*` per header; sized up front so the
+    // map does not regrow (and rehash) four times while it fills.
+    let mut cgi = ValueMap::with_capacity(14 + headers.len());
+    cgi.insert(wk.request_method.clone(), CfmlValue::string(method.to_string()));
     // `cgi.path_info` is the extra path *after* the resolved script — empty when
     // the URL maps straight to a file with nothing trailing (`/index.cfm?x=1`),
     // matching Lucee/ACF. Do NOT coerce empty to "/": frameworks distinguish the
     // two (Taffy's `parseRequest` only falls back to its `?endpoint=` param when
     // `len(cgi.path_info) == 0`; Wheels' `$cgiScope` branches on `!Len(path_info)`).
     // Verified against Lucee 7.0.4: `/x.cfm?q=1` → "", `/x.cfm/a/b` → "/a/b".
-    cgi.insert("path_info".to_string(), CfmlValue::string(path_info.to_string()));
-    cgi.insert("script_name".to_string(), CfmlValue::string(script_name.to_string()));
-    cgi.insert("query_string".to_string(), CfmlValue::string(query_string.to_string()));
-    cgi.insert("remote_addr".to_string(), CfmlValue::string(remote_addr.to_string()));
-    cgi.insert("remote_host".to_string(), CfmlValue::string(remote_addr.to_string()));
+    cgi.insert(wk.path_info.clone(), CfmlValue::string(path_info.to_string()));
+    cgi.insert(wk.script_name.clone(), CfmlValue::string(script_name.to_string()));
+    cgi.insert(wk.query_string.clone(), CfmlValue::string(query_string.to_string()));
+    cgi.insert(wk.remote_addr.clone(), CfmlValue::string(remote_addr.to_string()));
+    cgi.insert(wk.remote_host.clone(), CfmlValue::string(remote_addr.to_string()));
 
     let mut content_type = String::new();
     let mut server_name = "127.0.0.1".to_string();
@@ -275,31 +345,43 @@ pub fn build_web_scopes(
     // The CLI server is HTTP-only and sits behind a TLS-terminating proxy, so
     // the only honest "is this request secure" signal is `X-Forwarded-Proto`.
     let mut is_https = false;
+    // One scratch buffer for every `http_<name>` key, instead of the three
+    // allocations (lowercase, `replace`, `format!`) each header used to cost. An
+    // ASCII header name (every name hyper accepts) is lowercased byte by byte;
+    // the rare non-ASCII name keeps the original `to_lowercase()` result.
+    let mut key_buf = String::with_capacity(48);
     for (name, value) in headers {
-        let lower = name.to_lowercase();
-        if lower == "content-type" {
+        if header_is(name, "content-type") {
             content_type = value.clone();
-            cgi.insert("content_type".to_string(), CfmlValue::string(value.clone()));
+            cgi.insert(wk.content_type.clone(), CfmlValue::string(value.clone()));
         }
-        if lower == "host" {
+        if header_is(name, "host") {
             server_name = value.split(':').next().unwrap_or(value).to_string();
             host_header = value.clone();
         }
-        if lower == "x-forwarded-proto" && value.eq_ignore_ascii_case("https") {
+        if header_is(name, "x-forwarded-proto") && value.eq_ignore_ascii_case("https") {
             is_https = true;
         }
-        let cgi_key = format!("http_{}", lower.replace('-', "_"));
-        cgi.insert(cgi_key, CfmlValue::string(value.clone()));
+        key_buf.clear();
+        key_buf.push_str("http_");
+        if name.is_ascii() {
+            for ch in name.chars() {
+                key_buf.push(if ch == '-' { '_' } else { ch.to_ascii_lowercase() });
+            }
+        } else {
+            key_buf.push_str(&name.to_lowercase().replace('-', "_"));
+        }
+        cgi.insert(Key::new(&key_buf), CfmlValue::string(value.clone()));
     }
-    cgi.insert("server_name".to_string(), CfmlValue::string(server_name.clone()));
+    cgi.insert(wk.server_name.clone(), CfmlValue::string(server_name.clone()));
     cgi.insert(
-        "server_port".to_string(),
+        wk.server_port.clone(),
         CfmlValue::string(server_port_from_host(&host_header, is_https, port).to_string()),
     );
     // Mirror the secure-transport view into the standard CGI variable
     // (`on`/`off`), matching CFML convention. Previously absent entirely.
     cgi.insert(
-        "https".to_string(),
+        wk.https.clone(),
         CfmlValue::string(if is_https { "on" } else { "off" }.to_string()),
     );
 
@@ -310,11 +392,11 @@ pub fn build_web_scopes(
     // error on every request.
     let scheme = if is_https { "https" } else { "http" };
     cgi.insert(
-        "server_protocol".to_string(),
+        wk.server_protocol.clone(),
         CfmlValue::string("HTTP/1.1".to_string()),
     );
     cgi.insert(
-        "server_port_secure".to_string(),
+        wk.server_port_secure.clone(),
         CfmlValue::string(if is_https { "1" } else { "0" }.to_string()),
     );
     let authority = if !host_header.is_empty() {
@@ -325,23 +407,20 @@ pub fn build_web_scopes(
         format!("{}:{}", server_name, port)
     };
     let request_url = format!("{}://{}{}", scheme, authority, script_name);
-    cgi.insert("request_url".to_string(), CfmlValue::string(request_url));
+    cgi.insert(wk.request_url.clone(), CfmlValue::string(request_url));
 
     // Tag cgi as a magic scope: reading an unset key returns "" (Lucee/ACF
     // parity), not null. Wheels' $cgiScope copies optional keys like
     // `http_x_requested_with` out of cgi unconditionally; without "" defaults
     // the copy stored null, which the null-delete guard then dropped.
-    cgi.insert(
-        cfml_common::dynamic::EMPTY_DEFAULT_SCOPE_MARKER.to_string(),
-        CfmlValue::Bool(true),
-    );
+    cgi.insert(wk.empty_default_marker.clone(), CfmlValue::Bool(true));
 
     // Read-only to CFML code: Lucee rejects a `cgi` write ("struct is readonly")
     // while leaving url/form/cookie writable. GitHub #372.
-    globals.insert("cgi".to_string(), CfmlValue::read_only_strukt(cgi));
+    globals.insert(wk.cgi.clone(), CfmlValue::read_only_strukt(cgi));
 
     let url_scope = parse_query_string(query_string);
-    globals.insert("url".to_string(), CfmlValue::strukt(url_scope));
+    globals.insert(wk.url.clone(), CfmlValue::strukt(url_scope));
 
     // Populate the form scope from a form-encoded request body for ANY method
     // that carries one — PUT, PATCH and DELETE submit forms just like POST
@@ -386,12 +465,12 @@ pub fn build_web_scopes(
     };
     let mut form_scope = form_scope;
     add_form_fieldnames(&mut form_scope, &field_names);
-    globals.insert("form".to_string(), CfmlValue::strukt(form_scope));
+    globals.insert(wk.form.clone(), CfmlValue::strukt(form_scope));
 
     let cookie_scope = {
         let mut cookies = ValueMap::default();
         for (name, value) in headers {
-            if name.to_lowercase() == "cookie" {
+            if header_is(name, "cookie") {
                 for cookie in value.split(';') {
                     let cookie = cookie.trim();
                     if let Some(eq) = cookie.find('=') {
@@ -411,18 +490,18 @@ pub fn build_web_scopes(
     if let CfmlValue::Struct(ref cs) = cookie_scope {
         cs.mark_cookie_scope();
     }
-    globals.insert("cookie".to_string(), cookie_scope);
+    globals.insert(wk.cookie.clone(), cookie_scope);
 
-    let mut headers_struct = ValueMap::default();
+    let mut headers_struct = ValueMap::with_capacity(headers.len());
     for (name, value) in headers {
-        headers_struct.insert(name.clone(), CfmlValue::string(value.clone()));
+        headers_struct.insert(name.as_str(), CfmlValue::string(value.clone()));
     }
 
-    let mut http_request_data = ValueMap::default();
-    http_request_data.insert("headers".to_string(), CfmlValue::strukt(headers_struct));
-    http_request_data.insert("content".to_string(), body_content);
-    http_request_data.insert("method".to_string(), CfmlValue::string(method.to_string()));
-    http_request_data.insert("protocol".to_string(), CfmlValue::string("HTTP/1.1".to_string()));
+    let mut http_request_data = ValueMap::with_capacity(4);
+    http_request_data.insert(wk.headers.clone(), CfmlValue::strukt(headers_struct));
+    http_request_data.insert(wk.content.clone(), body_content);
+    http_request_data.insert(wk.method.clone(), CfmlValue::string(method.to_string()));
+    http_request_data.insert(wk.protocol.clone(), CfmlValue::string("HTTP/1.1".to_string()));
 
     (
         globals,
@@ -433,10 +512,10 @@ pub fn build_web_scopes(
 
 /// Parse a query string like `name=World&id=1` into an ordered map.
 pub fn parse_query_string(qs: &str) -> ValueMap {
-    let mut map = ValueMap::default();
     if qs.is_empty() {
-        return map;
+        return ValueMap::default();
     }
+    let mut map = ValueMap::with_capacity(qs.bytes().filter(|&b| b == b'&').count() + 1);
     for pair in qs.split('&') {
         let mut parts = pair.splitn(2, '=');
         if let Some(key) = parts.next() {
