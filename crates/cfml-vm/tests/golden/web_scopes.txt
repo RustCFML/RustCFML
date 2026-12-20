@@ -1,0 +1,363 @@
+=== bare GET, no headers
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "GET"
+  "path_info" => ""
+  "script_name" => "/index.cfm"
+  "query_string" => ""
+  "remote_addr" => "127.0.0.1"
+  "remote_host" => "127.0.0.1"
+  "server_name" => "127.0.0.1"
+  "server_port" => "8500"
+  "https" => "off"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "0"
+  "request_url" => "http://127.0.0.1:8500/index.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+}
+"form" => struct {
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+  }
+  "content" => ""
+  "method" => "GET"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== ab-style GET
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "GET"
+  "path_info" => ""
+  "script_name" => "/hello.cfm"
+  "query_string" => ""
+  "remote_addr" => "10.0.0.7"
+  "remote_host" => "10.0.0.7"
+  "http_host" => "127.0.0.1:8801"
+  "http_user_agent" => "ApacheBench/2.3"
+  "http_accept" => "*/*"
+  "http_connection" => "keep-alive"
+  "server_name" => "127.0.0.1"
+  "server_port" => "8801"
+  "https" => "off"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "0"
+  "request_url" => "http://127.0.0.1:8801/hello.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+}
+"form" => struct {
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "Host" => "127.0.0.1:8801"
+    "User-Agent" => "ApacheBench/2.3"
+    "Accept" => "*/*"
+    "Connection" => "keep-alive"
+  }
+  "content" => ""
+  "method" => "GET"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== query string with repeats, case, empties and escapes
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "GET"
+  "path_info" => "/extra/path"
+  "script_name" => "/a/b.cfm"
+  "query_string" => "a=1&A=2&b=&c=x%20y&a=3&=skipped&D=%C3%A9&e"
+  "remote_addr" => "::1"
+  "remote_host" => "::1"
+  "http_host" => "example.com"
+  "server_name" => "example.com"
+  "server_port" => "80"
+  "https" => "off"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "0"
+  "request_url" => "http://example.com/a/b.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+  "a" => "1,2,3"
+  "b" => ""
+  "c" => "x y"
+  "d" => "é"
+  "e" => ""
+}
+"form" => struct {
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "host" => "example.com"
+  }
+  "content" => ""
+  "method" => "GET"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== cookies
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "GET"
+  "path_info" => ""
+  "script_name" => "/c.cfm"
+  "query_string" => ""
+  "remote_addr" => "1.2.3.4"
+  "remote_host" => "1.2.3.4"
+  "http_cookie" => "late=1"
+  "http_host" => "h:9"
+  "server_name" => "h"
+  "server_port" => "9"
+  "https" => "off"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "0"
+  "request_url" => "http://h:9/c.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+}
+"form" => struct {
+}
+"cookie" => struct {
+  "a" => "1"
+  "B" => "2"
+  "c" => "3"
+  "d" => "x=y"
+  "late" => "1"
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "Cookie" => "late=1"
+    "Host" => "h:9"
+  }
+  "content" => ""
+  "method" => "GET"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== urlencoded POST with repeated fields
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "POST"
+  "path_info" => ""
+  "script_name" => "/post.cfm"
+  "query_string" => "x=1"
+  "remote_addr" => "127.0.0.1"
+  "remote_host" => "127.0.0.1"
+  "content_type" => "application/x-www-form-urlencoded"
+  "http_content_type" => "application/x-www-form-urlencoded"
+  "http_host" => "site.test"
+  "server_name" => "site.test"
+  "server_port" => "80"
+  "https" => "off"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "0"
+  "request_url" => "http://site.test/post.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+  "x" => "1"
+}
+"form" => struct {
+  "dup" => "1,3"
+  "mixedcase" => "2"
+  "empty" => ""
+  "fieldnames" => "dup,MixedCase,empty"
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "Content-Type" => "application/x-www-form-urlencoded"
+    "Host" => "site.test"
+  }
+  "content" => "dup=1&MixedCase=2&DUP=3&empty=&dup="
+  "method" => "POST"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== JSON POST
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "POST"
+  "path_info" => "/v1/things"
+  "script_name" => "/api.cfm"
+  "query_string" => ""
+  "remote_addr" => "192.168.1.9"
+  "remote_host" => "192.168.1.9"
+  "content_type" => "application/json; charset=utf-8"
+  "http_content_type" => "application/json; charset=utf-8"
+  "http_host" => "site.test:8443"
+  "http_x_forwarded_proto" => "https"
+  "server_name" => "site.test"
+  "server_port" => "8443"
+  "https" => "on"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "1"
+  "request_url" => "https://site.test:8443/api.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+}
+"form" => struct {
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "Content-Type" => "application/json; charset=utf-8"
+    "Host" => "site.test:8443"
+    "X-Forwarded-Proto" => "https"
+  }
+  "content" => "{\"k\":\"v\",\"n\":1}"
+  "method" => "POST"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== https proxy, standard port, mixed-case and duplicate custom headers
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "PUT"
+  "path_info" => ""
+  "script_name" => "/p.cfm"
+  "query_string" => ""
+  "remote_addr" => "8.8.8.8"
+  "remote_host" => "8.8.8.8"
+  "http_x_forwarded_proto" => "HTTPS"
+  "http_host" => "secure.example.org"
+  "http_x_custom_header" => "two"
+  "http_x_empty" => ""
+  "content_type" => "text/plain"
+  "http_content_type" => "text/plain"
+  "server_name" => "secure.example.org"
+  "server_port" => "443"
+  "https" => "on"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "1"
+  "request_url" => "https://secure.example.org/p.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+}
+"form" => struct {
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "X-Forwarded-Proto" => "HTTPS"
+    "Host" => "secure.example.org"
+    "X-Custom-Header" => "two"
+    "X-Empty" => ""
+    "Content-Type" => "text/plain"
+  }
+  "content" => "plain text body"
+  "method" => "PUT"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== buffered multipart
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "POST"
+  "path_info" => ""
+  "script_name" => "/upload.cfm"
+  "query_string" => ""
+  "remote_addr" => "127.0.0.1"
+  "remote_host" => "127.0.0.1"
+  "content_type" => "multipart/form-data; boundary=XyZ"
+  "http_content_type" => "multipart/form-data; boundary=XyZ"
+  "http_host" => "up.test"
+  "server_name" => "up.test"
+  "server_port" => "80"
+  "https" => "off"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "0"
+  "request_url" => "http://up.test/upload.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+}
+"form" => struct {
+  "title" => "hello"
+  "fieldnames" => "title"
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "Content-Type" => "multipart/form-data; boundary=XyZ"
+    "Host" => "up.test"
+  }
+  "content" => ""
+  "method" => "POST"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
+=== non-ASCII header and query
+--- globals
+"cgi" => struct readonly {
+  "request_method" => "GET"
+  "path_info" => ""
+  "script_name" => "/n.cfm"
+  "query_string" => "k=%E6%97%A5&K=2"
+  "remote_addr" => "127.0.0.1"
+  "remote_host" => "127.0.0.1"
+  "http_host" => "h.test"
+  "http_x_café" => "v"
+  "http_x_z" => "日本"
+  "server_name" => "h.test"
+  "server_port" => "80"
+  "https" => "off"
+  "server_protocol" => "HTTP/1.1"
+  "server_port_secure" => "0"
+  "request_url" => "http://h.test/n.cfm"
+  "__cfml_empty_default_scope__" => bool true
+}
+"url" => struct {
+  "k" => "日,2"
+}
+"form" => struct {
+}
+"cookie" => struct {
+}
+--- getHttpRequestData
+struct {
+  "headers" => struct {
+    "Host" => "h.test"
+    "X-Café" => "v"
+    "X-Z" => "日本"
+  }
+  "content" => ""
+  "method" => "GET"
+  "protocol" => "HTTP/1.1"
+}
+--- uploads: 0 field(s)
+
