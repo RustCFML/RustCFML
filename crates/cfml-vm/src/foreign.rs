@@ -1899,12 +1899,7 @@ unsafe extern "C" fn h_scope_get(raw: *mut Ctx, scope: StrRef, key: StrRef) -> V
                 CfmlValue::Struct(s) => s.get_ci(k.as_str()),
                 _ => None,
             },
-            "variables" => vm.globals.get(k.as_str()).cloned().or_else(|| {
-                vm.globals
-                    .iter()
-                    .find(|(gk, _)| gk.eq_ignore_ascii_case(&k))
-                    .map(|(_, v)| v.clone())
-            }),
+            "variables" => vm.globals.get(k.as_str()).cloned().or_else(|| vm.globals.find_ci(&k).cloned()),
             other => scope_struct(vm, other).and_then(|s| s.get_ci(k.as_str())),
         })
     };
@@ -2004,7 +1999,7 @@ unsafe extern "C" fn h_scope_snapshot(raw: *mut Ctx, scope: StrRef) -> ValueHand
                 CfmlValue::Struct(s) => Some(s.snapshot()),
                 _ => None,
             },
-            "variables" => Some(vm.globals.clone()),
+            "variables" => Some(vm.globals.to_value_map()),
             other => scope_struct(vm, other).map(|s| s.snapshot()),
         })
     };

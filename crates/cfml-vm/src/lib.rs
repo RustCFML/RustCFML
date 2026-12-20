@@ -25,6 +25,8 @@ type AppFnIdSet = HashSet<i64, ValueBuildHasher>;
 /// `(kind tag, Arc pointer)` cycle guard for the same walk.
 type AppFnVisitedSet = HashSet<(u8, usize), ValueBuildHasher>;
 
+mod globals;
+pub use globals::Globals;
 mod intercepts_admin;
 mod cluster_shims;
 mod ehcache_shim;
@@ -2541,7 +2543,7 @@ fn build_builtin_index(builtins: &HashMap<String, BuiltinFunction>) -> BuiltinNa
 /// the dispatch map and its lowercased index — built once and installed into
 /// each new VM with [`CfmlVirtualMachine::install_builtin_tables`].
 pub struct BuiltinTables {
-    globals: ValueMap,
+    globals: Arc<ValueMap>,
     builtins: BuiltinMap,
     names_lc: Arc<BuiltinNameIndex>,
 }
@@ -2588,7 +2590,7 @@ impl std::ops::DerefMut for BuiltinMap {
 impl BuiltinTables {
     pub fn new(globals: ValueMap, builtins: HashMap<String, BuiltinFunction>) -> Self {
         let names_lc = Arc::new(build_builtin_index(&builtins));
-        Self { globals, builtins: BuiltinMap::new(builtins), names_lc }
+        Self { globals: Arc::new(globals), builtins: BuiltinMap::new(builtins), names_lc }
     }
 }
 
@@ -2597,7 +2599,7 @@ pub struct CfmlVirtualMachine {
     /// and dropped with the VM itself.
     pub _live: VmLiveGuard,
     pub program: BytecodeProgram,
-    pub globals: ValueMap,
+    pub globals: Globals,
     /// How many component templates (structs carrying `__name`, filed by a CFC
     /// body's closing `StoreGlobal`) page globals currently hold. The resolver's
     /// case-insensitive walk of globals — every builtin included — for a bare
@@ -5810,7 +5812,7 @@ impl CfmlVirtualMachine {
         let mut vm = Self {
             _live: VmLiveGuard::new(),
             program,
-            globals: ValueMap::default(),
+            globals: Globals::new(),
             component_template_globals: 0,
             builtins: BuiltinMap::default(),
             builtin_names_lc: Arc::default(),
@@ -6552,9 +6554,8 @@ impl CfmlVirtualMachine {
     /// every build, not just `observability` ones.
     fn scope_struct(&self, scope: &str) -> Option<&CfmlStruct> {
         self.globals
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(scope))
-            .and_then(|(_, v)| match v {
+            .find_ci(scope)
+            .and_then(|v| match v {
                 CfmlValue::Struct(s) => Some(s),
                 _ => None,
             })
@@ -7266,7 +7267,7 @@ impl CfmlVirtualMachine {
                 // copies the spawning context's variables scope, whichever that
                 // is.) A by-value copy either way, so the GH #234 fix above —
                 // sibling threads must not share one live scope — still holds.
-                let mut vars = self.globals.clone();
+                let mut vars = self.globals.to_value_map();
                 // Remove the parent's `cfthread` scope so the child gets its
                 // own independent scope instead of sharing the parent's Arc
                 // (GH #505). Without this, a self-rescheduling chain leaks
@@ -7444,7 +7445,7 @@ impl CfmlVirtualMachine {
         // only: `set_roots` is never reached unless `RUSTCFML_GC_DEBUG` is set,
         // because `BodyCensus::new` returns `None` otherwise.
         if let Some(c) = _body_census.as_ref() {
-            let mut roots: Vec<CfmlValue> = self.globals.values().cloned().collect();
+            let mut roots: Vec<CfmlValue> = self.globals.values_cloned();
             roots.push(closure.clone());
             c.set_roots(roots);
         }
@@ -8123,10 +8124,14 @@ impl CfmlVirtualMachine {
     /// hashing, the lowercasing and the per-builtin `Arc<CfmlFunction>`.
     pub fn install_builtin_tables(&mut self, tables: &BuiltinTables) {
         if self.globals.is_empty() {
-            self.globals = tables.globals.clone();
+            // Share the builtin function values; the page writes to its own map.
+            self.globals = Globals::shared(tables.globals.clone());
         } else {
+            // A VM that already holds globals (a cfthread child's snapshot):
+            // overlay the builtins onto a private full map, as before.
+            let full = self.globals.full_mut();
             for (k, v) in tables.globals.iter() {
-                self.globals.insert(k.clone(), v.clone());
+                full.insert(k.clone(), v.clone());
             }
         }
         if self.builtins.is_empty() {
@@ -8672,7 +8677,7 @@ impl CfmlVirtualMachine {
                     }
                     // Page scope: the variables scope is the caller's locals, or
                     // globals when running at the top level.
-                    if let Some(v0) = vm_get(parent_locals, segs[1]).or_else(|| vm_get(&self.globals, segs[1])) {
+                    if let Some(v0) = vm_get(parent_locals, segs[1]).or_else(|| self.globals.get(segs[1]).cloned()) {
                         if let Some(q) = walk(v0, &segs[2..]) { return Some(q); }
                     }
                     return None;
@@ -8716,7 +8721,7 @@ impl CfmlVirtualMachine {
                     // frame's `__variables` scope (CFC methods AND custom-tag /
                     // include frames, whose unscoped writes land there), then
                     // page scope — mirroring the unscoped read cascade.
-                    if let Some(v0) = vm_get(parent_locals, segs[0]).or_else(|| vm_get(&self.globals, segs[0])) {
+                    if let Some(v0) = vm_get(parent_locals, segs[0]).or_else(|| self.globals.get(segs[0]).cloned()) {
                         if let Some(q) = walk(v0, &segs[1..]) { return Some(q); }
                     }
                     if let Some(CfmlValue::Struct(vars)) = parent_locals.get("__variables").cloned()
@@ -8750,9 +8755,7 @@ impl CfmlVirtualMachine {
         }
         if let Some(CfmlValue::Query(q)) = self
             .globals
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&lower))
-            .map(|(_, v)| v)
+            .find_ci(&lower)
         {
             return Some(q.clone());
         }
@@ -12169,7 +12172,9 @@ impl CfmlVirtualMachine {
                                 !Self::is_template_global(Some(v))
                             };
                             let mut merged = ValueMap::with_capacity(locals.len() + 8);
-                            for (k, v) in &self.globals {
+                            // Only the page's own entries: the shared builtin function
+                            // values are exactly what `is_member` filters out.
+                            for (k, v) in self.globals.own_entries() {
                                 if is_member(k, v) {
                                     merged.insert(k.clone(), v.clone());
                                 }
@@ -28537,7 +28542,7 @@ impl CfmlVirtualMachine {
             if let Some(CfmlValue::Struct(vars)) = locals.get(&*cfml_common::key::well_known::VARIABLES) {
                 vars.remove_ci(path);
             }
-            imap_remove_ci(&mut self.globals, path);
+            self.globals.shift_remove(path);
             return Ok(());
         }
         let scope = parts[0];
@@ -28556,14 +28561,7 @@ impl CfmlVirtualMachine {
                     } else {
                         // Page scope: `variables` is the frame's locals (+globals spill).
                         imap_remove_ci(locals, leaf);
-                        let found = self
-                            .globals
-                            .keys()
-                            .find(|k| k.eq_ignore_ascii_case(leaf))
-                            .cloned();
-                        if let Some(k) = found {
-                            self.globals.shift_remove(&k);
-                        }
+                        self.globals.shift_remove(leaf);
                     }
                 }
                 "request" => {
@@ -35596,12 +35594,7 @@ impl CfmlVirtualMachine {
             // same-named key further up the chain: Wheels stores a CGI copy at
             // `request.cgi`, and the generic chain below reached it before the
             // real scope, so `isDefined("cgi.http_x_…")` went false (GH #458).
-            self.globals.get(root.as_str()).cloned().or_else(|| {
-                self.globals
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&root))
-                    .map(|(_, v)| v.clone())
-            })
+            self.globals.get(root.as_str()).cloned().or_else(|| self.globals.find_ci(&root).cloned())
         } else {
             // Check locals (exact then CI)
             locals
@@ -35631,12 +35624,7 @@ impl CfmlVirtualMachine {
                 .or_else(|| self.request_scope.get_ci(&root))
                 // Check globals
                 .or_else(|| self.globals.get(root_raw).cloned())
-                .or_else(|| {
-                    self.globals
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(&root))
-                        .map(|(_, v)| v.clone())
-                })
+                .or_else(|| self.globals.find_ci(&root).cloned())
         };
 
         let root_val = match root_val {
@@ -40370,11 +40358,7 @@ impl CfmlVirtualMachine {
         // (`component_template_globals`, maintained by `StoreGlobal` and the
         // finalize that takes a template back out) — normally none do.
         if self.component_template_globals > 0 && !class_name.contains(['.', '/']) {
-            if let Some(val) = self
-                .globals
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(class_name))
-                .map(|(_, v)| v.clone())
+            if let Some(val) = self.globals.find_ci(class_name).cloned()
             {
                 if matches!(val, CfmlValue::Struct(_)) {
                     return Some(val);
@@ -41791,10 +41775,7 @@ impl CfmlVirtualMachine {
             .get(iface_name)
             .or_else(|| {
                 // Case-insensitive lookup in globals
-                self.globals
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&iface_name))
-                    .map(|(_, v)| v)
+                self.globals.find_ci(&iface_name)
             })
             .cloned();
 
@@ -42272,10 +42253,7 @@ impl CfmlVirtualMachine {
         let iface = locals
             .get(iface_name)
             .or_else(|| {
-                self.globals
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&iface_name))
-                    .map(|(_, v)| v)
+                self.globals.find_ci(&iface_name)
             })
             .cloned();
 
@@ -45715,6 +45693,7 @@ impl CfmlVirtualMachine {
         // Find the component struct in globals
         let template = self
             .globals
+            .own_entries()
             .iter()
             .find(|(k, v)| {
                 let k_lower = k.to_lowercase();
@@ -45731,6 +45710,7 @@ impl CfmlVirtualMachine {
             .or_else(|| {
                 // Look for any struct with component-like structure
                 self.globals
+                    .own_entries()
                     .iter()
                     .find(|(_, v)| {
                         if let CfmlValue::Struct(s) = v {
