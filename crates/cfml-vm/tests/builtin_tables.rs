@@ -85,3 +85,22 @@ fn a_native_function_registered_in_one_vm_is_not_callable_in_another() {
     // and the lowercased name index of a fresh VM does not know it either
     assert_eq!(run(&tables, r#"writeOutput(isDefined("pocNativeProbe") ? "yes" : "no");"#), "no");
 }
+
+#[test]
+fn page_globals_and_removals_in_one_vm_do_not_reach_another() {
+    use cfml_common::dynamic::CfmlValue;
+    let tables = BuiltinTables::new(get_builtins(), get_builtin_functions());
+    let mut a = vm_with(&tables, "");
+    let b = vm_with(&tables, "");
+    assert!(a.globals.is_shared() && b.globals.is_shared(), "a fresh VM must share the builtin values");
+    a.globals.insert("pagevar".to_string(), CfmlValue::Int(7));
+    a.globals.shift_remove("len"); // a builtin's function value: takes a private copy
+    a.globals.insert("uCase".to_string(), CfmlValue::string("shadowed".to_string()));
+    assert!(a.globals.get("len").is_none());
+    assert_eq!(a.globals.get("ucase").map(|v| v.as_string()), Some("shadowed".to_string()));
+    // B is untouched.
+    assert!(b.globals.get("pagevar").is_none());
+    assert!(matches!(b.globals.get("len"), Some(CfmlValue::Function(_))));
+    assert!(matches!(b.globals.get("uCase"), Some(CfmlValue::Function(_))));
+    assert!(b.globals.is_shared());
+}
