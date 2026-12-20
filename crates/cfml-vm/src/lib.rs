@@ -2589,6 +2589,13 @@ impl std::ops::DerefMut for BuiltinMap {
 
 impl BuiltinTables {
     pub fn new(globals: ValueMap, builtins: HashMap<String, BuiltinFunction>) -> Self {
+        // `Globals::own_entries()` callers rely on the shared base holding only
+        // builtin function values (nothing a page-scope view or a struct scan
+        // could want); the real tables are exactly that.
+        debug_assert!(
+            globals.values().all(|v| matches!(v, CfmlValue::Function(_))),
+            "BuiltinTables globals must be function values only"
+        );
         let names_lc = Arc::new(build_builtin_index(&builtins));
         Self { globals: Arc::new(globals), builtins: BuiltinMap::new(builtins), names_lc }
     }
