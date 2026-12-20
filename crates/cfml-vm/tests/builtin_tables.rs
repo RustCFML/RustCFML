@@ -52,7 +52,7 @@ fn vm_with(tables: &BuiltinTables, src: &str) -> CfmlVirtualMachine {
     vm
 }
 
-fn native_probe(_: Vec<cfml_common::dynamic::CfmlValue>) -> cfml_common::dynamic::CfmlResult {
+fn native_probe(_: Vec<cfml_common::dynamic::CfmlValue>) -> cfml_common::vm::CfmlResult {
     Ok(cfml_common::dynamic::CfmlValue::string("native".to_string()))
 }
 
