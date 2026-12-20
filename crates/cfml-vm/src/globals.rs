@@ -33,6 +33,10 @@ pub struct Globals {
     /// Everything this VM stored. While `base` is `Some` it holds only keys the
     /// page wrote (a key present in both reads as `own`'s value).
     own: ValueMap,
+    /// How many keys of `own` are ALSO in `base` (the page shadowed a builtin).
+    /// Only `insert` can add one while shared, and materializing drops the base,
+    /// so this only grows until `full_mut` resets it. It makes `len` O(1).
+    shadowed: usize,
 }
 
 impl Globals {
@@ -42,7 +46,7 @@ impl Globals {
 
     /// A map that starts as exactly the contents of `base`, shared.
     pub fn shared(base: Arc<ValueMap>) -> Self {
-        Self { base: Some(base), own: ValueMap::default() }
+        Self { base: Some(base), own: ValueMap::default(), shadowed: 0 }
     }
 
     /// True while this map still reads through a shared base.
@@ -68,6 +72,7 @@ impl Globals {
                 merged.insert(k, v);
             }
             self.own = merged;
+            self.shadowed = 0;
         }
         &mut self.own
     }
@@ -114,7 +119,13 @@ impl Globals {
             Some(base) => {
                 let key: Key = key.into_key();
                 let prev = self.own.insert(key.clone(), value);
-                prev.or_else(|| base.get(&key).cloned())
+                if prev.is_none() {
+                    if let Some(b) = base.get(&key) {
+                        self.shadowed += 1;
+                        return Some(b.clone());
+                    }
+                }
+                prev
             }
         }
     }
@@ -152,7 +163,7 @@ impl Globals {
     pub fn len(&self) -> usize {
         match &self.base {
             None => self.own.len(),
-            Some(b) => b.len() + self.own.keys().filter(|k| !b.contains_key(*k)).count(),
+            Some(b) => b.len() + self.own.len() - self.shadowed,
         }
     }
 
@@ -184,6 +195,6 @@ impl Globals {
 
 impl From<ValueMap> for Globals {
     fn from(own: ValueMap) -> Self {
-        Self { base: None, own }
+        Self { base: None, own, shadowed: 0 }
     }
 }
