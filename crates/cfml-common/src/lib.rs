@@ -36,3 +36,9 @@ pub mod vfs;
 pub mod vm;
 pub mod wildcard;
 pub mod xml_dom;
+
+/// At or below this many items, `removeDuplicates`/`listRemoveDuplicates` scan
+/// the seen keys linearly instead of building a `HashSet` (measured: a hash set
+/// costs ~20% more at 10 items and wins above ~30). Shared by the stdlib and
+/// the VM, which both implement a de-duplication.
+pub const DEDUP_LINEAR_MAX: usize = 16;

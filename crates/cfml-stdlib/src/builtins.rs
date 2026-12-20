@@ -7179,9 +7179,7 @@ fn fn_list_rest(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::string(rest.to_string()))
 }
 
-/// At or below this many items a linear scan of the seen-keys beats building a
-/// `HashSet` (measured: a hash set costs ~20% more at 10 items, wins above ~30).
-const DEDUP_LINEAR_MAX: usize = 16;
+use cfml_common::DEDUP_LINEAR_MAX;
 
 fn fn_list_remove_duplicates(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);

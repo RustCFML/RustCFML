@@ -33600,8 +33600,8 @@ impl CfmlVirtualMachine {
                     // length) — except for a handful of items, where building the
                     // set costs more than scanning.
                     let items = arr.snapshot();
-                    // Same cut-over as `listRemoveDuplicates` (`DEDUP_LINEAR_MAX` in the stdlib).
-                    let small = items.len() <= 16;
+                    // Same cut-over as `listRemoveDuplicates`.
+                    let small = items.len() <= cfml_common::DEDUP_LINEAR_MAX;
                     let mut seen_vec: Vec<String> = Vec::new();
                     let mut seen_set: HashSet<String> = HashSet::new();
                     let mut out: Vec<CfmlValue> = Vec::new();
