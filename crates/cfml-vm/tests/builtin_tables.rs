@@ -104,3 +104,26 @@ fn page_globals_and_removals_in_one_vm_do_not_reach_another() {
     assert!(matches!(b.globals.get("uCase"), Some(CfmlValue::Function(_))));
     assert!(b.globals.is_shared());
 }
+
+#[test]
+fn an_ordinary_page_leaves_the_builtin_map_and_globals_shared() {
+    // Guards the per-request win: a page that sets variables, defines and calls
+    // functions, uses structs/arrays and builtins must not make its VM copy the
+    // ~730-entry builtin map or the globals base. If a later change reaches
+    // `vm.builtins` / `vm.globals` through a `&mut` path on a hot route, this
+    // fails instead of silently becoming a per-request clone.
+    let tables = BuiltinTables::new(get_builtins(), get_builtin_functions());
+    let src = r#"
+        x = 1; s = { a: 1, b: [1,2,3] }; s.c = "z"; arrayAppend(s.b, 4);
+        function twice(n) { return n * 2; }
+        writeOutput(twice(x) & len("abc") & structKeyExists(s, "a") & arrayLen(s.b));
+        for (i = 1; i <= 3; i++) { x += i; }
+        writeOutput(uCase("done") & isDefined("x"));
+    "#;
+    let mut a = vm_with(&tables, src);
+    let fresh = vm_with(&tables, "");
+    a.execute().unwrap();
+    assert!(a.globals.is_shared(), "running an ordinary page copied the globals base");
+    assert!(a.builtins.shares_storage_with(&fresh.builtins), "running an ordinary page copied the builtin map");
+    assert!(a.get_output().starts_with("2"), "unexpected page output: {}", a.get_output());
+}
