@@ -2542,14 +2542,53 @@ fn build_builtin_index(builtins: &HashMap<String, BuiltinFunction>) -> BuiltinNa
 /// each new VM with [`CfmlVirtualMachine::install_builtin_tables`].
 pub struct BuiltinTables {
     globals: ValueMap,
-    builtins: HashMap<String, BuiltinFunction>,
-    names_lc: BuiltinNameIndex,
+    builtins: BuiltinMap,
+    names_lc: Arc<BuiltinNameIndex>,
+}
+
+/// The builtin dispatch map, shared between VMs until one of them changes it.
+///
+/// Every request VM starts from the same ~730 builtins. Cloning that map (and the
+/// lowercased index beside it) per VM, then freeing it again, was ~16% of a
+/// Hello World request. This wrapper holds the map behind an `Arc`: a new VM
+/// takes a pointer, reads go straight through `Deref`, and the first WRITE to a
+/// VM's map (an embedder's `vm.builtins.insert`, `register_native_fn`, an
+/// extension) copies it (`Arc::make_mut`), so a VM can never change what another
+/// VM sees. The VM's own `builtins` field keeps its public `HashMap` API.
+#[derive(Clone, Default)]
+pub struct BuiltinMap(Arc<HashMap<String, BuiltinFunction>>);
+
+impl BuiltinMap {
+    pub fn new(map: HashMap<String, BuiltinFunction>) -> Self {
+        Self(Arc::new(map))
+    }
+    /// True when this and `other` are the same shared allocation (no VM has
+    /// written to either since they were cloned).
+    pub fn shares_storage_with(&self, other: &BuiltinMap) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for BuiltinMap {
+    type Target = HashMap<String, BuiltinFunction>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for BuiltinMap {
+    /// Any `&mut` access copies the map first if another VM still shares it.
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 impl BuiltinTables {
     pub fn new(globals: ValueMap, builtins: HashMap<String, BuiltinFunction>) -> Self {
-        let names_lc = build_builtin_index(&builtins);
-        Self { globals, builtins, names_lc }
+        let names_lc = Arc::new(build_builtin_index(&builtins));
+        Self { globals, builtins: BuiltinMap::new(builtins), names_lc }
     }
 }
 
@@ -2565,7 +2604,7 @@ pub struct CfmlVirtualMachine {
     /// class name is skipped while this is zero, which is nearly always: the
     /// construction finalize takes its template straight back out.
     pub component_template_globals: usize,
-    pub builtins: HashMap<String, BuiltinFunction>,
+    pub builtins: BuiltinMap,
     /// ASCII-lowercased index of `builtins`' keys, for the case-insensitive
     /// "is this name a builtin?" probe on the `LoadLocalKey`/`LoadVariablesKey`
     /// peephole — the hottest path in the engine.
@@ -2597,7 +2636,7 @@ pub struct CfmlVirtualMachine {
     /// represent. Those — and only those — keep the exact-match-first probe, so
     /// resolution is unchanged for them while the other ~700 names stay on the
     /// single-probe path.
-    builtin_names_lc: BuiltinNameIndex,
+    builtin_names_lc: Arc<BuiltinNameIndex>,
     builtin_lc_src_len: usize,
     /// A native module re-registered a compiled-in builtin's name (see
     /// `register_native_fn`): disables the per-`Name` entry-point cache.
@@ -5773,8 +5812,8 @@ impl CfmlVirtualMachine {
             program,
             globals: ValueMap::default(),
             component_template_globals: 0,
-            builtins: HashMap::new(),
-            builtin_names_lc: HashMap::default(),
+            builtins: BuiltinMap::default(),
+            builtin_names_lc: Arc::default(),
             native_overrides_builtin: false,
             pure_builtin_routes: FxHashMap::default(),
             builtin_lc_src_len: usize::MAX, // no index yet — probe takes the slow path
@@ -8072,7 +8111,7 @@ impl CfmlVirtualMachine {
     /// `builtins` field MUST call this afterwards, otherwise the hot-path probe
     /// silently falls back to the O(n) scan it exists to replace.
     pub fn refresh_builtin_index(&mut self) {
-        self.builtin_names_lc = build_builtin_index(&self.builtins);
+        self.builtin_names_lc = Arc::new(build_builtin_index(&self.builtins));
         self.builtin_lc_src_len = self.builtins.len();
     }
 

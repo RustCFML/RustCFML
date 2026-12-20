@@ -44,3 +44,44 @@ fn installing_into_a_vm_with_globals_keeps_them() {
     vm.execute().unwrap();
     assert_eq!(vm.get_output(), "3");
 }
+
+fn vm_with(tables: &BuiltinTables, src: &str) -> CfmlVirtualMachine {
+    let program = CfmlCompiler::new().compile(Parser::new(src.to_string()).parse().unwrap());
+    let mut vm = CfmlVirtualMachine::new(program);
+    vm.install_builtin_tables(tables);
+    vm
+}
+
+fn native_probe(_: Vec<cfml_common::dynamic::CfmlValue>) -> cfml_common::dynamic::CfmlResult {
+    Ok(cfml_common::dynamic::CfmlValue::string("native".to_string()))
+}
+
+#[test]
+fn vms_share_the_builtin_map_until_one_writes() {
+    let tables = BuiltinTables::new(get_builtins(), get_builtin_functions());
+    let mut a = vm_with(&tables, r#"writeOutput(len("a"));"#);
+    let b = vm_with(&tables, r#"writeOutput(len("bb"));"#);
+    let c = vm_with(&tables, r#"writeOutput(len("ccc"));"#);
+    assert!(a.builtins.shares_storage_with(&b.builtins), "a fresh VM must not copy the map");
+    assert!(b.builtins.shares_storage_with(&c.builtins));
+    // A writes: it gets its own copy; B and C are untouched and still share.
+    a.register_native_fn("pocNativeProbe", native_probe);
+    assert!(!a.builtins.shares_storage_with(&b.builtins));
+    assert!(b.builtins.shares_storage_with(&c.builtins));
+    assert!(a.builtins.contains_key("pocNativeProbe"));
+    assert!(!b.builtins.contains_key("pocNativeProbe"), "a registration leaked into another VM");
+    assert!(!c.builtins.contains_key("pocNativeProbe"));
+}
+
+#[test]
+fn a_native_function_registered_in_one_vm_is_not_callable_in_another() {
+    let tables = BuiltinTables::new(get_builtins(), get_builtin_functions());
+    let mut a = vm_with(&tables, r#"writeOutput(pocNativeProbe());"#);
+    a.register_native_fn("pocNativeProbe", native_probe);
+    a.execute().unwrap();
+    assert_eq!(a.get_output(), "native");
+    let mut b = vm_with(&tables, r#"writeOutput(pocNativeProbe());"#);
+    assert!(b.execute().is_err(), "the second VM must not see the first VM's native function");
+    // and the lowercased name index of a fresh VM does not know it either
+    assert_eq!(run(&tables, r#"writeOutput(isDefined("pocNativeProbe") ? "yes" : "no");"#), "no");
+}
