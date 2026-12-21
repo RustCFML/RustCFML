@@ -500,7 +500,10 @@ fn fmt_params_html(params: &[QueryParam]) -> String {
 ///
 /// * `data-rcfml-tog="cls"` — flip everything in one group; the control's
 ///   `+`/`−` indicator is the control itself when it is a link, else its
-///   first link (a section heading).
+///   first link (a section heading). Groups nest (the memory breakdown): a
+///   row carries the class of EVERY group above it and names its own in
+///   `data-rcfml-in`, so opening a group shows only its direct rows while
+///   closing one hides everything beneath it and resets their toggles.
 /// * `data-rcfml-togall="rowCls togCls"` — flip every group at once and
 ///   re-sync the individual toggles so their icons can't disagree with the
 ///   screen.
@@ -520,7 +523,9 @@ function all(c){return r.querySelectorAll('.'+c);}\
 function setTog(a,open){if(!a)return;a.setAttribute('data-open',open?'1':'0');a.textContent=open?'\u{2212}':'+';}\
 function ind(el){return el.tagName==='A'?el:el.getElementsByTagName('a')[0];}\
 function tog(el,c){var a=ind(el),open=!a||a.getAttribute('data-open')!=='1',els=all(c),i;\
-for(i=0;i<els.length;i++){els[i].style.display=open?'':'none';}setTog(a,open);}\
+for(i=0;i<els.length;i++){var g=els[i].getAttribute('data-rcfml-in');\
+if(open){if(g===null||g===c)els[i].style.display='';}\
+else{els[i].style.display='none';if(g!==null)setTog(els[i].getElementsByTagName('a')[0],false);}}setTog(a,open);}\
 function togAll(el,rc,tc){var a=ind(el),open=!a||a.getAttribute('data-open')!=='1',rows=all(rc),togs=all(tc),i;\
 for(i=0;i<rows.length;i++){rows[i].style.display=open?'':'none';}\
 for(i=0;i<togs.length;i++){setTog(togs[i],open);}setTog(a,open);}\
@@ -729,6 +734,8 @@ pub struct MemoryPart {
     pub depth: u8,
     pub name: String,
     pub bytes: u64,
+    /// Member counts and the like.
+    pub detail: String,
 }
 
 /// Bytes as `1.23 MB` / `456.7 KB` / `89 B`.
@@ -1366,39 +1373,52 @@ fn render_process_memory(s: &mut String, m: &MemoryPanel) {
         // numbers.
         s.push_str("<tr><td style=\"border:0\"></td><td style=\"padding:2px 0 4px 12px;border:0\">\n");
         s.push_str(&format!(
-            "<table border=\"1\" cellspacing=\"0\" cellpadding=\"3\" style=\"border-collapse:collapse\">\n<tr><th>size</th><th>what</th><th>measured where the engine can, otherwise estimated from the data structures; refreshed at most every 30 s ({} s old)</th></tr>\n",
+            "<table border=\"1\" cellspacing=\"0\" cellpadding=\"3\" style=\"border-collapse:collapse\">\n<tr><th></th><th>size</th><th>what</th><th>measured where the engine can, otherwise estimated from the data structures; refreshed at most every 30 s ({} s old)</th></tr>\n",
             m.pots_age_secs
         ));
-        for p in &m.pots {
-            // A pot with a breakdown expands in place: a native <details>, so
-            // it needs no script and works under any Content-Security-Policy.
-            let what = if p.parts.is_empty() {
-                esc(&p.name)
+        for (pi, p) in m.pots.iter().enumerate() {
+            // A pot with a breakdown gets the same `+` the Files table uses,
+            // and its parts are rows of this table beneath it, collapsed.
+            let root = format!("rcfml-mp{}", pi);
+            let toggle = if p.parts.is_empty() {
+                String::new()
             } else {
-                let mut t = format!(
-                    "<details><summary style=\"cursor:pointer\">{}</summary>\
-                     <table cellspacing=\"0\" cellpadding=\"2\" style=\"border-collapse:collapse;margin:3px 0 2px 0\">\n",
-                    esc(&p.name)
-                );
-                for part in &p.parts {
-                    t.push_str(&format!(
-                        "<tr><td class=\"txt-r\" style=\"border:0;white-space:nowrap\">{}</td>\
-                         <td style=\"border:0;padding-left:{}px\">{}{}</td></tr>\n",
-                        fmt_bytes(part.bytes),
-                        8 + 14 * u32::from(part.depth),
-                        if part.depth > 0 { "&rsaquo; " } else { "" },
-                        esc(&part.name)
-                    ));
-                }
-                t.push_str("</table></details>");
-                t
+                tog_link(&root, "", "show what this is made of")
             };
             s.push_str(&format!(
-                "<tr><td class=\"txt-r\" style=\"vertical-align:top\">{}</td><td>{}</td><td style=\"vertical-align:top\">{}</td></tr>\n",
+                "<tr><td style=\"text-align:center;width:1em\">{}</td><td class=\"txt-r\" style=\"white-space:nowrap\">{}</td><td>{}</td><td>{}</td></tr>\n",
+                toggle,
                 fmt_bytes(p.bytes),
-                what,
+                esc(&p.name),
                 esc(&p.detail)
             ));
+            // `groups[d]` is the group a part at depth `d` belongs to: the
+            // pot's for depth 0, else the one its parent opens.
+            let mut groups: Vec<String> = vec![root.clone()];
+            for (i, part) in p.parts.iter().enumerate() {
+                let d = usize::from(part.depth).min(groups.len() - 1);
+                groups.truncate(d + 1);
+                let has_kids = p.parts.get(i + 1).is_some_and(|n| usize::from(n.depth) > d);
+                let own = format!("{}-{}", root, i);
+                let toggle = if has_kids {
+                    tog_link(&own, "", "show the members")
+                } else {
+                    String::new()
+                };
+                s.push_str(&format!(
+                    "<tr class=\"{} rcfml-sub\" data-rcfml-in=\"{}\" style=\"display:none;color:#555\"><td style=\"text-align:center\">{}</td><td class=\"txt-r\" style=\"white-space:nowrap\">{}</td><td style=\"padding-left:{}px\">&#8627; {}</td><td>{}</td></tr>\n",
+                    groups.join(" "),
+                    groups[d],
+                    toggle,
+                    fmt_bytes(part.bytes),
+                    22 + 18 * d,
+                    esc(&part.name),
+                    esc(&part.detail)
+                ));
+                if has_kids {
+                    groups.push(own);
+                }
+            }
         }
         s.push_str("</table>\n</td></tr>\n");
     };
@@ -2084,9 +2104,9 @@ mod tests {
                     bytes: 3 * 1024 * 1024,
                     detail: "1 application, 2 keys".into(),
                     parts: vec![
-                        MemoryPart { depth: 0, name: "wireBox".into(), bytes: 2 * 1024 * 1024 },
-                        MemoryPart { depth: 1, name: "variables.binder".into(), bytes: 1024 * 1024 },
-                        MemoryPart { depth: 0, name: "<b>".into(), bytes: 1024 },
+                        MemoryPart { depth: 0, name: "wireBox".into(), bytes: 2 * 1024 * 1024, detail: "19 members".into() },
+                        MemoryPart { depth: 1, name: "variables.binder".into(), bytes: 1024 * 1024, detail: String::new() },
+                        MemoryPart { depth: 0, name: "<b>".into(), bytes: 1024, detail: String::new() },
                     ],
                 },
             ],
@@ -2104,10 +2124,15 @@ mod tests {
             "Compiled code",
             // A pot with a breakdown expands in place, members indented and
             // escaped.
-            "<details><summary style=\"cursor:pointer\">Application scopes</summary>",
-            "padding-left:8px\">wireBox</td>",
-            "padding-left:22px\">&rsaquo; variables.binder</td>",
-            "&lt;b&gt;",
+            // A pot with a breakdown gets the Files table's `+`; its parts are
+            // collapsed rows beneath it, nested by group, names escaped.
+            "data-rcfml-tog=\"rcfml-mp1\" title=\"show what this is made of\"",
+            "<tr class=\"rcfml-mp1 rcfml-sub\" data-rcfml-in=\"rcfml-mp1\" style=\"display:none;color:#555\">",
+            "data-rcfml-tog=\"rcfml-mp1-0\" title=\"show the members\"",
+            "<td style=\"padding-left:22px\">&#8627; wireBox</td><td>19 members</td>",
+            "<tr class=\"rcfml-mp1 rcfml-mp1-0 rcfml-sub\" data-rcfml-in=\"rcfml-mp1-0\"",
+            "<td style=\"padding-left:40px\">&#8627; variables.binder</td>",
+            "&#8627; &lt;b&gt;",
             "data-rcfml-sort=\"5\" title=\"sort by alloc KB\"",
         ] {
             assert!(html.contains(needle), "missing {needle:?}");

@@ -248,7 +248,12 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
         parts: flatten_parts(app_nodes, app_bytes),
         name: "Application scopes".to_string(),
         bytes: app_bytes,
-        detail: format!("{} application{}, {} keys", apps.len(), if apps.len() == 1 { "" } else { "s" }, app_keys),
+        detail: format!(
+            "{} application{}, {} keys; a value reachable from several places is counted under the first that reaches it",
+            apps.len(),
+            if apps.len() == 1 { "" } else { "s" },
+            app_keys
+        ),
     });
 
     let server_bytes = ss.server_scope.with_read(|m| {
@@ -383,17 +388,22 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
 struct PartNode {
     name: String,
     bytes: u64,
+    /// Members of a struct or component instance; `0` for anything else.
+    members: usize,
     kids: Vec<PartNode>,
 }
 
 /// How far below an application-scope key the breakdown follows members. A
 /// DI container holds nearly everything under one key (`wireBox`), so the key
-/// alone says nothing; three levels reach the registry inside it.
-const PART_DEPTH: u8 = 3;
-/// Top-level entries shown, and the share of the pot a deeper member needs to
-/// earn a line.
-const PART_TOP: usize = 20;
-const PART_MIN_SHARE: u64 = 20; // 1/20th = 5%
+/// alone says nothing; five levels reach the individual entries of the
+/// registry inside it.
+const PART_DEPTH: u8 = 5;
+/// Rows shown under any one parent, largest first; the rest are summed into
+/// one closing row.
+const PART_ROWS: usize = 20;
+/// The share of the pot a member needs before ITS members are listed (a
+/// hundredth). Keeps the page small: nothing worth opening is below it.
+const PART_OPEN_SHARE: u64 = 100;
 
 /// Size `v` exactly as `CfmlValue::approx_heap_bytes` does (same `seen`, so a
 /// shared store is still counted once, under whoever reaches it first), keeping
@@ -402,7 +412,7 @@ const PART_MIN_SHARE: u64 = 20; // 1/20th = 5%
 fn part_node(v: &CfmlValue, name: String, depth: u8, seen: &mut HashSet<usize>) -> PartNode {
     use cfml_common::container_size::{STRUCT_BASE, STRUCT_ENTRY};
     if depth >= PART_DEPTH {
-        return PartNode { name, bytes: v.approx_heap_bytes(seen) as u64, kids: Vec::new() };
+        return PartNode { name, bytes: v.approx_heap_bytes(seen) as u64, members: 0, kids: Vec::new() };
     }
     let members = |st: &cfml_common::dynamic::CfmlStruct,
                    prefix: &str,
@@ -447,42 +457,42 @@ fn part_node(v: &CfmlValue, name: String, depth: u8, seen: &mut HashSet<usize>) 
         }
         other => other.approx_heap_bytes(seen) as u64,
     };
-    // A container says how many members it has: a registry of 500 small
-    // entries reads very differently from one large one.
-    let name = if count > 1 { format!("{} ({} members)", name, count) } else { name };
-    PartNode { name, bytes, kids }
+    PartNode { name, bytes, members: count, kids }
 }
 
-/// The tree as display lines: the largest [`PART_TOP`] top-level entries, each
-/// followed by the members below it that hold at least a twentieth of the pot,
-/// largest first. Entries past the cut are summed into one closing line.
-fn flatten_parts(mut top: Vec<PartNode>, pot_bytes: u64) -> Vec<MemoryPart> {
-    fn push(node: PartNode, depth: u8, floor: u64, out: &mut Vec<MemoryPart>) {
-        out.push(MemoryPart { depth, name: node.name, bytes: node.bytes });
-        let mut kids = node.kids;
-        kids.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-        for k in kids {
-            if k.bytes >= floor {
-                push(k, depth + 1, floor, out);
+/// The tree as display rows, depth-first. Under every parent: its largest
+/// [`PART_ROWS`] members, then one row summing the rest. Every top-level key
+/// is listed (up to that many), so the rows agree with the key count beside
+/// the pot; a member's own members follow it only when it holds at least a
+/// hundredth of the pot.
+fn flatten_parts(top: Vec<PartNode>, pot_bytes: u64) -> Vec<MemoryPart> {
+    fn push_all(mut nodes: Vec<PartNode>, depth: u8, floor: u64, what: &str, out: &mut Vec<MemoryPart>) {
+        nodes.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        let rest: Vec<PartNode> =
+            if nodes.len() > PART_ROWS { nodes.split_off(PART_ROWS) } else { Vec::new() };
+        for n in nodes {
+            out.push(MemoryPart {
+                depth,
+                name: n.name,
+                bytes: n.bytes,
+                // A registry of 500 small entries reads very differently from
+                // one large one.
+                detail: if n.members > 0 { format!("{} members", n.members) } else { String::new() },
+            });
+            if n.bytes >= floor && !n.kids.is_empty() {
+                push_all(n.kids, depth + 1, floor, "members", out);
             }
         }
+        if !rest.is_empty() {
+            out.push(MemoryPart {
+                depth,
+                name: format!("{} more {}", rest.len(), what),
+                bytes: rest.iter().map(|n| n.bytes).sum(),
+                detail: String::new(),
+            });
+        }
     }
-    if top.is_empty() {
-        return Vec::new();
-    }
-    top.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    let floor = (pot_bytes / PART_MIN_SHARE).max(1);
     let mut out = Vec::new();
-    let rest: Vec<PartNode> = if top.len() > PART_TOP { top.split_off(PART_TOP) } else { Vec::new() };
-    for n in top {
-        push(n, 0, floor, &mut out);
-    }
-    if !rest.is_empty() {
-        out.push(MemoryPart {
-            depth: 0,
-            name: format!("{} more keys", rest.len()),
-            bytes: rest.iter().map(|n| n.bytes).sum(),
-        });
-    }
+    push_all(top, 0, (pot_bytes / PART_OPEN_SHARE).max(1), "keys", &mut out);
     out
 }
