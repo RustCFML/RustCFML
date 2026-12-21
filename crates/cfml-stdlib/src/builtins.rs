@@ -5257,7 +5257,19 @@ fn fn_struct_sort(args: Vec<CfmlValue>) -> CfmlResult {
         } else {
             None
         };
-        let keys: Vec<String> = s.keys();
+        // A Java-map shim (`createObject("java","java.util.concurrent.ConcurrentHashMap")`)
+        // carries engine markers (`__java_class`, `__java_shim`) beside its
+        // entries. They are not entries: sorting them made every
+        // `structSort( map, type, order, path )` throw "Can't cast Object type
+        // [String] to a value of type [collection]" on the `__java_class`
+        // string. CacheBox's eviction policies sort exactly such a map
+        // (`MetadataIndexer.getSortedKeys`), so no CacheBox cache could evict:
+        // each one grew without bound and logged an error per failed eviction.
+        let keys: Vec<String> = if s.contains_key("__java_shim") {
+            s.keys().into_iter().filter(|k| !k.starts_with("__")).collect()
+        } else {
+            s.keys()
+        };
         // Decorate → sort → undecorate. The sort key for each entry is derived
         // ONCE, never inside the comparator: `sort_by` calls the comparator
         // O(n log n) times, so deriving there re-did the work for every compare.

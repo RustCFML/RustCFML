@@ -340,6 +340,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_arraysort_left_right_keys.cfm" />
 <cf_runtest file="stdlib/test_dedup_listsort_keys.cfm" />
 <cf_runtest file="stdlib/test_sort_unsortable_values.cfm" />
+<cf_runtest file="stdlib/test_structsort_java_map_shim.cfm" />
 <cf_runtest file="stdlib/test_lucee_structfindvalue_paths.cfm" />
 <cf_runtest file="stdlib/test_nocase_scans_semantics.cfm" />
 <cf_runtest file="stdlib/test_file_io.cfm" />
