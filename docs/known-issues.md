@@ -97,6 +97,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 |---|---|---|
 | [8](#8) | wasm / CLI restrictions | 🌍 |
 | [121](#121) | SQL Server needs TLS 1.2+; rustls on every platform (macOS could not connect over TLS before) | 🌍 |
+| [126](#126) | `java.util` collections (ArrayList, HashSet, TreeSet…): `subList`/`headSet` are copies, no `stream()`, a few Lucee-isms | 🏗 |
 
 
 ---
@@ -4776,3 +4777,36 @@ Where RustCFML differs from Lucee (deliberately left as is):
   first modifier; Lucee's quirks for those spellings (`final` read as the return
   type, parse errors) are not reproduced, nor is its parse error for
   `abstract final component`.
+
+<a id="126"></a>
+
+## 126. `java.util` collections: a few Java behaviours that differ from Lucee 🏗
+
+`createObject("java", "java.util.ArrayList" | "LinkedList" | "HashSet" |
+"LinkedHashSet" | "TreeSet")` return real reference objects (see
+`docs/java-shims.md`). Where they deliberately differ from the JVM/Lucee:
+
+- **`subList`, `headSet`, `tailSet`, `subSet`, `descendingSet` return detached
+  copies**, not write-through views. `list.subList(a, b).clear()` does not
+  shrink `list` here.
+- **`stream()`, `parallelStream()`, `spliterator()` are not supported** and throw.
+- **`serializeJSON(set)`** produces a JSON array. Lucee serialises a `Set` as a
+  bean (`{"mpty":false}`, from the `isEmpty` getter), which is a Lucee defect not
+  worth reproducing.
+- **`"x" & set`, `javacast("string", set)` and `len(set)`** do not use the set's
+  `toString()` form (Lucee does; `len(set)` there is the length of `"[a, b]"`).
+  Call `set.toString()`.
+- **Numbers**: `Int` is a `Long` and `Double` a `Double`, but which one a numeric
+  *literal* becomes is each engine's own boxing choice (Lucee gives `Long` for
+  some small integers and `Double` for others in the same array literal), so
+  `HashSet` order and `TreeSet` mixed-type errors for number elements can differ
+  from Lucee. Strings, booleans and same-literal numbers agree.
+- **A `List` is passed to a BIF as a snapshot.** `arrayAppend(list, x)` and the
+  other mutating array BIFs write the snapshot back, so a callback that
+  modifies the same list while a BIF iterates it is not seen mid-iteration.
+- **`list.remove(n)` removes by value**, never by index, exactly as on Lucee
+  (a CFML number is a boxed `Double`, which selects `remove(Object)`);
+  `javacast("int", n)` is not distinguishable here, so `remove(int)` is
+  unreachable.
+- **`isEmpty(set)`** is false even for an empty set (Lucee reads the `"[]"`
+  string form); use `set.isEmpty()` or `arrayIsEmpty(set)`.
