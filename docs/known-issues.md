@@ -84,6 +84,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 | [50](#50) | AntiSamy sanitiser — cosmetic divergences from the Java library | 🏗 edges |
 | [51](#51) | Tag-mode parsing — two constructs compile here that Lucee rejects | 🏗 edges |
 | [53](#53) | `private`/`package` methods are gated on CALLS, not on member reads | 🏗 edges |
+| [127](#127) | Abstract/`final` functions and interface signatures are enforced at instantiation, with a few differences from Lucee | 🏗 edges |
 | [122](#122) | A page-level closure called on a later request has lost the page's `variables` | 🏗 open |
 | [123](#123) | A closure kept in a function local loses its captures when an inner closure calls it | ✅ resolved (v0.752.1) |
 | [118](#118) | Markdown: safe by default (unlike BoxLang), reference links resolved | 🏗 by design |
@@ -4631,3 +4632,51 @@ raises it from the load, which is the only sensible outcome), and the error's
 
 Tests: `tests/oop/test_static_block_throws.cfm` (also green on Lucee 7.1.2.191),
 `crates/cfml-vm/tests/static_block_throws.rs`.
+
+<a id="127"></a>
+
+## 127. Abstract functions, `final` functions and interface signatures are enforced at instantiation, as on Lucee — and where RustCFML is stricter or more lenient 🏗
+
+RustCFML now checks these when a component is instantiated (`new`,
+`createObject("component", …)`), with Lucee 7.1's exception types and wording
+(verified on 7.1.2.191), and reports a function's `modifier` in its metadata:
+
+- A concrete component that does not implement an inherited `abstract` function
+  (or an interface function) throws `type=application`, `component [X] does not
+  implement the function [f()] of the abstract component/interface [<path>]`.
+  **Behaviour change:** a missing interface function used to be `type=expression`,
+  `Component 'X' does not implement method 'f' required by interface 'I'`.
+- The implementation's declaration must match the abstract/interface one (access
+  at least as visible, same return type, same argument count, types, names and
+  `required`; defaults are not compared). Mismatches throw `function [f()] of
+  component [<path>] does not match the function declaration [f(numeric x)] of
+  the abstract component/interface [<path>]` with Lucee's `detail`
+  (`access [private] has to be at least [public]`, `return type […]`, `not the
+  same argument count`, `argument type|name […]`, `argument [x] should [not] be
+  required`). Return types and argument types compare strictly (`any` is not
+  `string`), as on Lucee.
+- `abstract function` in a component that is not abstract throws `the abstract
+  function [F] is not allowed within the no abstract component [<path>]`.
+- Overriding a `final` function throws `the function [F] from component [<path>]
+  tries to override a final method with the same name from component [<path>]`.
+- Function metadata carries `modifier` (`abstract`, `final` or `""`);
+  `getComponentMetadata(x).properties` is always an array. The documented
+  `modifier="abstract|final"` attribute works on `<cfcomponent>`, `<cffunction>`
+  and script `component` / `function … modifier="…"`.
+
+Where RustCFML differs from Lucee (deliberately left as is):
+
+- **Stricter:** `component abstract="true"` / `<cfcomponent abstract="true">` and
+  `final="true"` are enforced (cannot instantiate / cannot extend). Lucee only
+  enforces the keyword form (`abstract component`) and `modifier="…"`; the
+  `abstract=`/`final=` attributes are undocumented there and ignored.
+  Likewise `<cffunction abstract="true">` stays a plain attribute here, as on Lucee.
+- **More lenient:** `getComponentMetadata()` of an invalid component does not
+  throw (Lucee does); building it here would run the pseudo-constructor.
+  An abstract function in a component declared abstract only through the
+  `abstract="true"` attribute is accepted (Lucee rejects it). Generated property
+  accessors are not signature-checked against an interface (Lucee compares their
+  return type with the interface's). Combined `abstract final function` keeps the
+  first modifier; Lucee's quirks for those spellings (`final` read as the return
+  type, parse errors) are not reproduced, nor is its parse error for
+  `abstract final component`.
