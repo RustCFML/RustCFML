@@ -1457,4 +1457,7 @@ if ( !isRustCFML() ) {
       the parked attributes outlived the write that replaced them (GH #486). --->
 <cf_runtest file="server/test_cookie_overwrite_after_struct_form.cfm" />
 
+<!--- Engine difference from Lucee: a variables.X assignment beside a function x() under `extends`. --->
+<cf_runtest file="oop/test_extends_variables_fn_same_name.cfm" />
+
 <cfscript> printSummary(); </cfscript>
