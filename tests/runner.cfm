@@ -330,6 +330,8 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_date_precision.cfm" rustcfmlOnly="true" />
 <cf_runtest file="stdlib/test_deserializejson_key_order.cfm" />
 <cf_runtest file="stdlib/test_deserializejson_float_precision.cfm" />
+<cf_runtest file="stdlib/test_deserializejson_number_range.cfm" />
+<cf_runtest file="core/test_struct_literal_empty_key.cfm" />
 <cf_runtest file="stdlib/test_json.cfm" />
 <cf_runtest file="stdlib/test_serialize.cfm" />
 <cf_runtest file="stdlib/test_serializejson_control_chars.cfm" />

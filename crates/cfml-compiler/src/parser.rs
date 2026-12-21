@@ -8557,6 +8557,14 @@ impl Parser {
                         _ => self.parse_ternary()?,
                     };
 
+                    // A key that consumed nothing (`{:}`, `{: 1}`, `{= 1}`) is a
+                    // syntax error on Lucee ("Invalid Construct"). `parse_primary`
+                    // returns `Empty` for a token it cannot start an expression
+                    // with, which used to become a struct with one `""` key.
+                    if matches!(key, Expression::Empty) {
+                        return Err(self.parse_error("Syntax Error, Invalid Construct"));
+                    }
+
                     // Support both : and = for struct initialization
                     if self.match_token(&Token::Colon) || self.match_token(&Token::Equal) {
                         let value = self.parse_expression()?;
