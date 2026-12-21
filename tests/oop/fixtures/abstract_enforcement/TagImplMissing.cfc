@@ -1,0 +1,2 @@
+<cfcomponent implements="TagIfNeed">
+</cfcomponent>

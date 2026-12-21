@@ -1,0 +1,2 @@
+<cfcomponent extends="ModTagAbstract">
+</cfcomponent>
