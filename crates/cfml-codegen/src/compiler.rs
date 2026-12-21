@@ -113,7 +113,7 @@ pub struct CfmlCompiler {
     /// `transaction { }` / `lock { }` / `try/finally` the jump escapes) before
     /// jumping, exactly as a `return` does. Skipping them left a transaction
     /// neither committed nor rolled back (GH #308).
-    loop_stack: Vec<(Vec<usize>, Vec<usize>, bool, usize, usize)>,
+    loop_stack: Vec<(Vec<usize>, Vec<usize>, bool, usize, usize, usize)>,
     /// Custom-tag pairs currently open in the statement stream, innermost last;
     /// each entry is the instruction index of that pair's body. Pushed by a
     /// lowered `__cfcustomtag_start(...)` statement and popped by its matching
@@ -126,6 +126,16 @@ pub struct CfmlCompiler {
     /// runtime Return op does not run finallys; a `rethrow` in a catch runs the
     /// innermost (its own try's) finally before propagating.
     finally_stack: Vec<Vec<Statement>>,
+    /// One entry per `try` whose BODY is currently being compiled (innermost
+    /// last): `finally_stack.len()` just before that try's own finally was
+    /// pushed, and whether it has a finally (which then sits at that index). Each such try has a live runtime handler (`TryStart`) that only
+    /// the fall-through path's `TryEnd` removes, so a `break`/`continue` that
+    /// leaves the body must emit the `TryEnd` itself or the handler leaks and
+    /// catches an unrelated later exception. A catch body is not tracked: its
+    /// handler is already consumed. Isolated per function body like
+    /// `finally_stack`. The 6th `loop_stack` element is this stack's length
+    /// when the frame was entered.
+    open_tries: Vec<(usize, bool)>,
     /// Names of the catch variables for the enclosing catch clauses currently
     /// being compiled (innermost last). GH #244: `rethrow` re-raises the
     /// exception caught by its enclosing catch clause; the runtime
@@ -2023,6 +2033,7 @@ impl CfmlCompiler {
             loop_stack: Vec::new(),
             tag_pair_stack: Vec::new(),
             finally_stack: Vec::new(),
+            open_tries: Vec::new(),
             catch_var_stack: Vec::new(),
             function_depth: 0,
             local_scope_depth: 0,
@@ -3061,20 +3072,36 @@ impl CfmlCompiler {
     /// `transaction { }` / `lock { }` / `try {} finally {}` skipped the cleanup
     /// entirely — the transaction was neither committed nor rolled back and its
     /// connection stayed open for the rest of the request (GH #308).
-    fn emit_finallys_above(&mut self, frame_depth: usize, instructions: &mut Vec<BytecodeOp>) {
-        if self.finally_stack.len() <= frame_depth {
-            return;
-        }
-        // Detach the ones being emitted so a `return`/`rethrow` inside one of
-        // them does not re-emit the very finally that contains it (the same
-        // self-reference guard the `return` path uses).
+    fn emit_finallys_above(
+        &mut self,
+        frame_depth: usize,
+        try_depth: usize,
+        instructions: &mut Vec<BytecodeOp>,
+    ) {
+        // Interleave innermost first: a try's `TryEnd` precedes its own finally
+        // (the finally runs outside the handler) but follows every inner one.
+        let saved_tries_len = self.open_tries.clone();
         let saved = std::mem::take(&mut self.finally_stack);
-        for fb in saved[frame_depth..].iter().rev() {
-            for s in fb {
+        for i in (frame_depth..saved.len()).rev() {
+            while self.open_tries.len() > try_depth
+                && self
+                    .open_tries
+                    .last()
+                    .is_some_and(|&(m, has_fin)| m > i || (m == i && has_fin))
+            {
+                self.open_tries.pop();
+                instructions.push(BytecodeOp::TryEnd);
+            }
+            for s in &saved[i] {
                 self.compile_statement(s, instructions);
             }
         }
+        while self.open_tries.len() > try_depth {
+            self.open_tries.pop();
+            instructions.push(BytecodeOp::TryEnd);
+        }
         self.finally_stack = saved;
+        self.open_tries = saved_tries_len;
     }
 
     fn emit_break_out_of_closure(&mut self, instructions: &mut Vec<BytecodeOp>) {
@@ -3578,8 +3605,10 @@ impl CfmlCompiler {
                     // and swallow the rest of the page.
                     self.emit_abandon_tag_pairs(entry_depth, instructions);
                 }
-                if let Some(finally_depth) = self.loop_stack.last().map(|c| c.4) {
-                    self.emit_finallys_above(finally_depth, instructions);
+                if let Some((finally_depth, try_depth)) =
+                    self.loop_stack.last().map(|c| (c.4, c.5))
+                {
+                    self.emit_finallys_above(finally_depth, try_depth, instructions);
                 }
                 if let Some(loop_ctx) = self.loop_stack.last_mut() {
                     // Push a placeholder jump that will be patched to the loop exit.
@@ -3604,10 +3633,10 @@ impl CfmlCompiler {
                 {
                     self.emit_abandon_tag_pairs(entry_depth, instructions);
                 }
-                if let Some(finally_depth) =
-                    self.loop_stack.iter().rev().find(|c| c.2).map(|c| c.4)
+                if let Some((finally_depth, try_depth)) =
+                    self.loop_stack.iter().rev().find(|c| c.2).map(|c| (c.4, c.5))
                 {
-                    self.emit_finallys_above(finally_depth, instructions);
+                    self.emit_finallys_above(finally_depth, try_depth, instructions);
                 }
                 if let Some(loop_ctx) = self.loop_stack.iter_mut().rev().find(|c| c.2) {
                     let idx = instructions.len();
@@ -4203,6 +4232,7 @@ impl CfmlCompiler {
             true,
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
+            self.open_tries.len(),
         ));
 
             for s in &for_stmt.body {
@@ -4227,7 +4257,7 @@ impl CfmlCompiler {
                 _ => unreachable!("compile_for exit jump slot has unexpected op"),
             }
 
-            let (break_indices, continue_indices, _, _, _) = self.loop_stack.pop().unwrap();
+            let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
             for idx in break_indices {
                 instructions[idx] = BytecodeOp::Jump(loop_end);
             }
@@ -4262,6 +4292,7 @@ impl CfmlCompiler {
             true,
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
+            self.open_tries.len(),
         ));
 
         for s in body {
@@ -4282,7 +4313,7 @@ impl CfmlCompiler {
             *off = loop_end as u32;
         }
 
-        let (break_indices, continue_indices, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -4660,6 +4691,7 @@ impl CfmlCompiler {
             true,
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
+            self.open_tries.len(),
         ));
 
         for s in &for_in.body {
@@ -4679,7 +4711,7 @@ impl CfmlCompiler {
             instructions[j] = BytecodeOp::JumpIfFalse(loop_end);
         }
 
-        let (break_indices, continue_indices, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -4728,6 +4760,7 @@ impl CfmlCompiler {
             true,
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
+            self.open_tries.len(),
         ));
 
         for s in &while_stmt.body {
@@ -4739,7 +4772,7 @@ impl CfmlCompiler {
         let loop_end = instructions.len();
         Self::patch_cond_jump_target(instructions, jump_false_idx, loop_end);
 
-        let (break_indices, continue_indices, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -4775,6 +4808,7 @@ impl CfmlCompiler {
             true,
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
+            self.open_tries.len(),
         ));
 
         for s in &do_stmt.body {
@@ -4788,7 +4822,7 @@ impl CfmlCompiler {
 
         let loop_end = instructions.len();
 
-        let (break_indices, continue_indices, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -4816,6 +4850,7 @@ impl CfmlCompiler {
             true,
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
+            self.open_tries.len(),
         ));
 
         for s in body {
@@ -4828,7 +4863,7 @@ impl CfmlCompiler {
 
         let loop_end = instructions.len();
 
-        let (break_indices, continue_indices, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -4855,6 +4890,7 @@ impl CfmlCompiler {
             false,
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
+            self.open_tries.len(),
         )); // break support (not a loop)
 
         // CFML/Lucee `switch` is C-style: matching a case transfers control to
@@ -4915,7 +4951,7 @@ impl CfmlCompiler {
         let end_pos = instructions.len();
 
         // Patch break statements
-        let (break_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(end_pos);
         }
@@ -4937,11 +4973,13 @@ impl CfmlCompiler {
 
                 // While compiling the body, a `return` must run this finally
                 // inline before exiting (the runtime Return op won't).
+                self.open_tries.push((self.finally_stack.len(), true));
                 self.finally_stack.push(finally_body.clone());
                 for s in &try_stmt.body {
                     self.compile_statement(s, instructions);
                 }
                 self.finally_stack.pop();
+                self.open_tries.pop();
                 instructions.push(BytecodeOp::TryEnd);
 
                 // Normal-path finally, then jump over the exception handler.
@@ -4976,6 +5014,7 @@ impl CfmlCompiler {
         // a `return` in either runs it inline (Return op won't) and a `rethrow`
         // in a catch runs it before propagating.
         let has_finally = try_stmt.finally_body.is_some();
+        self.open_tries.push((self.finally_stack.len(), has_finally));
         if let Some(ref finally_body) = try_stmt.finally_body {
             self.finally_stack.push(finally_body.clone());
         }
@@ -4984,6 +5023,8 @@ impl CfmlCompiler {
         for s in &try_stmt.body {
             self.compile_statement(s, instructions);
         }
+        // The handler is consumed past this point: a catch body is not "inside" it.
+        self.open_tries.pop();
         instructions.push(BytecodeOp::TryEnd);
 
         // Jump over catch blocks
@@ -5098,6 +5139,7 @@ impl CfmlCompiler {
         // enclosing finally inline into the closure body (the WireBox
         // `produceMetadataUDF` regression).
         let saved_finally = std::mem::take(&mut self.finally_stack);
+        let saved_open_tries = std::mem::take(&mut self.open_tries);
         let saved_loops = std::mem::take(&mut self.loop_stack);
         let saved_tag_pairs = std::mem::take(&mut self.tag_pair_stack);
         let saved_catch_vars = std::mem::take(&mut self.catch_var_stack);
@@ -5146,6 +5188,7 @@ impl CfmlCompiler {
         self.local_scope_depth -= 1;
         self.current_fn_local_mode = prev_fn_local_mode;
         self.finally_stack = saved_finally;
+        self.open_tries = saved_open_tries;
         self.loop_stack = saved_loops;
         self.tag_pair_stack = saved_tag_pairs;
         self.catch_var_stack = saved_catch_vars;
@@ -6878,6 +6921,7 @@ impl CfmlCompiler {
                 // Function boundary: isolate finally/loop stacks for the closure
                 // body (see compile_function_decl for why).
                 let saved_finally = std::mem::take(&mut self.finally_stack);
+        let saved_open_tries = std::mem::take(&mut self.open_tries);
                 let saved_loops = std::mem::take(&mut self.loop_stack);
                 let saved_tag_pairs = std::mem::take(&mut self.tag_pair_stack);
         let saved_catch_vars = std::mem::take(&mut self.catch_var_stack);
@@ -6915,6 +6959,7 @@ impl CfmlCompiler {
                 func_instructions.push(BytecodeOp::Null);
                 func_instructions.push(BytecodeOp::Return);
                 self.finally_stack = saved_finally;
+        self.open_tries = saved_open_tries;
                 self.loop_stack = saved_loops;
                 self.tag_pair_stack = saved_tag_pairs;
         self.catch_var_stack = saved_catch_vars;
@@ -6984,6 +7029,7 @@ impl CfmlCompiler {
                 self.local_scope_depth += 1;
                 // Function boundary: isolate finally/loop stacks for the body.
                 let saved_finally = std::mem::take(&mut self.finally_stack);
+        let saved_open_tries = std::mem::take(&mut self.open_tries);
                 let saved_loops = std::mem::take(&mut self.loop_stack);
                 let saved_tag_pairs = std::mem::take(&mut self.tag_pair_stack);
         let saved_catch_vars = std::mem::take(&mut self.catch_var_stack);
@@ -7013,6 +7059,7 @@ impl CfmlCompiler {
                 self.compile_expression(&arrow.body, &mut func_instructions);
                 func_instructions.push(BytecodeOp::Return);
                 self.finally_stack = saved_finally;
+        self.open_tries = saved_open_tries;
                 self.loop_stack = saved_loops;
                 self.tag_pair_stack = saved_tag_pairs;
         self.catch_var_stack = saved_catch_vars;

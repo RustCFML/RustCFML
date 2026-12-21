@@ -1225,6 +1225,8 @@ include "harness.cfm";
 <!--- did, and a closure must be able to call itself by the name it was assigned --->
 <!--- to (the scheduling idiom). GitHub #316. --->
 <cf_runtest file="core/test_closure_live_variables_scope.cfm" />
+<!--- - break/continue out of a try body must release its handler (stale handler re-ran finally/catch on a later throw). --->
+<cf_runtest file="core/test_try_jump_handler_leak.cfm" />
 <!--- - delegate annotation metadata: bare + arbitrary-named property annotations --->
 <!--- are captured, and component-level annotations surface top-level in --->
 <!--- getComponentMetadata (Lucee parity) — the surface WireBox delegation reads. --->
