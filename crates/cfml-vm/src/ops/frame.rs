@@ -227,6 +227,14 @@ pub(crate) fn op_set_index(
         collection.check_struct_writable(&index.as_string())?;
     }
     match &mut collection {
+        // `list[i] = v` on a java.util List (1-based; grows with null holes).
+        coll @ CfmlValue::NativeObject(_) if crate::java_collections::is_list(coll) => {
+            let one_based = subscript_position(&index)?;
+            if one_based < 1 {
+                return Err(err_cannot_set_position(one_based));
+            }
+            crate::java_collections::list_set_1based(coll, one_based, value);
+        }
         CfmlValue::Array(arr) => {
             // 1-based position, cast the way Lucee casts it (GH #428).
             let one_based = subscript_position(&index)?;
