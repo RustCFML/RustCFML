@@ -4,7 +4,7 @@
 //! i.e. `debugging.enabled`); see `cfml_common::mem_account`.
 
 use super::*;
-use crate::debug_footer::{MemoryPanel, MemoryPot};
+use crate::debug_footer::{MemoryPanel, MemoryPart, MemoryPot};
 use cfml_common::mem_account;
 
 /// The process breakdown is a walk over the application scopes, the sessions,
@@ -79,6 +79,7 @@ impl CfmlVirtualMachine {
         let (_, conns, idle) = cfml_common::container_size::db_pool_connections();
         if conns > 0 {
             pots.push(MemoryPot {
+                parts: Vec::new(),
                 name: "Database driver buffers".to_string(),
                 bytes: u64::from(conns) * 8 * 1024 * 1024,
                 detail: format!(
@@ -95,13 +96,15 @@ impl CfmlVirtualMachine {
         if let Some(live) = live_heap {
             let attributed: u64 = pots.iter().map(|p| p.bytes).sum();
             pots.push(MemoryPot {
+                parts: Vec::new(),
                 name: "Other".to_string(),
                 bytes: live.saturating_sub(attributed),
                 detail: format!(
-                    "the REMAINDER, not a measurement: in-flight requests, the \
-                     per-request allocation logs (thread-local, not summable here), \
-                     compiled regex automata, the read buffers behind {} database \
-                     connection pool{}, and whatever the pots above under-count",
+                    "the REMAINDER, not a measurement: requests in flight, pooled \
+                     frames and scopes kept for reuse, the collector's per-request \
+                     logs, the regex match caches, the read buffers behind {} \
+                     database connection pool{}, and whatever the rows above \
+                     under-count",
                     pools,
                     if pools == 1 { "" } else { "s" }
                 ),
@@ -123,11 +126,18 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
     let mut out = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
 
-    let (files, bc) = ss.bytecode_cache.approx_bytes();
+    let (files, bc, measured) = ss.bytecode_cache.approx_bytes();
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Compiled code".to_string(),
         bytes: bc,
-        detail: format!("{} files", files),
+        detail: if measured == files {
+            format!("{} files, measured as each was compiled", files)
+        } else if measured == 0 {
+            format!("{} files, estimated", files)
+        } else {
+            format!("{} files, {} measured as compiled and the rest estimated", files, measured)
+        },
     });
 
     // Engine-owned tables are walked BEFORE the data scopes. `seen` credits a
@@ -162,12 +172,40 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
                     class_bytes += map_bytes(t, &mut seen);
                 }
             }
+            if let Some(v) = &e.super_value {
+                class_bytes += v.approx_heap_bytes(&mut seen) as u64;
+            }
+            for (k, v) in e.metadata_path.iter().chain(e.metadata_instance.iter()) {
+                class_bytes += 40 + k.len() as u64 + v.approx_heap_bytes(&mut seen) as u64;
+            }
             #[cfg(feature = "component-instance")]
-            for (_, bp) in &e.blueprints {
+            for (name, bp) in &e.blueprints {
+                class_bytes += 40 + name.len() as u64;
                 if seen.insert(Arc::as_ptr(bp) as usize) {
+                    class_bytes += std::mem::size_of::<cfml_common::component::ClassBlueprint>() as u64
+                        + bp.name.len() as u64
+                        + bp.source_file.len() as u64
+                        + bp.type_ids.iter().map(|t| 24 + t.len() as u64).sum::<u64>()
+                        + bp.method_access.keys().map(|k| 48 + k.len() as u64).sum::<u64>();
+                    // The class's methods: one shared function each, counted
+                    // once however many classes inherit it.
+                    for (k, f) in bp.methods.iter() {
+                        class_bytes += 40 + k.len() as u64;
+                        if seen.insert(Arc::as_ptr(f) as usize) {
+                            class_bytes += std::mem::size_of::<cfml_common::dynamic::CfmlFunction>() as u64
+                                + f.name.len() as u64
+                                + f.params.len() as u64 * 64;
+                        }
+                    }
+                    if seen.insert(Arc::as_ptr(&bp.method_values) as usize) {
+                        class_bytes += map_bytes(&bp.method_values, &mut seen);
+                    }
                     class_bytes += bp.metadata.approx_heap_bytes(&mut seen) as u64;
                     if let Some(m) = bp.metadata_cache.read().as_ref() {
                         class_bytes += m.approx_heap_bytes(&mut seen) as u64;
+                    }
+                    if let Some(st) = &bp.static_scope {
+                        class_bytes += st.approx_heap_bytes(&mut seen) as u64;
                     }
                 }
             }
@@ -182,6 +220,7 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
         });
     }
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Component classes".to_string(),
         bytes: class_bytes,
         detail: format!("{} classes, {} static scopes", class_n, statics.len()),
@@ -191,15 +230,22 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
     let apps = ss.applications.probe_states();
     let mut app_bytes = 0u64;
     let mut app_keys = 0usize;
-    for (_, vars) in &apps {
-        vars.with_read(|m| {
-            app_keys += m.len();
-            for (k, v) in m.iter() {
-                app_bytes += 40 + k.as_str().len() as u64 + v.approx_heap_bytes(&mut seen) as u64;
-            }
-        });
+    let mut app_nodes: Vec<PartNode> = Vec::new();
+    for (app, vars) in &apps {
+        // Snapshot the top-level entries, then size each outside the lock.
+        let entries: Vec<(String, CfmlValue)> =
+            vars.with_read(|m| m.iter().map(|(k, v)| (k.as_str().to_string(), v.clone())).collect());
+        app_keys += entries.len();
+        for (k, v) in &entries {
+            let name = if apps.len() > 1 { format!("{}: {}", app, k) } else { k.clone() };
+            let mut node = part_node(v, name, 0, &mut seen);
+            node.bytes += 40 + k.len() as u64;
+            app_bytes += node.bytes;
+            app_nodes.push(node);
+        }
     }
     out.push(MemoryPot {
+        parts: flatten_parts(app_nodes, app_bytes),
         name: "Application scopes".to_string(),
         bytes: app_bytes,
         detail: format!("{} application{}, {} keys", apps.len(), if apps.len() == 1 { "" } else { "s" }, app_keys),
@@ -211,6 +257,7 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
             .sum::<u64>()
     });
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Server scope".to_string(),
         bytes: server_bytes,
         detail: String::new(),
@@ -232,6 +279,7 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
         format!("{} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" })
     };
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Sessions".to_string(),
         bytes: session_bytes,
         detail: session_detail,
@@ -246,6 +294,7 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
         (c.len(), b)
     };
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Object cache (cachePut)".to_string(),
         bytes: cache_bytes,
         detail: format!("{} entries", cache_n),
@@ -282,6 +331,7 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
         lookups += c.keys().map(|k| kv_bytes(k, "") + 128).sum::<u64>();
     }
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Engine lookup caches".to_string(),
         bytes: lookups,
         detail: format!("{} entries", lookup_n),
@@ -292,6 +342,7 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
     // distinct identifiers the application's code uses and is worth seeing on
     // its own.
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Interned names".to_string(),
         bytes: cfml_common::name::Name::interned_bytes(),
         detail: format!("{} names", cfml_common::name::Name::interned_count()),
@@ -303,21 +354,135 @@ fn estimate_pots(ss: &ServerState) -> Vec<MemoryPot> {
     // from here, so they stay in the remainder below.
     let (gc_n, gc_bytes) = cfml_common::cycle_gc::persistent_set_bytes();
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Collector survivor table".to_string(),
         bytes: gc_bytes,
         detail: format!("{} tracked containers", gc_n),
     });
 
-    // Compiled regular expressions. The pattern strings are exact; the
-    // compiled automaton behind each entry is not sizeable, so this is a
-    // floor — see `cfml_stdlib::builtins` for the cache itself, which
-    // registers its census through `container_size`.
+    // Compiled regular expressions: the pattern strings and each automaton as
+    // measured when it was built. The lazy match caches are not in it. See
+    // `cfml_stdlib::builtins` for the cache itself, which registers its census
+    // through `container_size`.
     let (re_n, re_bytes) = cfml_common::container_size::regex_cache_census();
     out.push(MemoryPot {
+        parts: Vec::new(),
         name: "Regex cache".to_string(),
         bytes: re_bytes,
-        detail: format!("{} patterns; compiled automata not included", re_n),
+        detail: format!(
+            "{} patterns, each automaton measured as it was compiled; the match caches they grow in use are in Other",
+            re_n
+        ),
     });
 
+    out
+}
+
+/// A pot's breakdown as a tree while it is being sized: an application-scope
+/// key and, a few levels down, the members that make it up.
+struct PartNode {
+    name: String,
+    bytes: u64,
+    kids: Vec<PartNode>,
+}
+
+/// How far below an application-scope key the breakdown follows members. A
+/// DI container holds nearly everything under one key (`wireBox`), so the key
+/// alone says nothing; three levels reach the registry inside it.
+const PART_DEPTH: u8 = 3;
+/// Top-level entries shown, and the share of the pot a deeper member needs to
+/// earn a line.
+const PART_TOP: usize = 20;
+const PART_MIN_SHARE: u64 = 20; // 1/20th = 5%
+
+/// Size `v` exactly as `CfmlValue::approx_heap_bytes` does (same `seen`, so a
+/// shared store is still counted once, under whoever reaches it first), keeping
+/// the per-member sizes for the first [`PART_DEPTH`] levels. It is the same
+/// walk the pot already made, so the breakdown costs only its bookkeeping.
+fn part_node(v: &CfmlValue, name: String, depth: u8, seen: &mut HashSet<usize>) -> PartNode {
+    use cfml_common::container_size::{STRUCT_BASE, STRUCT_ENTRY};
+    if depth >= PART_DEPTH {
+        return PartNode { name, bytes: v.approx_heap_bytes(seen) as u64, kids: Vec::new() };
+    }
+    let members = |st: &cfml_common::dynamic::CfmlStruct,
+                   prefix: &str,
+                   seen: &mut HashSet<usize>,
+                   kids: &mut Vec<PartNode>,
+                   count: &mut usize|
+     -> u64 {
+        if !seen.insert(st.backing_ptr()) {
+            return 0;
+        }
+        let entries: Vec<(String, CfmlValue)> =
+            st.with_read(|m| m.iter().map(|(k, v)| (k.as_str().to_string(), v.clone())).collect());
+        let mut bytes = (STRUCT_BASE + entries.len() * STRUCT_ENTRY) as u64;
+        *count += entries.len();
+        for (k, child) in &entries {
+            let kid = part_node(child, format!("{}{}", prefix, k), depth + 1, seen);
+            bytes += k.len() as u64 + kid.bytes;
+            kids.push(kid);
+        }
+        bytes
+    };
+    let mut kids = Vec::new();
+    let mut count = 0usize;
+    let bytes = match v {
+        CfmlValue::Struct(st) => members(st, "", seen, &mut kids, &mut count),
+        #[cfg(feature = "component-instance")]
+        CfmlValue::Instance(inst) => {
+            let p = Arc::as_ptr(inst) as *const () as usize;
+            if !seen.insert(p) {
+                0
+            } else if let Some(g) = inst.try_read() {
+                let (pub_m, priv_m) = (g.public_map_handle(), g.private_map_handle());
+                drop(g);
+                cfml_common::container_size::ARRAY_BASE as u64
+                    + members(&pub_m, "this.", seen, &mut kids, &mut count)
+                    + members(&priv_m, "variables.", seen, &mut kids, &mut count)
+            } else {
+                // Locked by a running request: sized as a bare handle, as
+                // `approx_heap_bytes` does.
+                cfml_common::container_size::ARRAY_BASE as u64
+            }
+        }
+        other => other.approx_heap_bytes(seen) as u64,
+    };
+    // A container says how many members it has: a registry of 500 small
+    // entries reads very differently from one large one.
+    let name = if count > 1 { format!("{} ({} members)", name, count) } else { name };
+    PartNode { name, bytes, kids }
+}
+
+/// The tree as display lines: the largest [`PART_TOP`] top-level entries, each
+/// followed by the members below it that hold at least a twentieth of the pot,
+/// largest first. Entries past the cut are summed into one closing line.
+fn flatten_parts(mut top: Vec<PartNode>, pot_bytes: u64) -> Vec<MemoryPart> {
+    fn push(node: PartNode, depth: u8, floor: u64, out: &mut Vec<MemoryPart>) {
+        out.push(MemoryPart { depth, name: node.name, bytes: node.bytes });
+        let mut kids = node.kids;
+        kids.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        for k in kids {
+            if k.bytes >= floor {
+                push(k, depth + 1, floor, out);
+            }
+        }
+    }
+    if top.is_empty() {
+        return Vec::new();
+    }
+    top.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    let floor = (pot_bytes / PART_MIN_SHARE).max(1);
+    let mut out = Vec::new();
+    let rest: Vec<PartNode> = if top.len() > PART_TOP { top.split_off(PART_TOP) } else { Vec::new() };
+    for n in top {
+        push(n, 0, floor, &mut out);
+    }
+    if !rest.is_empty() {
+        out.push(MemoryPart {
+            depth: 0,
+            name: format!("{} more keys", rest.len()),
+            bytes: rest.iter().map(|n| n.bytes).sum(),
+        });
+    }
     out
 }

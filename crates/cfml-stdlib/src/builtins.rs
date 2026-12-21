@@ -75,19 +75,23 @@ static REGEX_CACHE: Lazy<std::sync::RwLock<HashMap<String, RegexEntry>>> =
 struct RegexEntry {
     re: std::sync::Arc<CfRegex>,
     hits: std::sync::atomic::AtomicU32,
+    /// Bytes the compile left allocated (the automaton), measured when it was
+    /// built; `0` when allocation accounting was off.
+    compiled_bytes: u64,
 }
 
-/// Entries and approximate bytes held by the compiled-pattern cache, for the
-/// debug footer's memory panel. The pattern strings and per-entry overhead are
-/// exact; the compiled automaton behind each `Arc<CfRegex>` is NOT included —
-/// `regex` exposes no size for it — so this is a floor, not a total. Before
-/// this existed the whole cache fell into the panel's unattributed remainder,
-/// where a warm Preside server was carrying tens of megabytes of it.
+/// Entries and bytes held by the compiled-pattern cache, for the debug
+/// footer's memory panel: the pattern strings, per-entry overhead, and each
+/// compiled automaton as measured when it was built (`regex` exposes no size
+/// for one, so it is measured from the allocator, see
+/// `mem_account::retained_by`). NOT included: the lazy match caches each
+/// pattern grows as it runs, up to `REGEX_DFA_CACHE_BYTES` per thread that
+/// uses it. On a warm Preside server the automata are tens of megabytes.
 pub fn regex_cache_census() -> (usize, u64) {
     match REGEX_CACHE.read() {
         Ok(c) => (
             c.len(),
-            c.keys().map(|k| 96 + k.len() as u64).sum::<u64>(),
+            c.iter().map(|(k, e)| 96 + k.len() as u64 + e.compiled_bytes).sum::<u64>(),
         ),
         Err(_) => (0, 0),
     }
@@ -443,19 +447,25 @@ fn cached_regex(pat: &str) -> Result<std::sync::Arc<CfRegex>, CfmlError> {
     // The `java.util.regex` shim compiles through its own `java_cached_regex`
     // and keeps Java's default (dot does not match a line terminator), which is
     // correct for code that asked for Java semantics by name.
-    let re = match regex::RegexBuilder::new(&translated)
-        .dot_matches_new_line(true)
-        .dfa_size_limit(REGEX_DFA_CACHE_BYTES)
-        .build()
-    {
-        Ok(r) => CfRegex::Std(r),
-        // fancy-regex has no builder flag for this; the inline group is
-        // equivalent and a later `(?-s)` in the pattern still overrides it.
-        Err(_) => match fancy_regex::Regex::new(&format!("(?s){}", translated)) {
-            Ok(r) => CfRegex::Fancy(r),
-            Err(e) => return Err(malformed_regex(pat, &e.to_string())),
-        },
-    };
+    // Sized from the allocator as it is built: `regex` exposes no size for a
+    // compiled automaton, and it is the bulk of what this cache holds.
+    let (built, compiled_bytes) =
+        cfml_common::mem_account::retained_by(|| -> Result<CfRegex, CfmlError> {
+            match regex::RegexBuilder::new(&translated)
+                .dot_matches_new_line(true)
+                .dfa_size_limit(REGEX_DFA_CACHE_BYTES)
+                .build()
+            {
+                Ok(r) => Ok(CfRegex::Std(r)),
+                // fancy-regex has no builder flag for this; the inline group is
+                // equivalent and a later `(?-s)` in the pattern still overrides it.
+                Err(_) => match fancy_regex::Regex::new(&format!("(?s){}", translated)) {
+                    Ok(r) => Ok(CfRegex::Fancy(r)),
+                    Err(e) => Err(malformed_regex(pat, &e.to_string())),
+                },
+            }
+        });
+    let re = built?;
     let re = std::sync::Arc::new(re);
     // A very long pattern is used but not kept. Patterns can be request input
     // (`reFind( url.q, … )`), and each compiled entry can hold megabytes, so a
@@ -474,6 +484,7 @@ fn cached_regex(pat: &str) -> Result<std::sync::Arc<CfRegex>, CfmlError> {
     let stored = cache.entry(pat.to_string()).or_insert_with(|| RegexEntry {
         re: std::sync::Arc::clone(&re),
         hits: std::sync::atomic::AtomicU32::new(1),
+        compiled_bytes,
     });
     Ok(std::sync::Arc::clone(&stored.re))
 }

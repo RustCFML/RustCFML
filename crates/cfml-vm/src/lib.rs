@@ -876,6 +876,10 @@ fn format_cookie_samesite(raw: &str) -> Option<String> {
 pub struct CachedProgram {
     pub program: BytecodeProgram,
     pub mtime: SystemTime,
+    /// Bytes loading this program left allocated (parse + codegen, or the disk
+    /// cache read), measured from the allocator as it happened; `0` when
+    /// allocation accounting was off. See `mem_account::retained_by`.
+    pub measured_bytes: u64,
 }
 
 /// Thread-safe bytecode cache keyed by file path.
@@ -916,12 +920,25 @@ impl BytecodeCache {
     /// per function however many programs share it. Constants an instruction
     /// owns out of line (strings) are not followed. For the debug footer's
     /// memory panel.
-    pub fn approx_bytes(&self) -> (usize, u64) {
+    pub fn approx_bytes(&self) -> (usize, u64, usize) {
         let entries = self.entries.read();
         let mut seen: HashSet<usize> = HashSet::new();
         let mut bytes: u64 = 0;
+        let mut measured = 0usize;
         for (path, e) in entries.iter() {
             bytes += 64 + path.len() as u64;
+            // Measured when it was loaded: exact, and it covers what the walk
+            // below cannot see (parameter metadata, slot names, the operands of
+            // most instructions). On a Preside application the walk alone read
+            // 31 MB where a heap profile found 49 MB.
+            if e.measured_bytes > 0 {
+                measured += 1;
+                bytes += e.measured_bytes;
+                for f in &e.program.functions {
+                    seen.insert(Arc::as_ptr(f) as usize);
+                }
+                continue;
+            }
             for f in &e.program.functions {
                 if !seen.insert(Arc::as_ptr(f) as usize) {
                     continue;
@@ -941,7 +958,7 @@ impl BytecodeCache {
                         .sum::<u64>();
             }
         }
-        (entries.len(), bytes)
+        (entries.len(), bytes, measured)
     }
 
     /// Return a cached program if present. In trusted (production) mode the
@@ -987,9 +1004,21 @@ impl BytecodeCache {
 
     /// Insert a freshly compiled program into the cache.
     pub fn insert(&self, path: String, program: BytecodeProgram, mtime: SystemTime) {
+        self.insert_measured(path, program, mtime, 0);
+    }
+
+    /// [`insert`](Self::insert), recording what loading the program left
+    /// allocated.
+    pub fn insert_measured(
+        &self,
+        path: String,
+        program: BytecodeProgram,
+        mtime: SystemTime,
+        measured_bytes: u64,
+    ) {
         self.entries
             .write()
-            .insert(path, CachedProgram { program, mtime });
+            .insert(path, CachedProgram { program, mtime, measured_bytes });
     }
 }
 
@@ -1469,6 +1498,28 @@ pub fn compile_file_cached_flagged(
         }
     }
 
+    // Load it (disk cache or a compile), measuring what that leaves allocated
+    // so the memory panel can report compiled code as it is, not as a walk of
+    // the program estimates it.
+    let (loaded, measured_bytes) =
+        cfml_common::mem_account::retained_by(|| load_or_compile(path, vfs, disk_cache_dir));
+    let (program, compiled) = loaded?;
+    if let Some(c) = cache {
+        if let Ok(mtime) = vfs.modified(path) {
+            c.insert_measured(path.to_string(), program.clone(), mtime, measured_bytes);
+        }
+    }
+    Ok((program, compiled))
+}
+
+/// The uncached half of [`compile_file_cached_flagged`]: the program for
+/// `path` from the disk cache, else parsed and compiled. `true` when it
+/// compiled.
+fn load_or_compile(
+    path: &str,
+    vfs: &dyn Vfs,
+    disk_cache_dir: Option<&std::path::Path>,
+) -> Result<(BytecodeProgram, bool), CfmlError> {
     // Read source via VFS
     let source_code = vfs
         .read_to_string(path)
@@ -1477,12 +1528,6 @@ pub fn compile_file_cached_flagged(
     // Check disk cache before compiling (if enabled)
     if let Some(disk_dir) = disk_cache_dir {
         if let Ok(Some(program)) = disk_cache::read_from_disk_cache(disk_dir, source_code.as_bytes(), Some(path)) {
-            // Found in disk cache - insert into memory cache for fast re-access
-            if let Some(c) = cache {
-                if let Ok(mtime) = vfs.modified(path) {
-                    c.insert(path.to_string(), program.clone(), mtime);
-                }
-            }
             return Ok((program, false));
         }
     }
@@ -1548,13 +1593,6 @@ pub fn compile_file_cached_flagged(
     // Write to disk cache (best effort - failures are silent)
     if let Some(disk_dir) = disk_cache_dir {
         let _ = disk_cache::write_to_disk_cache(disk_dir, &source_bytes, Some(path), &program);
-    }
-
-    // Cache the result in memory
-    if let Some(c) = cache {
-        if let Ok(mtime) = vfs.modified(path) {
-            c.insert(path.to_string(), program.clone(), mtime);
-        }
     }
 
     Ok((program, true))

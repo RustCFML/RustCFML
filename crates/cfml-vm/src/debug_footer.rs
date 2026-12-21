@@ -716,6 +716,19 @@ pub struct MemoryPot {
     pub bytes: u64,
     /// Entry counts and the like.
     pub detail: String,
+    /// What the pot is made of, largest first, shown when the row is expanded.
+    /// Empty for a pot with nothing to break down.
+    pub parts: Vec<MemoryPart>,
+}
+
+/// One line of a pot's breakdown: an application-scope key, or a member
+/// beneath one.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryPart {
+    /// `0` for a top-level entry; deeper entries are indented beneath it.
+    pub depth: u8,
+    pub name: String,
+    pub bytes: u64,
 }
 
 /// Bytes as `1.23 MB` / `456.7 KB` / `89 B`.
@@ -1353,14 +1366,37 @@ fn render_process_memory(s: &mut String, m: &MemoryPanel) {
         // numbers.
         s.push_str("<tr><td style=\"border:0\"></td><td style=\"padding:2px 0 4px 12px;border:0\">\n");
         s.push_str(&format!(
-            "<table border=\"1\" cellspacing=\"0\" cellpadding=\"3\" style=\"border-collapse:collapse\">\n<tr><th>est. size</th><th>what</th><th>estimated from the data structures, refreshed at most every 30 s ({} s old)</th></tr>\n",
+            "<table border=\"1\" cellspacing=\"0\" cellpadding=\"3\" style=\"border-collapse:collapse\">\n<tr><th>size</th><th>what</th><th>measured where the engine can, otherwise estimated from the data structures; refreshed at most every 30 s ({} s old)</th></tr>\n",
             m.pots_age_secs
         ));
         for p in &m.pots {
+            // A pot with a breakdown expands in place: a native <details>, so
+            // it needs no script and works under any Content-Security-Policy.
+            let what = if p.parts.is_empty() {
+                esc(&p.name)
+            } else {
+                let mut t = format!(
+                    "<details><summary style=\"cursor:pointer\">{}</summary>\
+                     <table cellspacing=\"0\" cellpadding=\"2\" style=\"border-collapse:collapse;margin:3px 0 2px 0\">\n",
+                    esc(&p.name)
+                );
+                for part in &p.parts {
+                    t.push_str(&format!(
+                        "<tr><td class=\"txt-r\" style=\"border:0;white-space:nowrap\">{}</td>\
+                         <td style=\"border:0;padding-left:{}px\">{}{}</td></tr>\n",
+                        fmt_bytes(part.bytes),
+                        8 + 14 * u32::from(part.depth),
+                        if part.depth > 0 { "&rsaquo; " } else { "" },
+                        esc(&part.name)
+                    ));
+                }
+                t.push_str("</table></details>");
+                t
+            };
             s.push_str(&format!(
-                "<tr><td class=\"txt-r\">{}</td><td>{}</td><td>{}</td></tr>\n",
+                "<tr><td class=\"txt-r\" style=\"vertical-align:top\">{}</td><td>{}</td><td style=\"vertical-align:top\">{}</td></tr>\n",
                 fmt_bytes(p.bytes),
-                esc(&p.name),
+                what,
                 esc(&p.detail)
             ));
         }
@@ -2041,7 +2077,19 @@ mod tests {
             footprint: Some(200 * 1024 * 1024),
             limit: Some(1024 * 1024 * 1024),
             live_heap: Some(50 * 1024 * 1024),
-            pots: vec![MemoryPot { name: "Compiled code".into(), bytes: 4096, detail: "3 files".into() }],
+            pots: vec![
+                MemoryPot { name: "Compiled code".into(), bytes: 4096, detail: "3 files".into(), parts: Vec::new() },
+                MemoryPot {
+                    name: "Application scopes".into(),
+                    bytes: 3 * 1024 * 1024,
+                    detail: "1 application, 2 keys".into(),
+                    parts: vec![
+                        MemoryPart { depth: 0, name: "wireBox".into(), bytes: 2 * 1024 * 1024 },
+                        MemoryPart { depth: 1, name: "variables.binder".into(), bytes: 1024 * 1024 },
+                        MemoryPart { depth: 0, name: "<b>".into(), bytes: 1024 },
+                    ],
+                },
+            ],
             ..Default::default()
         };
         let html = c.render_with_memory(&[], Some("/index.cfm"), &[], Some(&panel));
@@ -2054,6 +2102,12 @@ mod tests {
             "Footprint of the 1.00 GB limit",
             "<td class=\"txt-r\">150.00 MB</td><td>Outside the live heap</td>",
             "Compiled code",
+            // A pot with a breakdown expands in place, members indented and
+            // escaped.
+            "<details><summary style=\"cursor:pointer\">Application scopes</summary>",
+            "padding-left:8px\">wireBox</td>",
+            "padding-left:22px\">&rsaquo; variables.binder</td>",
+            "&lt;b&gt;",
             "data-rcfml-sort=\"5\" title=\"sort by alloc KB\"",
         ] {
             assert!(html.contains(needle), "missing {needle:?}");

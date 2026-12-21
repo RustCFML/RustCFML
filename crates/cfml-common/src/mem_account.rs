@@ -197,6 +197,21 @@ pub fn thread_totals() -> ThreadTotals {
     }
 }
 
+/// Run `f` and report the bytes it allocated on this thread and did not free:
+/// what it left behind. `0` while accounting is off (nothing is counted), and
+/// `0` rather than negative if `f` freed more than it allocated. Two
+/// thread-local reads; for sizing a long-lived product (a compiled program, a
+/// compiled regex) at the moment it is built, where walking it afterwards
+/// under-counts whatever the walk does not know about.
+pub fn retained_by<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let before = thread_totals();
+    let out = f();
+    let after = thread_totals();
+    let allocated = after.allocated.saturating_sub(before.allocated);
+    let freed = after.freed.saturating_sub(before.freed);
+    (out, allocated.saturating_sub(freed))
+}
+
 /// One request's (or thread body's) memory, measured on the thread running it.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestMeter {
