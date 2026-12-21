@@ -72,7 +72,7 @@ fancy-regex = "0.18"
 once_cell = "1"
 sha2 = "0.10"
 md-5 = "0.10"
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = { version = "0.9", optional = true }
 jsonschema = { version = "0.46", optional = true, default-features = false }
 sha1 = "0.10"
