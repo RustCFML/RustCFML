@@ -39465,6 +39465,21 @@ impl CfmlVirtualMachine {
                 g.class.static_scope.clone(),
             )
         };
+        // `this.FLAGS = [...]` REPLACES the member function `flags` of the public
+        // scope (Lucee). The lookup above then fell through to the same-named
+        // function in `variables`, which is not reachable as a member: calling it
+        // through the instance is an error, as on Lucee.
+        if func.is_some() {
+            if let Some(member) = this_members.get_ci(method_key) {
+                if !matches!(member, CfmlValue::Function(_)) {
+                    return Err(CfmlError::expression(format!(
+                        "Member [{}] of component [{}] is not a function",
+                        method,
+                        inst.read().class.name
+                    )));
+                }
+            }
+        }
         // Only the fallback paths below (no resolvable method) need to know
         // whether the class defines onMissingMethod; a direct dispatch — the
         // common case — must not pay a case-insensitive probe for it.
@@ -43728,6 +43743,16 @@ impl CfmlVirtualMachine {
             scope_vars(parent_map.get(&*cfml_common::key::well_known::VARIABLES).cloned());
         let child_vars: ValueMap =
             scope_vars(child_map.get(&*cfml_common::key::well_known::VARIABLES));
+        // Names the CHILD's own pseudo-constructor left holding a non-function
+        // value in `variables` (`variables.FLAGS = [...]` next to a function
+        // `flags()`): that assignment REPLACED the function in the child's own
+        // `variables` scope, as it does without a parent (Lucee). The method
+        // re-registration below must not put the function back over it.
+        let child_data_over_fn: std::collections::HashSet<String> = child_vars
+            .iter()
+            .filter(|(_, v)| !matches!(v, CfmlValue::Function(_)))
+            .map(|(k, _)| k.as_str().to_lowercase())
+            .collect();
         if !parent_vars.is_empty() || !child_vars.is_empty() {
             let mut merged_vars = parent_vars;
             for (k, v) in child_vars {
@@ -43844,7 +43869,10 @@ impl CfmlVirtualMachine {
             parent_map.insert(k.clone(), v.clone());
             // Also update __variables when child overrides a method, so
             // unqualified calls within CFC methods resolve to the override
-            if matches!(v, CfmlValue::Function(_)) && !is_engine_function_name(k.as_str()) {
+            if matches!(v, CfmlValue::Function(_))
+                && !is_engine_function_name(k.as_str())
+                && !child_data_over_fn.contains(&k.to_lowercase())
+            {
                 if let Some(vars) = parent_map.get_mut(&*cfml_common::key::well_known::VARIABLES).and_then(|v| v.as_cfml_struct()) {
                     // A plain insert overwrites a same-cased entry in place. Only
                     // a DIFFERENTLY-cased ancestor entry needs removing first (so
