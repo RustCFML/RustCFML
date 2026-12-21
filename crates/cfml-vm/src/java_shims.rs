@@ -582,9 +582,23 @@ pub fn sam_method_for_interface(iface: &str) -> String {
         // (Predicate/Comparator + the primitive-returning To*Function set).
         "predicate" | "bipredicate" => "test",
         "comparator" => "compare",
-        "tointfunction" => "applyAsInt",
-        "tolongfunction" => "applyAsLong",
-        "todoublefunction" => "applyAsDouble",
+        "tointfunction" | "tointbifunction" | "intunaryoperator" | "intbinaryoperator"
+        | "longtointfunction" | "doubletointfunction" => "applyAsInt",
+        "tolongfunction" | "tolongbifunction" | "longunaryoperator" | "longbinaryoperator"
+        | "inttolongfunction" | "doubletolongfunction" => "applyAsLong",
+        "todoublefunction" | "todoublebifunction" | "doubleunaryoperator"
+        | "doublebinaryoperator" | "inttodoublefunction" | "longtodoublefunction" => {
+            "applyAsDouble"
+        }
+        // Primitive specialisations of Function / Predicate / Consumer.
+        "intfunction" | "longfunction" | "doublefunction" => "apply",
+        "intpredicate" | "longpredicate" | "doublepredicate" => "test",
+        "intconsumer" | "longconsumer" | "doubleconsumer" | "objintconsumer"
+        | "objlongconsumer" | "objdoubleconsumer" => "accept",
+        "intsupplier" => "getAsInt",
+        "longsupplier" => "getAsLong",
+        "doublesupplier" => "getAsDouble",
+        "booleansupplier" => "getAsBoolean",
         _ => "run",
     }
     .to_string()

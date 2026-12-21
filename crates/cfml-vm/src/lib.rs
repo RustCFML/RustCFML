@@ -71,6 +71,7 @@ mod antisamy_shim;
 mod cmdline;
 mod java_security;
 mod java_shims;
+mod java_stream;
 mod java_shims_flexmark;
 pub mod java_shims_socketio;
 mod shim_util;
@@ -7680,11 +7681,18 @@ impl CfmlVirtualMachine {
                     Ok(CfmlValue::Int(0))
                 }
             }
-            "tostring" => Ok(CfmlValue::string(if present {
-                format!("Optional[{}]", value.as_string())
-            } else {
-                "Optional.empty".to_string()
-            })),
+            "tostring" => {
+                let name = java_stream::optional_display_name(object);
+                Ok(CfmlValue::string(if present {
+                    let shown = match &value {
+                        CfmlValue::Double(d) if name != "Optional" => java_stream::java_double_string(*d),
+                        v => v.as_string(),
+                    };
+                    format!("{}[{}]", name, shown)
+                } else {
+                    format!("{}.empty", name)
+                }))
+            }
             // These were missing entirely, so they fell through and returned
             // null — the exact opposite of their contract. `orElse(fallback)`
             // handed back null instead of the fallback, and `orElseThrow()`
@@ -23309,6 +23317,10 @@ impl CfmlVirtualMachine {
                                 "java.util.optional" => {
                                     java_shims::handle_java_optional("init", empty_args, &CfmlValue::Null)
                                 }
+                                // java.util.stream.* / java.util.Arrays — see java_stream.
+                                other if java_stream::handles(other) => {
+                                    Ok(java_stream::construct(other).unwrap_or(CfmlValue::Null))
+                                }
                                 // socket.io-lucee's embedded Java server, over
                                 // the engine's own socket.io transport. See
                                 // java_shims_socketio.
@@ -32935,6 +32947,9 @@ impl CfmlVirtualMachine {
                     "java.util.optional" => {
                         self.handle_java_optional_method(&m, all_args, object, caller_locals)
                     }
+                    c if java_stream::handles(c) => {
+                        self.handle_java_stream_method(c, &m, all_args, object, caller_locals)
+                    }
                     "java.net.urlclassloader"
                     | "java.lang.classloader"
                     | "coldfusion.runtime.java.javaproxy"
@@ -33486,6 +33501,14 @@ impl CfmlVirtualMachine {
             },
             CfmlValue::Array(arr) => match method_lower {
                 "len" | "length" | "size" => Some("arrayLen"),
+                // Collection.stream() / parallelStream(): a Java stream over a
+                // snapshot of the elements (java_stream).
+                "stream" | "parallelstream" => {
+                    return Ok(java_stream::stream_of_collection(
+                        arr.snapshot(),
+                        method_lower == "parallelstream",
+                    ));
+                }
                 "toarray" => {
                     // .toArray() on a CFML array is a no-op; this matches
                     // java.util.Set.toArray() returning an Object[], which

@@ -78,6 +78,55 @@ Unless noted as *(indirect)*, each class is constructible via `createObject("jav
 | `java.util.TimeZone` | static `getDefault()`, `getTimeZone(id)`, `getAvailableIDs()`; `getID()`, `getDisplayName()`, `getRawOffset()`/`getDSTSavings()`/`getOffset(millis)`, `useDaylightTime()`/`inDaylightTime()` — real chrono-tz values, DST included (`America/New_York` is -18000000 in January and -14400000 in July) |
 | `java.util.PropertyResourceBundle` | `init(reader)` (parses a `.properties` file), `getKeys()`/`keySet()` (→ `Enumeration`), `getString(k)`/`getObject(k)`/`handleGetObject(k)`, `containsKey(k)` |
 
+### java.util.stream / java.util.Arrays
+
+Implemented in `crates/cfml-vm/src/java_stream.rs`. The engine under ColdBox's
+`cbstreams` module (and TestBox's CodeBrowser, which uses it).
+
+| Class | Supported |
+|---|---|
+| `java.util.stream.Stream` | static `of(…)`, `ofNullable`, `empty`, `generate`, `iterate` (2- and 3-argument), `concat`, `builder`; intermediate `filter`, `map`, `mapToInt/Long/Double`, `flatMap`, `distinct`, `sorted([comparator])` (stable), `peek`, `limit`, `skip`, `takeWhile`, `dropWhile`, `sequential`, `parallel`, `unordered`, `onClose`; terminal `forEach`, `forEachOrdered`, `toArray`, `reduce` (1/2/3 args), `collect(Collector)` and `collect(supplier, accumulator, combiner)`, `count`, `min(cmp)`, `max(cmp)`, `findFirst`, `findAny`, `anyMatch`, `allMatch`, `noneMatch`, `iterator`, `isParallel`, `close` |
+| `IntStream` / `LongStream` / `DoubleStream` | the above plus `range`, `rangeClosed` (Int/Long), `mapToObj`, `boxed`, `asLongStream`, `asDoubleStream`, `sum` (IntStream wraps at 32 bits; DoubleStream uses the JDK's compensated summation), `average`, `min()`, `max()`, `summaryStatistics` |
+| `Stream.Builder` | `add` (fluent), `accept`, `build`; an operation after `build()` throws `IllegalStateException` |
+| `Collectors` | `toList`, `toSet`, `toUnmodifiableList/Set`, `joining` (0–3 args), `counting`, `summingInt/Long/Double`, `averagingInt/Long/Double`, `summarizingInt/Long/Double`, `minBy`, `maxBy`, `mapping`, `filtering`, `flatMapping`, `reducing` (1–3 args), `collectingAndThen`, `groupingBy` (1–3 args; downstream collectors compose), `partitioningBy`, `toMap` (2–4 args; duplicate key without a merge function throws `IllegalStateException`) |
+| `Int/Long/DoubleSummaryStatistics` | `accept`, `getCount`, `getSum`, `getMin`, `getMax`, `getAverage`, `toString` (Java's format) |
+| `OptionalInt` / `OptionalLong` / `OptionalDouble` | the existing `Optional` shim (`getAsInt`/`getAsLong`/`getAsDouble`, `isPresent`, `orElse`…), with the Java `toString` (`OptionalDouble[2.5]`) |
+| `java.util.Arrays` | `stream(array[, from, to])` — an array made by `javaCast("int[]"/"long[]"/"double[]", …)` yields an `IntStream`/`LongStream`/`DoubleStream`, any other array a `Stream`; `asList(…)`, `toString(array)` |
+| `collection.stream()` / `.parallelStream()` | on a CFML array (the engine's `java.util.List`) |
+
+**Functional arguments** are CFML closures **or** `createDynamicProxy(cfc, [iface])`
+wrappers (what cbproxies passes). The proxy's SAM method is derived from the
+interface name (`Function`/`IntFunction`/`LongFunction`… → `apply`, `*Predicate` →
+`test`, `*Consumer` → `accept`, `Comparator` → `compare`, `Supplier` → `get`,
+`ToInt/Long/DoubleFunction` and the `*UnaryOperator`/`*BinaryOperator` families →
+`applyAsInt/Long/Double`, …); if the wrapped CFC lacks that method but has
+another single-method SAM name (cbstreams hands `Function` proxies to
+`LongStream.mapToObj`), the shim calls that one.
+
+**Laziness.** A stream is a recorded pipeline; nothing runs until a terminal
+operation, which drives it one element at a time through every stage. So
+`generate`/`iterate` + `limit` pull exactly `n` elements, `findFirst` /
+`anyMatch` / `allMatch` / `noneMatch` short-circuit, `peek`/`map` side effects
+interleave per element, `sorted` is a barrier, and `onClose` handlers run on
+`close()` only. `count()` of a pipeline whose size is known without running it
+(array/range source, only `map`/`peek`/`sorted`/`limit`/`skip`) does not run the
+stages — JDK 9+ behaviour, so a `peek` before such a `count()` never fires. A
+second use of a stream throws `java.lang.IllegalStateException: stream has
+already been operated upon or closed`.
+
+**Representation.** A Java array result (`toArray()`, `Collectors.toList()`)
+is a CFML array, `Collectors.toSet()` a CFML array of the distinct elements in
+`HashSet` iteration order (so `isArray()` is true, unlike Lucee's `HashSet`),
+and `groupingBy`/`partitioningBy`/`toMap` results the existing `HashMap` shim
+(in `java.util.HashMap`'s iteration order for string, number and boolean keys).
+
+**Not supported** (calling them throws the engine's usual "not supported"
+error): `spliterator()`, `Stream.mapMulti`, `Stream.toList()`, `collect` with a
+user-built `Collector.of(...)`, `Collectors.toCollection`/`teeing`,
+`IntStream.chars()`-style sources (`String.chars()`), `Files.lines`,
+`Stream.iterator()` on an unbounded `generate`/`iterate` (it materialises the
+stream eagerly, so it is refused rather than hanging).
+
 ### java.util.concurrent
 
 | Class (and aliases) | Supported methods |
@@ -190,7 +239,7 @@ Methods on otherwise-supported classes that are **not** implemented (they return
 - **`java.util.regex`** — `Matcher.replaceAll()`/`replaceFirst()`/`split()`, `Pattern.matches()` (static), `Pattern.quote()`.
 - **`java.time`** — `with(adjuster)` and `truncatedTo(unit)` are identity (return the receiver unchanged); `format(pattern)` ignores custom patterns and emits ISO-8601.
 
-Whole classes commonly requested but **not** shimmed include `java.util.HashMap`/`ArrayList`, `java.io.InputStream`/`OutputStream`/generic `Reader`/`Writer`, `java.sql.*`, and `javax.crypto.*` (use CFML's built-in `hash()`, `encrypt()`, `hmac()` instead). Requesting one of these from `createObject` now **throws** rather than returning null.
+Whole classes commonly requested but **not** shimmed include `java.util.ArrayList`, `java.io.InputStream`/`OutputStream`/generic `Reader`/`Writer`, `java.sql.*`, and `javax.crypto.*` (use CFML's built-in `hash()`, `encrypt()`, `hmac()` instead). Requesting one of these from `createObject` now **throws** rather than returning null.
 
 If you hit a missing class or method that a framework needs, please [open an Issue](https://github.com/RustCFML/RustCFML/issues) with the call and the framework context — the shim set grows from real-world demand.
 
