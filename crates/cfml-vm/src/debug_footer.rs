@@ -1369,24 +1369,35 @@ fn render_process_memory(s: &mut String, m: &MemoryPanel) {
         if m.pots.is_empty() {
             return;
         }
-        // In the label column, so the value column stays as narrow as its
-        // numbers.
-        s.push_str("<tr><td style=\"border:0\"></td><td style=\"padding:2px 0 4px 12px;border:0\">\n");
+        // One cell across both columns, so the breakdown starts a small
+        // indent in from the table's edge rather than a whole value column
+        // plus that; a spanning cell does not widen the value column.
+        s.push_str("<tr><td colspan=\"2\" style=\"padding:2px 0 4px 12px;border:0\">\n");
+        // As on the Files table, the header cell of the toggle column opens
+        // or closes every breakdown at once and keeps the row icons in step.
+        let all_toggle = if m.pots.iter().any(|p| !p.parts.is_empty()) {
+            tog_all_link("rcfml-prow", "rcfml-ptog", "show/hide every breakdown")
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "<table border=\"1\" cellspacing=\"0\" cellpadding=\"3\" style=\"border-collapse:collapse\">\n<tr><th></th><th>size</th><th>what</th><th>measured where the engine can, otherwise estimated from the data structures; refreshed at most every 30 s ({} s old)</th></tr>\n",
-            m.pots_age_secs
+            "<table border=\"1\" cellspacing=\"0\" cellpadding=\"3\" style=\"border-collapse:collapse\">\n<tr><th style=\"text-align:center\">{}</th><th>size</th><th>what</th><th>measured where the engine can, otherwise estimated from the data structures; refreshed at most every 30 s ({} s old)</th></tr>\n",
+            all_toggle, m.pots_age_secs
         ));
         for (pi, p) in m.pots.iter().enumerate() {
             // A pot with a breakdown gets the same `+` the Files table uses,
-            // and its parts are rows of this table beneath it, collapsed.
-            let root = format!("rcfml-mp{}", pi);
+            // and its parts are rows of this table beneath it, collapsed. The
+            // pots themselves are dark blue and bold, so that with a breakdown
+            // open the grey rows of parts read as belonging to the pot above.
+            // Short names: a deep row lists every group above it.
+            let root = format!("mp{}", pi);
             let toggle = if p.parts.is_empty() {
                 String::new()
             } else {
-                tog_link(&root, "", "show what this is made of")
+                tog_link(&root, " class=\"rcfml-ptog\"", "show what this is made of")
             };
             s.push_str(&format!(
-                "<tr><td style=\"text-align:center;width:1em\">{}</td><td class=\"txt-r\" style=\"white-space:nowrap\">{}</td><td>{}</td><td>{}</td></tr>\n",
+                "<tr style=\"color:#0a3069;font-weight:bold\"><td style=\"text-align:center;width:1em\">{}</td><td class=\"txt-r\" style=\"white-space:nowrap\">{}</td><td>{}</td><td style=\"font-weight:normal\">{}</td></tr>\n",
                 toggle,
                 fmt_bytes(p.bytes),
                 esc(&p.name),
@@ -1401,12 +1412,12 @@ fn render_process_memory(s: &mut String, m: &MemoryPanel) {
                 let has_kids = p.parts.get(i + 1).is_some_and(|n| usize::from(n.depth) > d);
                 let own = format!("{}-{}", root, i);
                 let toggle = if has_kids {
-                    tog_link(&own, "", "show the members")
+                    tog_link(&own, " class=\"rcfml-ptog\"", "show the members")
                 } else {
                     String::new()
                 };
                 s.push_str(&format!(
-                    "<tr class=\"{} rcfml-sub\" data-rcfml-in=\"{}\" style=\"display:none;color:#555\"><td style=\"text-align:center\">{}</td><td class=\"txt-r\" style=\"white-space:nowrap\">{}</td><td style=\"padding-left:{}px\">&#8627; {}</td><td>{}</td></tr>\n",
+                    "<tr class=\"{} rcfml-prow rcfml-sub\" data-rcfml-in=\"{}\" style=\"display:none;color:#555\"><td style=\"text-align:center\">{}</td><td class=\"txt-r\" style=\"white-space:nowrap\">{}</td><td style=\"padding-left:{}px\">&#8627; {}</td><td>{}</td></tr>\n",
                     groups.join(" "),
                     groups[d],
                     toggle,
@@ -2126,11 +2137,13 @@ mod tests {
             // escaped.
             // A pot with a breakdown gets the Files table's `+`; its parts are
             // collapsed rows beneath it, nested by group, names escaped.
-            "data-rcfml-tog=\"rcfml-mp1\" title=\"show what this is made of\"",
-            "<tr class=\"rcfml-mp1 rcfml-sub\" data-rcfml-in=\"rcfml-mp1\" style=\"display:none;color:#555\">",
-            "data-rcfml-tog=\"rcfml-mp1-0\" title=\"show the members\"",
+            "data-rcfml-tog=\"mp1\" title=\"show what this is made of\"",
+            "<tr class=\"mp1 rcfml-prow rcfml-sub\" data-rcfml-in=\"mp1\" style=\"display:none;color:#555\">",
+            // The header cell opens and closes every breakdown at once.
+            "data-rcfml-togall=\"rcfml-prow rcfml-ptog\"",
+            "data-rcfml-tog=\"mp1-0\" title=\"show the members\"",
             "<td style=\"padding-left:22px\">&#8627; wireBox</td><td>19 members</td>",
-            "<tr class=\"rcfml-mp1 rcfml-mp1-0 rcfml-sub\" data-rcfml-in=\"rcfml-mp1-0\"",
+            "<tr class=\"mp1 mp1-0 rcfml-prow rcfml-sub\" data-rcfml-in=\"mp1-0\"",
             "<td style=\"padding-left:40px\">&#8627; variables.binder</td>",
             "&#8627; &lt;b&gt;",
             "data-rcfml-sort=\"5\" title=\"sort by alloc KB\"",
