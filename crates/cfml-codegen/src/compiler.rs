@@ -27,6 +27,18 @@ pub fn global_fn_ids_issued() -> u32 {
     NEXT_GLOBAL_FN_ID.load(Ordering::Relaxed)
 }
 
+/// Set once any compiled function declares `abstract` / `final` (keyword form
+/// or `modifier=` attribute). The class-link checks for abstract/final
+/// functions consult it, so a process that never declares either pays nothing
+/// per component instantiation.
+static ANY_FN_MODIFIER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any function declaring an `abstract` / `final` modifier has been
+/// compiled in this process.
+pub fn any_function_modifier() -> bool {
+    ANY_FN_MODIFIER.load(Ordering::Relaxed)
+}
+
 pub fn next_global_fn_id() -> u32 {
     NEXT_GLOBAL_FN_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -454,6 +466,9 @@ impl BytecodeFunction {
     /// body, at the end of [`BytecodeCompiler::compile`] — construction sites
     /// leave the derived fields `false` and rely on this stamp.
     pub fn finalize(&mut self) {
+        if self.declared_modifier().is_some() {
+            ANY_FN_MODIFIER.store(true, Ordering::Relaxed);
+        }
         self.output_suppressed = self.metadata.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("output") && {
                 let v = v.trim();
@@ -472,6 +487,24 @@ impl BytecodeFunction {
             self.assign_local_slots();
         }
         self.shrink_to_fit();
+    }
+
+    /// The function's declared `abstract` / `final` modifier, from the keyword
+    /// form (`abstract function f();`, which the parser records as a `modifier`
+    /// attribute) or an explicit `modifier="abstract|final"` attribute.
+    pub fn declared_modifier(&self) -> Option<&'static str> {
+        for (k, v) in &self.metadata {
+            if k.eq_ignore_ascii_case("modifier") {
+                let v = v.trim();
+                if v.eq_ignore_ascii_case("abstract") {
+                    return Some("abstract");
+                }
+                if v.eq_ignore_ascii_case("final") {
+                    return Some("final");
+                }
+            }
+        }
+        None
     }
 
     /// One-pass opcode scan classifying chained-parent eligibility (see

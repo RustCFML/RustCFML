@@ -2,7 +2,7 @@
 
 use cfml_codegen::{BytecodeFunction, BytecodeOp, BytecodeProgram, CmpOp};
 use cfml_common::dynamic::{
-    build_implements_meta, interface_meta_stub, CfmlQuery, CfmlStruct, CfmlValue, ValueBuildHasher,
+    build_implements_meta, interface_meta_stub, CfmlFunction, CfmlQuery, CfmlStruct, CfmlValue, ValueBuildHasher,
     ValueMap,
 };
 use cfml_common::vfs::{RealFs, Vfs, VfsDirEntry};
@@ -33,6 +33,7 @@ mod ehcache_shim;
 mod s3storageprovider_shim;
 mod lucee_config_shim;
 mod intercepts_common;
+mod class_rules;
 mod intercepts_extensions;
 mod intercepts_tags;
 mod intercepts_deferred;
@@ -727,13 +728,18 @@ fn component_leaf_metadata(s: &ValueMap, fallback_name: &str) -> ValueMap {
                 })
                 .collect();
             func_meta.insert("parameters".to_string(), CfmlValue::array(params));
+            // Lucee: `modifier` is "abstract", "final" or "" (an explicit
+            // `modifier=` attribute arrives through the merge below).
+            func_meta.insert("modifier".to_string(), CfmlValue::string(String::new()));
             // Flatten the function's doc-comment annotations (`__funcmeta_<name>`)
             // as top-level keys — `@beforeAll`/`@expectedException`/... — so
             // TestBox's `structKeyExists(thisFunction, annotation)` finds them.
             let fmeta_key = format!("__funcmeta_{}", k);
             if let Some(CfmlValue::Struct(fm)) = s.get(&fmeta_key) {
                 for (mk, mv) in fm.iter() {
-                    if !func_meta.contains_key(&mk) {
+                    if mk.as_str().eq_ignore_ascii_case("modifier") {
+                        func_meta.insert("modifier".to_string(), CfmlValue::string(mv.as_string().trim().to_ascii_lowercase()));
+                    } else if !func_meta.contains_key(&mk) {
                         func_meta.insert(mk, mv);
                     }
                 }
@@ -745,15 +751,37 @@ fn component_leaf_metadata(s: &ValueMap, fallback_name: &str) -> ValueMap {
     if let Some(CfmlValue::Struct(md)) = s.get("__metadata") {
         for (mk, mv) in md.iter() {
             if !meta.contains_key(&mk) {
-                meta.insert(mk, mv);
+                insert_component_attr(&mut meta, mk.as_str(), mv);
             }
         }
         meta.insert("metadata".to_string(), CfmlValue::Struct(md.clone()));
     }
-    if let Some(props) = s.get(&*cfml_common::key::well_known::PROPERTIES) {
-        meta.insert("properties".to_string(), props.clone());
+    // `properties` is always present: an empty array when none are declared.
+    match s.get(&*cfml_common::key::well_known::PROPERTIES) {
+        Some(props) => {
+            meta.insert("properties".to_string(), props.clone());
+        }
+        None => {
+            meta.insert("properties".to_string(), CfmlValue::array(Vec::new()));
+        }
     }
     meta
+}
+
+/// A component-level attribute onto the metadata struct. The documented
+/// `modifier="abstract|final"` form surfaces as Lucee does: `abstract=true` /
+/// `final=true`, with no `modifier` key.
+fn insert_component_attr(meta: &mut ValueMap, key: &str, value: CfmlValue) {
+    if key.eq_ignore_ascii_case("modifier") {
+        let m = value.as_string().trim().to_ascii_lowercase();
+        if m == "abstract" || m == "final" {
+            if !meta.contains_key(m.as_str()) {
+                meta.insert(m, CfmlValue::Bool(true));
+            }
+            return;
+        }
+    }
+    meta.insert(key.to_string(), value);
 }
 
 /// Data-only session rule (issue #88): the session scope persists data values
@@ -5485,6 +5513,78 @@ struct IncludeHandoff {
 /// worked (the body's own map entries carried them), but a class that REPLAYS
 /// from its tables (a parent adopted from the cross-request class cache while an
 /// edited child is rebuilt) had them in neither map nor table (GH #515).
+mod class_rules_keys {
+    pub const PENDING: &str = "__abstract_pending";
+    pub const FINALS: &str = "__final_fns";
+}
+
+/// Abstract / final bookkeeping carried up an inheritance chain on hidden
+/// instance keys (see `class_rules`): the abstract functions still waiting for an
+/// implementation, and the final functions no descendant may override.
+#[derive(Default)]
+struct ClassLedger {
+    /// lower-cased name -> (global id of the abstract declaration, declaring file)
+    pending: std::collections::BTreeMap<String, (i64, String)>,
+    /// lower-cased name -> declaring file
+    finals: std::collections::BTreeMap<String, String>,
+    /// Abstract re-declarations of a final function: the final one stays.
+    skip_overlay: std::collections::HashSet<String>,
+}
+
+impl ClassLedger {
+    fn read_struct(p: &CfmlStruct) -> Self {
+        let mut l = Self::default();
+        for (k, v) in p.iter() {
+            if let CfmlValue::Struct(e) = v {
+                let gid = match e.get("gid") {
+                    Some(CfmlValue::Int(i)) => i,
+                    _ => -1,
+                };
+                let src = e.get("src").map(|v| v.as_string()).unwrap_or_default();
+                l.pending.insert(k.as_str().to_string(), (gid, src));
+            }
+        }
+        l
+    }
+
+    fn read(map: &ValueMap) -> Self {
+        let mut l = Self::default();
+        if let Some(CfmlValue::Struct(p)) = map.get(class_rules_keys::PENDING) {
+            l = Self::read_struct(p);
+        }
+        if let Some(CfmlValue::Struct(f)) = map.get(class_rules_keys::FINALS) {
+            for (k, v) in f.iter() {
+                l.finals.insert(k.as_str().to_string(), v.as_string());
+            }
+        }
+        l
+    }
+
+    fn write(&self, map: &mut ValueMap) {
+        if self.pending.is_empty() {
+            map.shift_remove(class_rules_keys::PENDING);
+        } else {
+            let mut p = ValueMap::default();
+            for (k, (gid, src)) in &self.pending {
+                let mut e = ValueMap::default();
+                e.insert("gid".to_string(), CfmlValue::Int(*gid));
+                e.insert("src".to_string(), CfmlValue::string(src.clone()));
+                p.insert(k.clone(), CfmlValue::strukt(e));
+            }
+            map.insert(class_rules_keys::PENDING.to_string(), CfmlValue::strukt(p));
+        }
+        if self.finals.is_empty() {
+            map.shift_remove(class_rules_keys::FINALS);
+        } else {
+            let mut f = ValueMap::default();
+            for (k, src) in &self.finals {
+                f.insert(k.clone(), CfmlValue::string(src.clone()));
+            }
+            map.insert(class_rules_keys::FINALS.to_string(), CfmlValue::strukt(f));
+        }
+    }
+}
+
 fn is_engine_function_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("__main__")
         || name.eq_ignore_ascii_case("__cfc_body__")
@@ -15850,8 +15950,11 @@ impl CfmlVirtualMachine {
                         // the try stack like a missing component, so a
                         // surrounding try/catch sees them — a bare `?` here
                         // unwound past the handler and ended the request.
-                        let resolved = Self::check_instantiable(&template)
-                            .and_then(|()| self.resolve_inheritance(template, &locals));
+                        let resolved = self.resolve_inheritance(template, &locals).and_then(|inst| {
+                            Self::check_instantiable(&inst)?;
+                            self.check_abstract_implemented(&inst)?;
+                            Ok(inst)
+                        });
                         let instance = match resolved {
                             Ok(instance) => instance,
                             Err(err) => {
@@ -22620,11 +22723,14 @@ impl CfmlVirtualMachine {
                                         .collect();
                                     func_meta
                                         .insert("parameters".to_string(), CfmlValue::array(params));
+                                    func_meta.insert("modifier".to_string(), CfmlValue::string(String::new()));
                                     // Merge custom function metadata emitted as __funcmeta_<name>
                                     let fmeta_key = format!("__funcmeta_{}", k);
                                     if let Some(CfmlValue::Struct(fm)) = s.get(&fmeta_key) {
                                         for (mk, mv) in fm.iter() {
-                                            if !func_meta.contains_key(&mk) {
+                                            if mk.as_str().eq_ignore_ascii_case("modifier") {
+                                                func_meta.insert("modifier".to_string(), CfmlValue::string(mv.as_string().trim().to_ascii_lowercase()));
+                                            } else if !func_meta.contains_key(&mk) {
                                                 func_meta.insert(mk, mv);
                                             }
                                         }
@@ -22643,13 +22749,18 @@ impl CfmlVirtualMachine {
                             // (name/extends/functions/properties) authoritative.
                             for (mk, mv) in md.iter() {
                                 if !meta.contains_key(&mk) {
-                                    meta.insert(mk, mv);
+                                    insert_component_attr(&mut meta, mk.as_str(), mv);
                                 }
                             }
                             meta.insert("metadata".to_string(), CfmlValue::Struct(md.clone()));
                         }
-                        if let Some(props) = s.get(&*cfml_common::key::well_known::PROPERTIES) {
-                            meta.insert("properties".to_string(), props.clone());
+                        match s.get(&*cfml_common::key::well_known::PROPERTIES) {
+                            Some(props) => {
+                                meta.insert("properties".to_string(), props.clone());
+                            }
+                            None => {
+                                meta.insert("properties".to_string(), CfmlValue::array(Vec::new()));
+                            }
                         }
                         CfmlValue::strukt(meta)
                     }
@@ -22915,8 +23026,9 @@ impl CfmlVirtualMachine {
                                 self.resolve_component_template(&comp_name, parent_locals)
                             {
                                 _co.reset();
-                                Self::check_instantiable(&template)?;
                                 let instance = self.resolve_inheritance(template, parent_locals)?;
+                                Self::check_instantiable(&instance)?;
+                                self.check_abstract_implemented(&instance)?;
                                 _co.lap(13);
                                 let instance = self.attach_native_parent(instance)?;
                                 let instance =
@@ -41009,7 +41121,20 @@ impl CfmlVirtualMachine {
                     return None;
                 }
                 if let Some(parent_template) = parent_template {
-                    let resolved_parent = self.resolve_inheritance(parent_template, locals).ok()?;
+                    let resolved_parent = match self.resolve_inheritance(parent_template, locals) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            // A class-link failure in an ANCESTOR (a final override,
+                            // an abstract function in a concrete component, ...)
+                            // fails the whole load with that error, as on Lucee.
+                            if cfml_codegen::compiler::any_function_modifier() {
+                                self.last_component_compile_error = Some(e);
+                                self.source_file = old_source_file;
+                                self.pop_program_swap(old_program);
+                            }
+                            return None;
+                        }
+                    };
                     if let CfmlValue::Struct(ref ps) = resolved_parent {
                         if let Some(CfmlValue::String(psrc)) = ps.get("__source_file") {
                             parent_generation =
@@ -42052,7 +42177,7 @@ impl CfmlVirtualMachine {
         iface_name: &str,
         locals: &ValueMap,
         visited: &mut std::collections::HashSet<String>,
-    ) -> Result<Vec<String>, CfmlError> {
+    ) -> Result<Vec<(String, CfmlValue, String)>, CfmlError> {
         let name_lower = iface_name.to_lowercase();
         if visited.contains(&name_lower) {
             return Ok(Vec::new()); // Cycle detected
@@ -42109,9 +42234,14 @@ impl CfmlVirtualMachine {
         let mut methods = Vec::new();
 
         // Collect methods from __methods struct
+        // Each entry: (lower-cased name, the declaration struct, declaring file).
+        let iface_src = iface_struct
+            .get("__source_file")
+            .map(|v| v.as_string())
+            .unwrap_or_default();
         if let Some(CfmlValue::Struct(methods_map)) = iface_struct.get("__methods") {
-            for key in methods_map.keys() {
-                methods.push(key.clone());
+            for (key, decl) in methods_map.snapshot().iter() {
+                methods.push((key.as_str().to_string(), decl.clone(), iface_src.clone()));
             }
         }
 
@@ -42124,7 +42254,7 @@ impl CfmlVirtualMachine {
                 for m in parent_methods {
                     if !methods
                         .iter()
-                        .any(|existing| existing.to_lowercase() == m.to_lowercase())
+                        .any(|existing| existing.0.to_lowercase() == m.0.to_lowercase())
                     {
                         methods.push(m);
                     }
@@ -42632,21 +42762,59 @@ impl CfmlVirtualMachine {
             let mut visited = std::collections::HashSet::new();
             match self.resolve_interface_methods(&iface_name, locals, &mut visited) {
                 Ok(required_methods) => {
-                    for method_name in &required_methods {
+                    for (method_name, decl, decl_src) in &required_methods {
                         // Check if component has this method (case-insensitive).
                         // `component` is a snapshot_with_methods() ValueMap, so it
                         // already includes the shared method table entries.
-                        let has_method = component.iter().any(|(k, v)| {
-                            k.eq_ignore_ascii_case(method_name)
-                                && matches!(v, CfmlValue::Function(_))
+                        let found = component.iter().find_map(|(k, v)| match v {
+                            CfmlValue::Function(f) if k.eq_ignore_ascii_case(method_name) => Some(f.clone()),
+                            _ => None,
                         });
-                        if !has_method {
-                            error = Some(CfmlError::runtime(format!(
-                                "Component '{}' does not implement method '{}' required by interface '{}'",
-                                comp_name, method_name, iface_name
+                        let decl_sig = class_rules::sig_from_iface_method(decl);
+                        let Some(f) = found else {
+                            // Lucee: an interface is an abstract parent — same type
+                            // and wording as an unimplemented abstract function.
+                            let sig = decl_sig.unwrap_or(class_rules::Sig {
+                                access: "public",
+                                ret: "any".into(),
+                                params: Vec::new(),
+                            });
+                            error = Some(CfmlError::application(class_rules::msg_not_implemented(
+                                &comp_name, method_name, &sig, decl_src,
                             )));
                             break;
+                        };
+                        // The implementation's declaration must match the
+                        // interface's. A generated property accessor has no
+                        // declared signature of its own to compare.
+                        let Some(decl_sig) = decl_sig else { continue };
+                        let gid = match &f.body {
+                            cfml_common::dynamic::CfmlClosureBody::Expression(b) => match b.as_ref() {
+                                CfmlValue::Int(g) => *g,
+                                _ => -1,
+                            },
+                            _ => -1,
+                        };
+                        let Some(bf) = (gid >= 0).then(|| self.resolve_fn(gid)).flatten() else { continue };
+                        if bf.is_generated_accessor {
+                            continue;
                         }
+                        let key = (gid, class_rules::sig_hash(&decl_sig));
+                        if class_rules::verified(key) {
+                            continue;
+                        }
+                        let child = class_rules::sig_from_bytecode(&bf);
+                        if let Some(detail) = class_rules::mismatch(&child, &decl_sig) {
+                            let child_src = bf.source_file.clone().unwrap_or_default();
+                            error = Some(
+                                CfmlError::application(class_rules::msg_mismatch(
+                                    method_name, &child, &child_src, method_name, &decl_sig, decl_src,
+                                ))
+                                .with_extras([("detail".to_string(), CfmlValue::string(detail))]),
+                            );
+                            break;
+                        }
+                        class_rules::remember(key);
                     }
                 }
                 Err(e) => error = Some(e),
@@ -42743,6 +42911,7 @@ impl CfmlVirtualMachine {
                 // shared per-class table (component flyweight) — the single strip
                 // point, run here (not `resolve_component_template`) so a template
                 // still merged into a subclass keeps its methods in `map`.
+                self.apply_topmost_class_rules(&template)?;
                 self.share_methods_into_table(s);
                 return Ok(template);
             }
@@ -42862,7 +43031,12 @@ impl CfmlVirtualMachine {
     fn component_declares(template: &CfmlValue, flag: &str) -> bool {
         let CfmlValue::Struct(s) = template else { return false };
         match s.get("__metadata") {
-            Some(CfmlValue::Struct(m)) => m.get_ci(flag).is_some_and(|v| v.is_true()),
+            Some(CfmlValue::Struct(m)) => {
+                m.get_ci(flag).is_some_and(|v| v.is_true())
+                    // The documented attribute form: `modifier="abstract|final"`.
+                    || m.get_ci("modifier")
+                        .is_some_and(|v| v.as_string().trim().eq_ignore_ascii_case(flag))
+            }
             _ => false,
         }
     }
@@ -42881,6 +43055,130 @@ impl CfmlVirtualMachine {
             "you cannot instantiate an abstract component [{}], this component can only be extended by other components",
             path
         )))
+    }
+
+    /// A concrete component that still has an inherited abstract function
+    /// unimplemented cannot be instantiated (Lucee, type=application). Run on the
+    /// finished instance, after the class-link rules in `apply_class_rules` and
+    /// the abstract-instantiation check.
+    fn check_abstract_implemented(&self, instance: &CfmlValue) -> Result<(), CfmlError> {
+        let CfmlValue::Struct(s) = instance else { return Ok(()) };
+        let Some(CfmlValue::Struct(p)) = s.get(class_rules_keys::PENDING) else { return Ok(()) };
+        let ledger = ClassLedger::read_struct(&p);
+        // Alphabetical, as Lucee reports them.
+        let Some((lname, (gid, decl_src))) = ledger.pending.iter().next() else { return Ok(()) };
+        let comp = s
+            .get("__name")
+            .map(|v| v.as_string())
+            .filter(|n| !n.is_empty() && n != "Anonymous")
+            .or_else(|| s.get("__source_file").map(|v| v.as_string()))
+            .unwrap_or_default();
+        let decl = self
+            .resolve_fn(*gid)
+            .map(|bf| class_rules::sig_from_bytecode(&bf))
+            .unwrap_or(class_rules::Sig { access: "public", ret: "any".into(), params: Vec::new() });
+        Err(CfmlError::application(class_rules::msg_not_implemented(&comp, lname, &decl, decl_src)))
+    }
+
+    /// Class-link rules for a component with no parent (the top of a chain, or a
+    /// plain component): its own abstract/final functions seed the ledger that
+    /// descendants inherit through `merge_child_onto_resolved_parent`.
+    fn apply_topmost_class_rules(&self, template: &CfmlValue) -> Result<(), CfmlError> {
+        if !cfml_codegen::compiler::any_function_modifier() {
+            return Ok(());
+        }
+        let CfmlValue::Struct(s) = template else { return Ok(()) };
+        let own = Self::own_class_functions(s);
+        let comp_src = s.get("__source_file").map(|v| v.as_string()).unwrap_or_default();
+        let comp_abstract = Self::component_declares(template, "abstract");
+        let mut ledger = ClassLedger::default();
+        self.apply_class_rules(&own, &comp_src, comp_abstract, &mut ledger)?;
+        if !ledger.pending.is_empty() || !ledger.finals.is_empty() {
+            let mut m = ValueMap::default();
+            ledger.write(&mut m);
+            for (k, v) in m.iter() {
+                s.insert(k.as_str().to_string(), v.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// The `abstract` / `final` modifier a function value was declared with.
+    fn declared_fn_modifier(&self, f: &CfmlFunction) -> Option<&'static str> {
+        if let cfml_common::dynamic::CfmlClosureBody::Expression(ref body) = f.body {
+            if let CfmlValue::Int(gid) = body.as_ref() {
+                return self.resolve_fn(*gid).and_then(|bf| bf.declared_modifier());
+            }
+        }
+        None
+    }
+
+    /// The component's own (not inherited) functions, for the class-link rules.
+    fn own_class_functions(map: &CfmlStruct) -> Vec<(String, Arc<CfmlFunction>)> {
+        map.snapshot_with_methods()
+            .iter()
+            .filter_map(|(k, v)| match v {
+                CfmlValue::Function(f)
+                    if !k.starts_with("__") && !is_engine_function_name(k.as_str()) =>
+                {
+                    Some((k.as_str().to_string(), f.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Apply one class level's abstract / final rules to the ledger inherited
+    /// from its parent (see `class_rules`). `own` are this level's own functions.
+    fn apply_class_rules(
+        &self,
+        own: &[(String, Arc<CfmlFunction>)],
+        comp_src: &str,
+        comp_abstract: bool,
+        ledger: &mut ClassLedger,
+    ) -> Result<(), CfmlError> {
+        for (name, f) in own {
+            let lname = name.to_lowercase();
+            let modifier = self.declared_fn_modifier(f);
+            if modifier == Some("abstract") {
+                if !comp_abstract {
+                    return Err(CfmlError::application(class_rules::msg_abstract_in_concrete(name, comp_src)));
+                }
+                if ledger.finals.contains_key(&lname) {
+                    // Re-declaring a final function as abstract must not shadow it.
+                    ledger.skip_overlay.insert(lname);
+                    continue;
+                }
+                let gid = match &f.body {
+                    cfml_common::dynamic::CfmlClosureBody::Expression(b) => match b.as_ref() {
+                        CfmlValue::Int(g) => *g,
+                        _ => -1,
+                    },
+                    _ => -1,
+                };
+                ledger.pending.insert(lname, (gid, comp_src.to_string()));
+                continue;
+            }
+            if let Some(final_src) = ledger.finals.get(&lname) {
+                return Err(CfmlError::application(class_rules::msg_final_override(name, comp_src, final_src)));
+            }
+            if let Some((gid, decl_src)) = ledger.pending.remove(&lname) {
+                if let Some(bf) = self.resolve_fn(gid) {
+                    let decl = class_rules::sig_from_bytecode(&bf);
+                    let child = class_rules::sig_from_function(f);
+                    if let Some(detail) = class_rules::mismatch(&child, &decl) {
+                        return Err(CfmlError::application(class_rules::msg_mismatch(
+                            name, &child, comp_src, name, &decl, &decl_src,
+                        ))
+                        .with_extras([("detail".to_string(), CfmlValue::string(detail))]));
+                    }
+                }
+            }
+            if modifier == Some("final") {
+                ledger.finals.entry(lname).or_insert_with(|| comp_src.to_string());
+            }
+        }
+        Ok(())
     }
 
     fn resolve_inheritance_chain(
@@ -42984,6 +43282,8 @@ impl CfmlVirtualMachine {
                 let gp = grandparent.clone();
                 self.resolve_inheritance_chain(parent, &gp, locals, visited, None)?
             } else {
+                // Top of the chain, resolved raw: seed the abstract/final ledger.
+                self.apply_topmost_class_rules(&parent)?;
                 parent
             }
         } else {
@@ -43169,6 +43469,18 @@ impl CfmlVirtualMachine {
             }
         }
 
+        // Abstract / final rules for this level (see `class_rules`). Skipped
+        // outright — no scan of the child's functions — unless some function in
+        // the process declares a modifier.
+        let mut ledger = ClassLedger::read(&parent_map);
+        if cfml_codegen::compiler::any_function_modifier() {
+            let own = Self::own_class_functions(&child_map);
+            let comp_src = child_map.get("__source_file").map(|v| v.as_string()).unwrap_or_default();
+            let comp_abstract = Self::component_declares(&CfmlValue::Struct(child_map.clone()), "abstract");
+            self.apply_class_rules(&own, &comp_src, comp_abstract, &mut ledger)?;
+            ledger.write(&mut parent_map);
+        }
+
         // Merge __variables from parent and child (child overrides parent)
         // Not replaying: the merged `variables` map is what this class's shared
         // tables get BUILT from (`collect_scope_methods` reads the map), so any
@@ -43193,6 +43505,12 @@ impl CfmlVirtualMachine {
         if !parent_vars.is_empty() || !child_vars.is_empty() {
             let mut merged_vars = parent_vars;
             for (k, v) in child_vars {
+                if !ledger.skip_overlay.is_empty()
+                    && matches!(v, CfmlValue::Function(_))
+                    && ledger.skip_overlay.contains(&k.as_str().to_lowercase())
+                {
+                    continue;
+                }
                 // CFML is case-insensitive: a child `__variables` member overrides a
                 // parent one even when the casing differs (parent `setup` vs child
                 // `setUp`). A plain insert leaves BOTH casings in the private scope;
@@ -43277,6 +43595,12 @@ impl CfmlVirtualMachine {
         for (k, v) in child_map.iter() {
             if k == "__extends" || k == "__variables" || k == "__metadata" || k == "__properties" {
                 continue; // Already merged above; don't overwrite
+            }
+            if !ledger.skip_overlay.is_empty()
+                && matches!(v, CfmlValue::Function(_))
+                && ledger.skip_overlay.contains(&k.as_str().to_lowercase())
+            {
+                continue;
             }
             // CFML is case-insensitive: a child member overrides a parent member
             // even when their casing differs (e.g. parent OnApplicationStart vs

@@ -1,0 +1,2 @@
+abstract component implements="IOne" {
+}

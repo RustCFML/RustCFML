@@ -1,0 +1,2 @@
+<cfcomponent extends="TagAbsParent">
+</cfcomponent>

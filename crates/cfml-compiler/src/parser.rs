@@ -5853,6 +5853,9 @@ impl Parser {
             // Index of the first token of this member — a preceding javadoc
             // comment is anchored here.
             let member_start = self.current;
+            // `abstract` / `final` before the access modifier.
+            let mut fn_modifier: Option<&'static str> = None;
+            self.take_function_modifiers(&mut fn_modifier);
             // Check for access modifiers — only consume if followed by function/property/static
             let access = if matches!(
                 self.peek(0),
@@ -5863,6 +5866,8 @@ impl Parser {
             } else {
                 AccessModifier::Public
             };
+            // ... or after it (`public abstract function`, `private final function`).
+            self.take_function_modifiers(&mut fn_modifier);
 
             // `static` at the head of a component-body member is a MODIFIER
             // (`static function`, `static property`, `static { … }`) — but it is
@@ -5899,6 +5904,8 @@ impl Parser {
                 continue;
             }
 
+            self.take_function_modifiers(&mut fn_modifier);
+
             // Capture optional return type annotation (e.g. "array function ...",
             // "component function init()", or a dotted component-path type) so it
             // surfaces as meta.returnType.
@@ -5910,6 +5917,19 @@ impl Parser {
                 let mut func = self.parse_function()?;
                 func.access = access;
                 func.is_static = is_static;
+                if let Some(m) = fn_modifier {
+                    // Surfaces as the function's `modifier` metadata (Lucee) and
+                    // is what the class-link abstract/final checks read.
+                    func.metadata.retain(|(k, _)| !k.eq_ignore_ascii_case("modifier"));
+                    func.metadata.push(("modifier".to_string(), m.to_string()));
+                    func.is_abstract = m == "abstract";
+                } else if func
+                    .metadata
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("modifier") && v.trim().eq_ignore_ascii_case("abstract"))
+                {
+                    func.is_abstract = true;
+                }
                 if func.return_type.is_none() {
                     func.return_type = captured_rt;
                 }
@@ -6521,11 +6541,49 @@ impl Parser {
         None
     }
 
+    /// Does a run of function modifiers (`abstract`, `final`, access, `static`,
+    /// in any order) starting at `offset` end in `[returnType] function`?
+    fn function_follows_modifiers(&self, offset: usize) -> bool {
+        let mut la = offset;
+        while matches!(
+            self.peek(la),
+            Token::Abstract | Token::Final | Token::Static
+                | Token::Public | Token::Private | Token::Remote | Token::Package
+        ) {
+            la += 1;
+        }
+        if matches!(self.peek(la), Token::Function) {
+            return true;
+        }
+        if self.is_return_type_token(la) {
+            la += 1;
+            while matches!(self.peek(la), Token::Dot) && matches!(self.peek(la + 1), Token::Identifier(_)) {
+                la += 2;
+            }
+            return matches!(self.peek(la), Token::Function);
+        }
+        false
+    }
+
+    /// Consume leading `abstract` / `final` function modifiers when they head a
+    /// function declaration. The FIRST one seen is the function's modifier
+    /// (`abstract final` reads as abstract, `final abstract` as final — what
+    /// Lucee's `modifier` metadata reports for the two spellings).
+    fn take_function_modifiers(&mut self, modifier: &mut Option<&'static str>) {
+        while matches!(self.peek(0), Token::Abstract | Token::Final) && self.function_follows_modifiers(0) {
+            let m = if matches!(self.peek(0), Token::Abstract) { "abstract" } else { "final" };
+            self.advance();
+            if modifier.is_none() {
+                *modifier = Some(m);
+            }
+        }
+    }
+
     fn is_access_modifier_for_function(&self) -> bool {
         // peek(0) is the access modifier token itself; check what follows at peek(1)+
         let mut la = 1;
         // Skip optional "static"
-        if matches!(self.peek(la), Token::Static) {
+        if matches!(self.peek(la), Token::Static | Token::Abstract | Token::Final) {
             la += 1;
         }
         // Direct "function" after modifier (or static)
@@ -6549,8 +6607,8 @@ impl Parser {
     /// (function, property, static) vs. being used as a plain identifier.
     fn is_access_modifier_for_member(&self) -> bool {
         let mut la = 1;
-        // Skip optional "static"
-        if matches!(self.peek(la), Token::Static) {
+        // Skip optional "static" / "abstract" / "final"
+        while matches!(self.peek(la), Token::Static | Token::Abstract | Token::Final) {
             la += 1;
         }
         // Direct function/property after modifier
