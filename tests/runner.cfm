@@ -377,6 +377,11 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_file_relative_path.cfm" rustcfmlOnly="true" why="environment-specific: resolves files against the CLI working directory" />
 <!--- java.util.concurrent shim + createDynamicProxy (ColdBox/Preside async). --->
 <cf_runtest file="stdlib/test_java_concurrent.cfm" />
+<cf_runtest file="stdlib/test_java_stream_core.cfm" />
+<cf_runtest file="stdlib/test_java_stream_primitive.cfm" />
+<cf_runtest file="stdlib/test_java_stream_collectors.cfm" />
+<cf_runtest file="stdlib/test_java_stream_proxies.cfm" />
+<cf_runtest file="stdlib/test_struct_entryset_arguments_each.cfm" />
 <!--- Async kernel: runAsync/Future and _schedule (one-shot + periodic). These --->
 <!--- two suites existed but were never wired into the runner, so the GH #314 --->
 <!--- periodic-schedule no-op had no coverage. test_schedule self-skips on --->

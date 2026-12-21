@@ -6522,6 +6522,43 @@ fn fn_java_cast(args: Vec<CfmlValue>) -> CfmlResult {
             "double" | "float" => Ok(CfmlValue::Double(get_float(&args, 1))),
             "boolean" => Ok(CfmlValue::Bool(args[1].is_true())),
             "null" => Ok(CfmlValue::Null),
+            // Java primitive arrays: a COPY with the elements coerced, tagged so
+            // `Arrays.stream` yields an Int/Long/DoubleStream (java.util.stream).
+            "int[]" | "short[]" | "byte[]" | "long[]" | "double[]" | "float[]" => {
+                use cfml_common::typed_array::{mark, PrimArrayKind};
+                if let CfmlValue::Array(a) = &args[1] {
+                    let is_f = matches!(type_name.as_str(), "double[]" | "float[]");
+                    let items: Vec<CfmlValue> = a
+                        .snapshot()
+                        .into_iter()
+                        .map(|v| {
+                            if is_f {
+                                CfmlValue::Double(v.as_string().trim().parse::<f64>().unwrap_or(0.0))
+                            } else {
+                                match &v {
+                                    CfmlValue::Int(_) => v,
+                                    CfmlValue::Double(d) => CfmlValue::Int(*d as i64),
+                                    other => CfmlValue::Int(
+                                        other.as_string().trim().parse::<f64>().unwrap_or(0.0) as i64,
+                                    ),
+                                }
+                            }
+                        })
+                        .collect();
+                    let out = cfml_common::dynamic::CfmlArray::new(items);
+                    mark(
+                        &out,
+                        match type_name.as_str() {
+                            "long[]" => PrimArrayKind::Long,
+                            "double[]" | "float[]" => PrimArrayKind::Double,
+                            _ => PrimArrayKind::Int,
+                        },
+                    );
+                    Ok(CfmlValue::Array(out))
+                } else {
+                    Ok(args[1].clone())
+                }
+            }
             _ => Ok(args[1].clone()),
         }
     } else {

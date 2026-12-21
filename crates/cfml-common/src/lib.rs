@@ -16,6 +16,7 @@ pub mod dirlist;
 pub mod container_size;
 pub mod host_policy;
 pub mod dynamic;
+pub mod typed_array;
 pub mod encodings;
 pub mod equality;
 pub mod key;

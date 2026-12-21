@@ -537,6 +537,9 @@ pub const EMPTY_DEFAULT_SCOPE_MARKER: &str = "__cfml_empty_default_scope__";
 /// never lock the same array twice on one thread (parking_lot locks are not
 /// reentrant). Anything that needs to iterate-then-call (higher-order fns,
 /// equality) must `snapshot()` first to release the lock.
+/// The backing store type of a [`CfmlArray`] (for `weak_backing` holders).
+pub type PlRwLockVec = PlRwLock<Vec<CfmlValue>>;
+
 #[derive(Clone)]
 pub struct CfmlArray(Arc<PlRwLock<Vec<CfmlValue>>>);
 
@@ -564,6 +567,13 @@ impl CfmlArray {
     #[inline]
     pub fn backing_ptr(&self) -> usize {
         Arc::as_ptr(&self.0) as *const () as usize
+    }
+
+    /// A non-owning handle to the backing store. While it is held the
+    /// allocation's address cannot be reused, so `(weak, backing_ptr)` is a
+    /// safe identity key for side tables (typed Java arrays from `javaCast`).
+    pub fn weak_backing(&self) -> std::sync::Weak<PlRwLock<Vec<CfmlValue>>> {
+        Arc::downgrade(&self.0)
     }
 
     #[inline]
