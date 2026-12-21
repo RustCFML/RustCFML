@@ -35354,6 +35354,10 @@ impl CfmlVirtualMachine {
         // Components are handled above (they throw "has no function"); strings and
         // numbers handle `tostring` in their own member-dispatch arms.
         if method_lower == "tostring" {
+            // Lucee's `Query.toString()` is a fixed-width table dump (not `<Query>`).
+            if let CfmlValue::Query(q) = object {
+                return Ok(CfmlValue::string(q.to_lucee_table_string()));
+            }
             // For structs/arrays, emit keys in a content-deterministic (sorted)
             // order so `someStruct.toString()` matches Lucee's hash-bucket
             // determinism — the same content always stringifies the same way,

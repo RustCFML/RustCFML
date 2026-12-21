@@ -322,6 +322,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_query_null_column.cfm" />
 <cf_runtest file="stdlib/test_echo_and_mysql_sysvars.cfm" />
 <cf_runtest file="stdlib/test_query_higher_order.cfm" />
+<cf_runtest file="stdlib/test_query_tostring.cfm" />
 <cf_runtest file="stdlib/test_type_checking.cfm" />
 <cf_runtest file="stdlib/test_conversion.cfm" />
 <cf_runtest file="stdlib/test_file_handles.cfm" />

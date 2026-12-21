@@ -4194,6 +4194,110 @@ impl CfmlQuery {
         Arc::as_ptr(&self.0) as *const () as usize
     }
 
+    /// The text Lucee's `Query.toString()` returns: a fixed-width table dump.
+    ///
+    /// ```text
+    /// | Query: query<TAB>RecordCount: 1
+    /// +---------------------+---------------------+
+    /// |a                    |b                    |
+    /// +=====================+=====================+
+    /// |1                    |x                    |
+    /// +---------------------+---------------------+
+    /// ```
+    ///
+    /// Every column is 21 characters wide; a longer name or cell is cut to its
+    /// first 18 characters plus `...`. Null is blank. A query that came from
+    /// `queryExecute` also carries its SQL and execution time between the first
+    /// line and the table. Only the *member* `q.toString()` does this: Lucee
+    /// throws on `toString(q)` and on every implicit string conversion.
+    pub fn to_lucee_table_string(&self) -> String {
+        const W: usize = 21;
+        fn fit(s: &str) -> String {
+            let n = s.chars().count();
+            if n > W {
+                let mut t: String = s.chars().take(W - 3).collect();
+                t.push_str("...");
+                t
+            } else {
+                format!("{}{}", s, " ".repeat(W - n))
+            }
+        }
+        // Lucee renders a struct as `{KEY={value}, ...}` and an array as `[a, b]`.
+        fn cell(v: &CfmlValue, depth: usize) -> String {
+            match v {
+                CfmlValue::Null => String::new(),
+                CfmlValue::Query(q) if depth < 8 => q.to_lucee_table_string(),
+                CfmlValue::Binary(b) => format!("[B@{:x}", b.len()),
+                CfmlValue::Array(a) if depth < 8 => format!(
+                    "[{}]",
+                    a.snapshot().iter().map(|x| cell(x, depth + 1)).collect::<Vec<_>>().join(", ")
+                ),
+                CfmlValue::Struct(s)
+                    if depth < 8 && !is_component_backing(s) && !is_xml_backing(s) =>
+                {
+                    let entries: Vec<(Key, CfmlValue)> = s.with_map(|m| {
+                        m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    });
+                    format!(
+                        "{{{}}}",
+                        entries
+                            .iter()
+                            .map(|(k, v)| format!(
+                                "{}={{{}}}",
+                                k.as_str().to_uppercase(),
+                                cell(v, depth + 1)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+                other => other.as_string(),
+            }
+        }
+        let (columns, sql, exec_ms, rows, ncols) = {
+            let d = self.0.read();
+            (d.columns.clone(), d.sql.clone(), d.execution_time, d.row_count(), d.column_count())
+        };
+        let mut out = format!("| Query: query\tRecordCount: {}\n", rows);
+        if let Some(sql) = sql {
+            let dash = "-".repeat(51);
+            out.push_str(&format!(
+                "{}\n{}\nExecution Time (ns): {}\n{}\n",
+                sql,
+                dash,
+                exec_ms.unwrap_or(0).saturating_mul(1_000_000),
+                dash
+            ));
+        }
+        let rule = |ch: &str| format!("+{}", format!("{}+", ch.repeat(W)).repeat(ncols));
+        let sep = rule("-");
+        out.push_str(&sep);
+        out.push('\n');
+        out.push('|');
+        for c in &columns {
+            out.push_str(&fit(c));
+            out.push('|');
+        }
+        out.push('\n');
+        out.push_str(&rule("="));
+        out.push('\n');
+        for r in 0..rows {
+            out.push('|');
+            for ci in 0..ncols {
+                let text = {
+                    let d = self.0.read();
+                    d.cell(r, ci).cloned()
+                };
+                out.push_str(&fit(&text.map(|v| cell(&v, 0)).unwrap_or_default()));
+                out.push('|');
+            }
+            out.push('\n');
+            out.push_str(&sep);
+            out.push('\n');
+        }
+        out
+    }
+
     /// Snapshot of the column names, in order.
     #[inline]
     pub fn columns(&self) -> Vec<String> {
