@@ -1830,7 +1830,7 @@ fn arc_str_arg(args: &[CfmlValue], idx: usize) -> CfmString {
 /// `left(s, n)` with `n` >= the length) the caller's own `Arc` is returned —
 /// a refcount bump — instead of copying the text; strings are copy-on-write
 /// (`Arc::make_mut` on mutation), so sharing is safe.
-fn substr_value(s: Arc<CfmStr>, from: usize, to: usize, parent: Enc) -> CfmlValue {
+fn substr_value(s: CfmString, from: usize, to: usize, parent: Enc) -> CfmlValue {
     if from == 0 && to == s.len() {
         CfmlValue::String(s)
     } else {
