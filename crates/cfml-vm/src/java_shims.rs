@@ -1478,6 +1478,20 @@ pub fn handle_java_thread(method: &str, args: Vec<CfmlValue>, object: &CfmlValue
         }
         "getpriority" => Ok(CfmlValue::Int(5)),
         "isdaemon" => Ok(CfmlValue::Bool(false)),
+        // Object.hashCode(): stable for the thread's lifetime and distinct per
+        // thread. cbproxies' BaseProxy compares `getCurrentThread().hashCode()`
+        // between construction and the proxy call to decide whether it is on
+        // another thread.
+        "hashcode" => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            if is_current_thread(object) {
+                std::thread::current().id().hash(&mut h);
+            } else if let CfmlValue::Struct(s) = object {
+                s.get("__name").map(|v| v.as_string()).unwrap_or_default().hash(&mut h);
+            }
+            Ok(CfmlValue::Int((h.finish() & 0x7fff_ffff) as i64))
+        }
         _ => Err(CfmlError::shim_unhandled(method)),
     }
 }
@@ -3456,11 +3470,14 @@ pub fn handle_java_linkedhashmap(
             }
         }
         "get" => {
+            // Keys are stored by their string form, so a number/boolean key
+            // (`groupingBy`/`partitioningBy` results) is looked up by it too.
             if let CfmlValue::Struct(ref shim) = object {
-                if let Some(CfmlValue::String(k)) = args.first() {
-                    Ok(shim.get(k).unwrap_or(CfmlValue::Null))
-                } else {
-                    Ok(CfmlValue::Null)
+                match args.first() {
+                    Some(k) if !matches!(k, CfmlValue::Null) => {
+                        Ok(shim.get(k.as_string().as_str()).unwrap_or(CfmlValue::Null))
+                    }
+                    _ => Ok(CfmlValue::Null),
                 }
             } else {
                 Ok(CfmlValue::Null)
@@ -3477,8 +3494,8 @@ pub fn handle_java_linkedhashmap(
         }
         "containskey" => {
             if let CfmlValue::Struct(ref shim) = object {
-                if let Some(CfmlValue::String(k)) = args.first() {
-                    Ok(CfmlValue::Bool(shim.contains_key(k)))
+                if let Some(k) = args.first().filter(|k| !matches!(k, CfmlValue::Null)) {
+                    Ok(CfmlValue::Bool(shim.contains_key(k.as_string().as_str())))
                 } else {
                     Ok(CfmlValue::Bool(false))
                 }

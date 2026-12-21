@@ -34128,7 +34128,14 @@ impl CfmlVirtualMachine {
                     let entries: Vec<CfmlValue> = s
                         .iter()
                         .map(|(k, v)| {
+                            // A java.util.Map.Entry (getKey()/getValue()), which
+                            // also keeps the `key`/`value` members this returned
+                            // before it was a real entry.
                             let mut e = ValueMap::default();
+                            e.insert("__java_class".to_string(), CfmlValue::string("java.util.map.entry".to_string()));
+                            e.insert("__java_shim".to_string(), CfmlValue::Bool(true));
+                            e.insert("__entry_key".to_string(), CfmlValue::string(k.clone()));
+                            e.insert("__entry_value".to_string(), v.clone());
                             e.insert("key".to_string(), CfmlValue::string(k.clone()));
                             e.insert("value".to_string(), v.clone());
                             CfmlValue::strukt(e)
@@ -34161,6 +34168,7 @@ impl CfmlVirtualMachine {
                         for (k, v) in s.iter() {
                             // Skip a Map shim's internal markers (GH #239).
                             if k.starts_with("__") && (s.contains_key("__java_shim")
+                                || k == "__arguments_scope" || k == "__arguments_params"
                                 || cfml_common::component::is_hidden_variables_scope_key(&s, &k)) { continue; }
                             let mut cb_args = Vec::with_capacity(3);
                             cb_args.push(CfmlValue::string(k.clone()));
