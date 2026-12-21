@@ -296,6 +296,24 @@ pub(crate) fn op_get_index(
         if idx > 0 { idx - 1 } else { 0 }
     };
     match &collection {
+        // `list[i]` on a java.util List: 1-based, like a CFML array.
+        CfmlValue::NativeObject(_) if crate::java_collections::is_list(&collection) => {
+            let n = match &index {
+                CfmlValue::Int(i) => *i,
+                CfmlValue::Double(d) => *d as i64,
+                CfmlValue::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            match crate::java_collections::list_get_1based(&collection, n) {
+                Some(v) => stack.push(v),
+                None if throw_on_miss => {
+                    let msg = format!("Key [{}] doesn't exist in List", n);
+                    *ip = vm.raise_catchable(stack, &msg, "expression")?;
+                    return Ok(());
+                }
+                None => stack.push(CfmlValue::Null),
+            }
+        }
         CfmlValue::Array(arr) => {
             let idx = one_based_to_zero(&index);
             let n: Option<i64> = match &index {
@@ -886,6 +904,11 @@ pub(crate) fn op_get_keys(
 ) {
     // For for-in: convert struct to array of keys, leave arrays unchanged
     if let Some(val) = stack.pop() {
+        // A java.util collection (ArrayList, HashSet, ...) iterates its elements.
+        if let Some(view) = crate::java_collections::for_in_view(&val) {
+            stack.push(view);
+            return;
+        }
         match val {
             CfmlValue::Struct(s) if s.is_component_variables_scope() => {
                 // A CFC's `variables` scope iterates `this` too, never

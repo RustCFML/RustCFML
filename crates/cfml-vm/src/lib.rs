@@ -71,6 +71,7 @@ mod antisamy_shim;
 mod cmdline;
 mod java_security;
 mod java_shims;
+pub mod java_collections;
 mod java_shims_flexmark;
 pub mod java_shims_socketio;
 mod shim_util;
@@ -8356,6 +8357,18 @@ impl CfmlVirtualMachine {
             args.push(stack.pop().unwrap_or(CfmlValue::Null));
         }
         args.reverse();
+        // A java.util collection argument is rewritten by the seam in
+        // `call_function_slow` (Lucee reads it as an array in the array BIFs).
+        if java_collections::has_coll_arg(&args) {
+            let callee = self
+                .globals
+                .get(name.as_str())
+                .cloned()
+                .unwrap_or_else(|| Self::builtin_fn_value(name.as_str()));
+            let out = self.call_function(&callee, args, &ValueMap::default())?;
+            stack.push(out);
+            return Ok(());
+        }
         // Sandbox / disallowedFunctions: take the generic path, which applies
         // both (and serves sandboxed reads from the virtual filesystem).
         // Codegen binds a call at compile time without knowing either policy,
@@ -19677,6 +19690,15 @@ impl CfmlVirtualMachine {
                     return Err(e);
                 }
             }
+            // A java.util collection (ArrayList, HashSet, ...) passed to a BIF:
+            // Lucee reads it as an array in the array BIFs and mutates a List in
+            // place. Handled/rewritten here, before any BIF route is chosen.
+            if java_collections::has_coll_arg(&args) {
+                let bif = func.name.to_ascii_lowercase();
+                if let Some(r) = java_collections::bif_seam(self, &bif, &mut args, parent_locals) {
+                    return r;
+                }
+            }
             // Fast path: if the function carries a stored global_id, dispatch
             // directly (skips all builtin matching for user-defined functions).
             // Resolution is an O(1) registry index — no hashing — and independent
@@ -23033,6 +23055,11 @@ impl CfmlVirtualMachine {
                                 }
                                 "java.util.treemap" => {
                                     handle_java_treemap("init", empty_args, &CfmlValue::Null)
+                                }
+                                // ArrayList / LinkedList / HashSet / LinkedHashSet /
+                                // TreeSet: reference objects, see java_collections.
+                                c if java_collections::constructs(c) => {
+                                    Ok(java_collections::construct(c).unwrap_or(CfmlValue::Null))
                                 }
                                 // java.util.HashMap is unordered in the JVM, but an
                                 // insertion-ordered LinkedHashMap shim is a faithful
@@ -32339,6 +32366,16 @@ impl CfmlVirtualMachine {
                         }
                     }
                 }
+            }
+        }
+
+        // java.util collections (ArrayList, HashSet, ...) and their iterators call
+        // back into the VM for closures, so they dispatch ahead of the generic
+        // native path. Any other NativeObject falls through untouched.
+        if java_collections::handles(object) {
+            let args = std::mem::take(extra_args);
+            if let Some(r) = java_collections::dispatch(self, object, method_lower, args, caller_locals) {
+                return r;
             }
         }
 
