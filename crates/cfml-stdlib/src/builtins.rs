@@ -7509,7 +7509,15 @@ fn write_json_value(val: &CfmlValue, out: &mut String, visited: &mut Vec<usize>,
             let _ = write!(out, "{}", i);
         }
         CfmlValue::Double(d) => {
-            let _ = write!(out, "{}", d);
+            // Lucee writes a double with the same rule as its string conversion
+            // (verified on 7.1.2.191): `1/3` is `0.333333333333`, and `1e-13` down
+            // to `5e-324` is `0`. Integral values keep their shortest digits padded
+            // with zeros (`1.5e300`), which `{}` already gives.
+            if d.is_finite() && d.fract() != 0.0 {
+                out.push_str(&cfml_common::dynamic::format_double(*d));
+            } else {
+                let _ = write!(out, "{}", d);
+            }
         }
         // A timespan serializes as its numeric (fractional-day) value, like Lucee.
         CfmlValue::TimeSpan(d) => {
@@ -7944,6 +7952,9 @@ pub fn fn_deserialize_json(args: Vec<CfmlValue>) -> CfmlResult {
 /// `serde_json::Value` drop recurse to the same depth).
 pub const JSON_MAX_DEPTH: usize = 512;
 const JSON_TOO_DEEP: &str = "JSON nesting too deep";
+/// Single-key object standing in for an out-of-range JSON number (`1E400`) between
+/// the lenient parser and `serde_json_to_cfml_strict`; the bool is the sign.
+const JSON_INFINITY_MARKER: &str = "\u{0}rustcfml:infinity";
 
 /// Lenient (Lucee/ACF-compatible) JSON parser used only as a fallback when strict
 /// `serde_json` parsing fails. Matches Lucee 7's `deserializeJSON` leniency set:
@@ -8187,9 +8198,26 @@ fn parse_lenient_literal(chars: &[char], pos: &mut usize) -> Result<serde_json::
             if let Ok(i) = token.parse::<i64>() {
                 Ok(serde_json::Value::Number(i.into()))
             } else if let Ok(f) = token.parse::<f64>() {
-                serde_json::Number::from_f64(f)
-                    .map(serde_json::Value::Number)
-                    .ok_or_else(|| format!("invalid number '{}'", token))
+                match serde_json::Number::from_f64(f) {
+                    Some(n) => Ok(serde_json::Value::Number(n)),
+                    // A numeric literal beyond the double range (`1E400`) parses to
+                    // +/-Infinity, which Lucee returns as an Infinity double. A
+                    // `serde_json::Value` cannot hold it, so carry it as a marker
+                    // that `serde_json_to_cfml_strict` turns back into the double.
+                    // Only digits/sign/dot/exponent qualify: `inf`, `infinity` and
+                    // `NaN` also parse as f64 in Rust but are not JSON numbers.
+                    None if f.is_infinite()
+                        && token.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E')) =>
+                    {
+                        let mut m = serde_json::Map::new();
+                        m.insert(
+                            JSON_INFINITY_MARKER.to_string(),
+                            serde_json::Value::Bool(f > 0.0),
+                        );
+                        Ok(serde_json::Value::Object(m))
+                    }
+                    None => Err(format!("invalid number '{}'", token)),
+                }
             } else {
                 Err(format!("unexpected token '{}' at column {}", token, start + 1))
             }
@@ -8276,6 +8304,11 @@ fn serde_json_to_cfml_strict(value: serde_json::Value, strict: bool) -> CfmlValu
             CfmlValue::array(arr.into_iter().map(|v| serde_json_to_cfml_strict(v, strict)).collect())
         }
         serde_json::Value::Object(obj) => {
+            if obj.len() == 1 {
+                if let Some(serde_json::Value::Bool(positive)) = obj.get(JSON_INFINITY_MARKER) {
+                    return CfmlValue::Double(if *positive { f64::INFINITY } else { f64::NEG_INFINITY });
+                }
+            }
             // Non-strict mapping reconstructs a native Query from the {COLUMNS,
             // DATA} envelope (Lucee/ACF query-JSON round trip); strict mapping
             // (the default) always keeps it a struct.

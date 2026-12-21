@@ -8,8 +8,8 @@ y = deserializeJSON("0.19913172102878818");
 z = 0.19913172102878818;
 assertTrue("JSON decimal equals the same literal", y == z);
 assertTrue("JSON decimal equals the computed double", x == y);
-// Lucee serializes doubles to 12 significant digits; RustCFML keeps all 17.
-if (isRustCFML()) assert("serializeJSON of the parsed value round-trips the digits", serializeJSON(y), "0.19913172102878818");
+// serializeJSON cuts a fractional double to 12 fractional digits, as Lucee does.
+assert("serializeJSON of the parsed value", serializeJSON(y), "0.199131721029");
 
 // Same parse in nested position and through the lenient fallback parser.
 assertTrue("decimal inside an object", deserializeJSON('{"v":0.19913172102878818}').v == z);
