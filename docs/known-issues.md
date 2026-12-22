@@ -4829,3 +4829,16 @@ Where RustCFML differs from Lucee (deliberately left as is):
 - **`Collections.unmodifiableList/Set(aCollectionShim)`** is a live read-only
   view; of a plain CFML array it is still that array (a CFML array has no
   read-only form), so `add` on it succeeds where Lucee throws.
+## 130. Bracket literals: `[a=1]` is an ordered struct; mixed `[1, a=2]` is not rejected 🏗
+
+Lucee parses every element of `[ ... ]` as a function argument. A first named
+argument (`k:v` or `k=v`) makes the literal an ordered struct, so `[a=1]`,
+`[a=1, b=2]` and `[a=1, b:2]` are ordered structs there. RustCFML now matches
+for a leading `identifier =` or `key:`; `[:]` and `[=]` are the empty ordered struct.
+
+- **Differs:** Lucee rejects a mixed literal at compile time (`[1, a=2]`: "no
+  named arguments are allowed" in an array; `["a"=1]`: invalid assignment
+  left-hand side). RustCFML keeps `[1, a=2]` as an array whose second element is
+  the assignment `a=2` (it assigns `a`), and `["a"=1]` as an array holding `1`.
+  Code that runs on Lucee never contains these, so only the error is missing.
+- A dotted key (`[a.b=1]`) is not recognised as a key and still parses as an assignment.

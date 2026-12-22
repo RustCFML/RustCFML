@@ -225,6 +225,7 @@ include "harness.cfm";
 <cf_runtest file="types/test_struct_literal_yesno_null_enum.cfm" rustcfmlOnly="true" />
 <cf_runtest file="types/test_struct_reference_semantics.cfm" />
 <cf_runtest file="types/test_ordered_struct_literals.cfm" />
+<cf_runtest file="types/test_bracket_assign_struct_literals.cfm" />
 <cf_runtest file="types/test_dotted_key_struct_literals.cfm" />
 <cf_runtest file="types/test_nested_writeback.cfm" />
 <cf_runtest file="types/test_query.cfm" />
