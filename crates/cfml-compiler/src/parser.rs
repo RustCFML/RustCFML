@@ -8580,6 +8580,17 @@ impl Parser {
                 if self.match_token(&Token::DotDotDot) {
                     let expr = self.parse_expression()?;
                     elements.push(Expression::Spread(Box::new(expr)));
+                } else if elements.is_empty()
+                    && self.is_identifier_like_at(0)
+                    && matches!(self.peek(1), Token::Equal)
+                {
+                    // `[ key = value, ... ]`: Lucee parses each bracket element as a
+                    // function argument, and a first NAMED argument (`k:v` or `k=v`)
+                    // makes the literal an ordered struct (LiteralArray evaluator).
+                    // Parsing `a=1` as an expression would build an assignment.
+                    let key = self.parse_ternary()?;
+                    self.consume(&Token::Equal)?;
+                    return self.parse_bracket_struct_literal(key);
                 } else {
                     let expr = self.parse_expression()?;
                     // `[ key: value, ... ]` is an ordered struct literal (Lucee).
