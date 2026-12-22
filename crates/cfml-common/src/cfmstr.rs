@@ -97,6 +97,32 @@ impl Enc {
             Enc::Wide => crate::utf16::has_wide(s),
         }
     }
+
+    /// Debug-assertion variant of [`holds_for`](Self::holds_for) with a bounded
+    /// cost. Texts up to `SAMPLE_FULL_MAX` bytes are checked in full; longer
+    /// ones only their first and last `SAMPLE_EDGE` bytes (moved inward to char
+    /// boundaries), so a debug build does not rescan a megabyte string on every
+    /// concat/`len`/`mid`. A `Wide` claim cannot be refuted from the edges and
+    /// passes. Release builds never call this. Unit tests use `holds_for`.
+    pub fn holds_for_sampled(self, s: &str) -> bool {
+        const SAMPLE_FULL_MAX: usize = 64 * 1024;
+        const SAMPLE_EDGE: usize = 4 * 1024;
+        if s.len() <= SAMPLE_FULL_MAX {
+            return self.holds_for(s);
+        }
+        if self == Enc::Wide {
+            return true;
+        }
+        let mut head = SAMPLE_EDGE;
+        while !s.is_char_boundary(head) {
+            head -= 1;
+        }
+        let mut tail = s.len() - SAMPLE_EDGE;
+        while !s.is_char_boundary(tail) {
+            tail += 1;
+        }
+        self.holds_for(&s[..head]) && self.holds_for(&s[tail..])
+    }
 }
 
 /// An immutable CFML string with its cached encoding class.
@@ -123,7 +149,7 @@ impl CfmStr {
     #[inline]
     pub fn with_enc(text: String, enc: Enc) -> Self {
         #[cfg(debug_assertions)]
-        assert!(enc.holds_for(&text), "CfmStr flag {enc:?} does not hold for {text:?}");
+        assert!(enc.holds_for_sampled(&text), "CfmStr flag {enc:?} does not hold for {text:?}");
         CfmStr { text, enc: AtomicU8::new(enc as u8) }
     }
 
@@ -146,7 +172,7 @@ impl CfmStr {
         let e = self.enc_hint();
         if e != Enc::Unknown {
             #[cfg(debug_assertions)]
-            debug_assert!(e.holds_for(&self.text), "stale CfmStr flag {e:?} for {:?}", self.text);
+            debug_assert!(e.holds_for_sampled(&self.text), "stale CfmStr flag {e:?} for {:?}", self.text);
             return e;
         }
         let e = Enc::scan(&self.text);
@@ -542,6 +568,37 @@ mod tests {
         // lone-surrogate marker (U+10D800) is wide
         let m = crate::utf16::lone_marker(0xD800).to_string();
         assert_eq!(CfmStr::new(m).enc(), Enc::Wide);
+    }
+
+    #[test]
+    fn sampled_check_bounds_and_edges() {
+        let big_ascii = "a".repeat(1 << 20);
+        assert!(Enc::Ascii.holds_for_sampled(&big_ascii));
+        assert!(Enc::Bmp.holds_for_sampled(&big_ascii));
+        // bad byte in the sampled head / tail is detected
+        let head_bad = format!("é{}", "a".repeat(100_000));
+        assert!(!Enc::Ascii.holds_for_sampled(&head_bad));
+        let tail_bad = format!("{}é", "a".repeat(100_000));
+        assert!(!Enc::Ascii.holds_for_sampled(&tail_bad));
+        let wide_tail = format!("{}😀", "a".repeat(100_000));
+        assert!(!Enc::Bmp.holds_for_sampled(&wide_tail));
+        // short strings are still checked in full
+        assert!(!Enc::Ascii.holds_for_sampled(&format!("{}é{}", "a".repeat(100), "a".repeat(100))));
+        // multi-byte chars straddling the 4 KiB edges never panic
+        for pad in 0..4 {
+            let mid = "a".repeat(70_000);
+            let t = format!("{}{}{}{}", "a".repeat(4094 + pad), "日本語".repeat(2000), mid, "é".repeat(3000));
+            for e in [Enc::Unknown, Enc::Ascii, Enc::Bmp, Enc::Wide] {
+                let _ = e.holds_for_sampled(&t);
+            }
+            let w = format!("{}{}{}", "😀".repeat(2000), mid, "😀".repeat(2000));
+            assert!(Enc::Wide.holds_for_sampled(&w));
+            assert!(!Enc::Bmp.holds_for_sampled(&w));
+        }
+        // a Wide char only in the unsampled middle cannot be seen (documented bound)
+        let mid_wide = format!("{}😀{}", "a".repeat(100_000), "a".repeat(100_000));
+        assert!(Enc::Bmp.holds_for_sampled(&mid_wide));
+        assert!(!Enc::Bmp.holds_for(&mid_wide));
     }
 
     #[test]
