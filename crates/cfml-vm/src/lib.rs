@@ -3877,6 +3877,9 @@ pub struct CfmlVirtualMachine {
 /// return a `CfmlValue::NativeObject` wrapping the new instance.
 pub type NativeConstructor = fn(Vec<CfmlValue>) -> CfmlResult;
 
+/// The name of the scope `refresh_cfthread_status` is tied to.
+const CFTHREAD_SCOPE: &str = "cfthread";
+
 /// Outcome of running a `cfthread` body (inline or on a real OS thread): the
 /// metadata the parent surfaces via the `cfthread` scope after join.
 #[derive(Debug, Clone, Default)]
@@ -7917,6 +7920,31 @@ impl CfmlVirtualMachine {
                     return Ok(());
                 }
             }
+        }
+    }
+
+    /// Publish every spawned thread that has already finished into the
+    /// `cfthread` scope, without waiting for any that is still running.
+    ///
+    /// Lucee's `cfthread.NAME` reads the live thread, so `status` is COMPLETED
+    /// (or TERMINATED) as soon as the body ends, `join` or not. Here the scope
+    /// holds a snapshot written by `store_cfthread_result`, which only a join
+    /// ran — a thread nobody joined stayed RUNNING for good. Called when the
+    /// scope is read: a finished body has already sent its result (it is the
+    /// last thing the OS thread does, and `JoinHandle::is_finished` is true
+    /// once it returns), so the zero-wait `join_thread` below collects it at
+    /// once and runs the same publish path a real join does.
+    pub fn refresh_cfthread_status(&mut self) {
+        let finished: Vec<String> = self
+            .live_threads
+            .iter()
+            .filter(|(_, h)| {
+                h.result.is_none() && h.join.as_ref().is_some_and(|j| j.is_finished())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for name in finished {
+            let _ = self.join_thread(&name, 1);
         }
     }
 
@@ -12108,6 +12136,11 @@ impl CfmlVirtualMachine {
                     // One precomputed bool (see Name::is_reserved_word) stands in for the
                     // chain of scope-name comparisons below: a plain variable skips them all.
                     let reserved = name.is_reserved_word();
+                    // A read of the `cfthread` scope sees the threads that have
+                    // finished since it was last written (see the method).
+                    if reserved && !self.live_threads.is_empty() && name_lower.eq_ignore_ascii_case(CFTHREAD_SCOPE) {
+                        self.refresh_cfthread_status();
+                    }
                     // Only consulted for the four host scopes below, all reserved
                     // words — so the parameter scan is not paid by a plain name.
                     let scope_name_shadow_attempt = reserved
@@ -13334,6 +13367,11 @@ impl CfmlVirtualMachine {
                     }
                 }
                 BytecodeOp::LoadGlobal(name) | BytecodeOp::LoadVariablesKey(name) => {
+                    // A read of the `cfthread` scope sees the threads that have
+                    // finished since it was last written (see the method).
+                    if !self.live_threads.is_empty() && name.lower().eq_ignore_ascii_case(CFTHREAD_SCOPE) {
+                        self.refresh_cfthread_status();
+                    }
                     // `variables.<key>` READ against the frame's scope handle (a
                     // component's `variables`, a page's). One pre-hashed probe on a
                     // hit. A miss behaves exactly as LoadLocal("variables") +
