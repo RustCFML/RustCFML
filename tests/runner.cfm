@@ -761,6 +761,7 @@ include "harness.cfm";
 <cf_runtest file="tags/test_tags_cfimport.cfm" />
 <cf_runtest file="tags/test_tags_cfthread.cfm" />
 <cf_runtest file="tags/test_cfthread_metadata.cfm" />
+<cf_runtest file="tags/test_cfthread_status_without_join.cfm" />
 <cf_runtest file="tags/test_cfthread_unnamed.cfm" />
 <cf_runtest file="tags/test_tags_cfthread_concurrency.cfm" />
 <cf_runtest file="tags/test_cfthread_shared_component.cfm" />
