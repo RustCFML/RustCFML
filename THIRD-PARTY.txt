@@ -18,11 +18,11 @@ making the corresponding source available to recipients at those locations.
 
 Summary
 -------
-  MIT License (MIT) — 596 crate(s)
+  MIT License (MIT) — 595 crate(s)
   Apache License 2.0 (Apache-2.0) — 47 crate(s)
   Unicode License v3 (Unicode-3.0) — 20 crate(s)
-  BSD 3-Clause "New" or "Revised" License (BSD-3-Clause) — 13 crate(s)
-  ISC License (ISC) — 8 crate(s)
+  BSD 3-Clause "New" or "Revised" License (BSD-3-Clause) — 14 crate(s)
+  ISC License (ISC) — 9 crate(s)
   Mozilla Public License 2.0 (MPL-2.0) — 8 crate(s)
   BSD 2-Clause "Simplified" License (BSD-2-Clause) — 7 crate(s)
   zlib License (Zlib) — 3 crate(s)
@@ -109,6 +109,8 @@ Dependencies
 [BSD-2-Clause]
   comrak 0.56.0 — https://github.com/kivikakk/comrak
 [BSD-3-Clause]
+  webpki 0.22.4 — https://github.com/briansmith/webpki
+[BSD-3-Clause]
   matchit 0.8.4 — https://github.com/ibraheemdev/matchit
 [BSD-3-Clause]
   avif-serialize 0.8.9 — https://github.com/kornelski/avif-serialize
@@ -145,6 +147,7 @@ Dependencies
   ego-tree 0.11.1 — https://github.com/rust-scraper/ego-tree
 [ISC]
   rustls-webpki 0.103.16 — https://github.com/rustls/webpki
+  webpki 0.22.4 — https://github.com/briansmith/webpki
 [ISC]
   aws-lc-rs 1.18.2 — https://github.com/aws/aws-lc-rs
   aws-lc-sys 0.46.0 — https://github.com/aws/aws-lc-rs
@@ -241,8 +244,6 @@ Dependencies
 [MIT]
   tendril 0.5.1 — https://github.com/servo/html5ever
 [MIT]
-  tempfile 3.27.0 — https://github.com/Stebalien/tempfile
-[MIT]
   among 0.1.8 — https://github.com/al8n/among
   atomic-time 0.2.1 — https://github.com/al8n/atomic-time
   cheap-clone 0.3.2 — https://github.com/al8n/cheap-clone
@@ -304,6 +305,7 @@ Dependencies
 [MIT]
   hyper-rustls 0.27.10 — https://github.com/rustls/hyper-rustls
   rustls-native-certs 0.8.5 — https://github.com/rustls/rustls-native-certs
+  rustls-pemfile 2.2.0 — https://github.com/rustls/pemfile
   rustls 0.23.46 — https://github.com/rustls/rustls
 [MIT]
   httpdate 1.0.3 — https://github.com/pyfisch/httpdate
@@ -315,8 +317,6 @@ Dependencies
   fallible-streaming-iterator 0.1.9 — https://github.com/sfackler/fallible-streaming-iterator
 [MIT]
   humantime 2.4.0 — https://github.com/chronotope/humantime
-[MIT]
-  native-tls 0.2.18 — https://github.com/rust-native-tls/rust-native-tls
 [MIT]
   qrcode 0.14.1 — https://github.com/kennytm/qrcode-rust
 [MIT]
@@ -3734,6 +3734,41 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 
 Applies to:
+  - webpki 0.22.4
+================================================================================
+
+// Copyright 2015 The Chromium Authors. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
+
+Applies to:
   - matchit 0.8.4
 ================================================================================
 
@@ -4209,6 +4244,7 @@ ISC License (ISC)
 
 Applies to:
   - rustls-webpki 0.103.16
+  - webpki 0.22.4
 ================================================================================
 
 Except as otherwise noted, this project is licensed under the following
@@ -5144,39 +5180,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - tempfile 3.27.0
-================================================================================
-
-Copyright (c) 2015 Steven Allen
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
   - among 0.1.8
   - atomic-time 0.2.1
   - cheap-clone 0.3.2
@@ -5665,6 +5668,7 @@ MIT License (MIT)
 Applies to:
   - hyper-rustls 0.27.10
   - rustls-native-certs 0.8.5
+  - rustls-pemfile 2.2.0
   - rustls 0.23.46
 ================================================================================
 
@@ -5797,33 +5801,6 @@ Copyright (c) 2016 Pyfisch
 
 Includes portions of musl libc with the following copyright:
 Copyright © 2005-2013 Rich Felker
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
-  - native-tls 0.2.18
-================================================================================
-
-Copyright (c) 2016 The rust-native-tls Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

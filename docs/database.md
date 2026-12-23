@@ -9,7 +9,7 @@ RustCFML runs parameterized queries via `queryExecute` (and the `<cfquery>` tag)
 | Engine | Driver | Feature flag | Notes |
 |---|---|---|---|
 | **SQLite** | `rusqlite` (bundled) | on by default | Zero-config; file-based or in-memory (`:memory:`). The default fallback datasource. |
-| **MySQL / MariaDB** | `mysql` (TLS via native-tls) | `mysql_db` | MariaDB is wire-compatible and uses the same driver. TLS via `ssl_mode` — see [Working with MySQL](#working-with-mysql-and-mariadb). |
+| **MySQL / MariaDB** | `mysql` (TLS via rustls) | `mysql_db` | MariaDB is wire-compatible and uses the same driver. TLS via `ssl_mode` — see [Working with MySQL](#working-with-mysql-and-mariadb). |
 | **PostgreSQL** | `postgres` (TLS via rustls) | `postgres_db` | See [Working with PostgreSQL](#working-with-postgresql) below. On Cloudflare Workers, reached via **Hyperdrive** (see below). |
 | **Microsoft SQL Server** | `tiberius` (TLS via rustls) | `mssql_db` | Also covers Azure SQL — connections are encrypted by default. See [Working with SQL Server](#working-with-sql-server). |
 
@@ -269,8 +269,8 @@ Supported `ssl_mode` values (case-insensitive):
 JDBC-style options are also honoured: `useSSL=true`, `requireSSL=true`,
 `verifyServerCertificate=true`. A custom root CA can be supplied with
 `ssl_ca=/path/to/ca.pem` (also accepted as `sslrootcert`). Verification uses
-the platform's native trust store. TLS uses the `mysql` crate's `native-tls`
-backend.
+the bundled Mozilla root certificates, plus the `ssl_ca` file if one is given,
+not the platform's trust store. TLS uses the `mysql` crate's `rustls` backend.
 
 > **Note:** unlike PostgreSQL, the default is **no TLS** (to preserve
 > zero-config local connections), and there is no automatic "try TLS then fall

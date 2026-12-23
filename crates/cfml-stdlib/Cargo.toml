@@ -47,7 +47,7 @@ smtp = ["lettre"]
 http = ["ureq"]
 database = ["sqlite"]
 sqlite = ["rusqlite"]
-mysql_db = ["dep:mysql"]
+mysql_db = ["dep:mysql", "dep:rustls"]
 postgres_db = ["dep:postgres", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:rust_decimal", "dep:uuid"]
 mssql_db = ["dep:tiberius", "dep:tokio", "dep:tokio-util", "dep:uuid", "dep:futures-util", "tokio?/rt-multi-thread"]
 all-databases = ["sqlite", "mysql_db", "postgres_db", "mssql_db"]
@@ -78,7 +78,7 @@ jsonschema = { version = "0.46", optional = true, default-features = false }
 sha1 = "0.10"
 ureq = { version = "2", optional = true }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
-mysql = { version = "28", optional = true, features = ["native-tls"] }
+mysql = { version = "28", optional = true, features = ["rustls-tls"] }
 postgres = { version = "0.19", optional = true, features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
 tokio-postgres = { version = "0.7", optional = true }
 tokio-postgres-rustls = { version = "0.14", optional = true }
