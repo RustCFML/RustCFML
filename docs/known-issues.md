@@ -4594,3 +4594,39 @@ backend ported from rustls 0.21 (which carries RUSTSEC advisories) to rustls
 0.23, the version RustCFML already uses for PostgreSQL. See
 `vendor/tiberius/RUSTCFML.txt`.
 
+## 132. A `static { }` block that throws raises on the class's first load, as on Lucee (fixed) 📌
+
+Until now the engine ignored an error thrown by a `static { }` block (the call
+to the compiled block discarded its result), so `new X()` succeeded with a
+half-built static scope and nothing reported the failure. Lucee raises it.
+Measured on Lucee 7.1.2.191, and now identical here:
+
+- **The error is the block's own** — `type`, `message`, `detail` as thrown, not
+  wrapped, catchable by its declared type (`catch ( probe.boom e )`).
+- **It is raised once, by the first load of the class.** The load can be `new`,
+  `createObject( "component", … )` without `init` (and `init` never runs),
+  `getComponentMetaData`, or the first `Cls::sf()` / `Cls::member`. The class is
+  initialised from then on: later loads succeed, the block does not re-run, and
+  that holds across requests in serve mode (the registered scope outlives the
+  request, like any static scope).
+- **The failed load builds nothing**: no pseudo-constructor runs; the next `new`
+  runs it.
+- **What the block assigned before the throw stays** in the static scope
+  (`static.x = …` and unscoped `x = …` alike); what follows the throw never ran.
+- **A child whose parent's block throws** raises the parent's error from the
+  child's first load; the child's own block has not run and runs on its next
+  load. The parent is initialised and loads cleanly.
+
+How: codegen emits the block as `try { … } catch { __static_error = <it> }` in raw
+ops (no statement node, so coverage line counting is untouched), so the frame
+returns normally and its locals are captured. `resolve_component_template`
+registers the partial scope, then re-raises through `last_component_compile_error`.
+The same stash now also stops a child being built when its parent fails to load
+(it used to continue without the parent).
+
+Not established against Lucee: an `abort`/timeout inside the block (the engine
+raises it from the load, which is the only sensible outcome), and the error's
+`tagContext`/stack trace beyond its type, message and detail (not compared).
+
+Tests: `tests/oop/test_static_block_throws.cfm` (also green on Lucee 7.1.2.191),
+`crates/cfml-vm/tests/static_block_throws.rs`.

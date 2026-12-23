@@ -300,6 +300,14 @@ const MEMORY_ABORT_ERROR_TYPE: &str = "memorylimit";
 /// `scope_aware_store` / `lookup_name_in_scopes`.
 pub(crate) const ARGUMENTS_SCOPE_KEY: &str = "__arguments__";
 
+/// How a type's `static { }` block failed (see `resolve_component_template`).
+enum StaticInitFailure {
+    /// The block threw; the codegen catch-all parked the exception value.
+    Thrown(CfmlValue),
+    /// The frame itself exited with an error (abort, timeout, memory limit).
+    Raw(CfmlError),
+}
+
 /// Call-dispatch **Lever C** kill-switch. When `true` (the default), a per-call
 /// `arguments` scope that provably can't escape its frame is allocated *untracked*
 /// (skipping the cycle-GC `log_struct` = `LocalKey::with` + `Weak::downgrade`).
@@ -15700,7 +15708,7 @@ impl CfmlVirtualMachine {
                     }
                     ops::access::op_get_property(self, &mut stack, &mut ip, &locals, name, false)?;
                 }
-                BytecodeOp::LoadStaticHolder(name) => { ops::frame::op_load_static_holder(self, &mut stack, &locals, name); }
+                BytecodeOp::LoadStaticHolder(name) => { ops::frame::op_load_static_holder(self, &mut stack, &locals, name)?; }
                 BytecodeOp::GetStaticProperty(member) => ops::value::op_get_static_property(&mut stack, member),
                 BytecodeOp::SetProperty(name) => {
                     // Routed through the try handler rather than `?`-propagated:
@@ -38517,6 +38525,24 @@ impl CfmlVirtualMachine {
     /// was stashed while compiling the (existing) target file, surface that —
     /// it points at the real syntax problem with file + line. Otherwise the file
     /// genuinely was not found, so report the missing-component message.
+    /// Re-raise an exception value caught elsewhere (a struct as `cfcatch`
+    /// holds it) with its type/message/detail intact: parked as `last_exception`
+    /// so the catch that finally receives the error gets THIS struct back,
+    /// exactly as `rethrow` does it (see `ops::effect::op_rethrow`).
+    fn error_from_thrown_value(&mut self, exc: CfmlValue) -> CfmlError {
+        let message = match &exc {
+            CfmlValue::Struct(s) => s
+                .get("message")
+                .map(|m| m.as_string())
+                .unwrap_or_else(|| exc.as_string()),
+            _ => exc.as_string(),
+        };
+        self.last_exception = Some(exc);
+        let mut err = CfmlError::runtime(message);
+        err.stack_trace = self.build_stack_trace();
+        err
+    }
+
     fn component_load_error(&mut self, class_name: &str) -> CfmlError {
         if let Some(err) = self.last_component_compile_error.take() {
             err
@@ -40853,6 +40879,20 @@ impl CfmlVirtualMachine {
                 let parent_template = self.resolve_component_template(pname, locals);
                 self.extends_resolution_stack.pop();
                 self.pending_extends_anchor = None;
+                if parent_template.is_none()
+                    && !self.extends_cycle_detected
+                    && self.last_component_compile_error.is_some()
+                {
+                    // The parent exists but failed to load: its `static { }` block
+                    // threw on this first load (Lucee raises that error from the
+                    // child's own first `new`, the child's block not having run),
+                    // or it does not compile. Unwind and surface the parent's
+                    // error — the stash already holds it — instead of building a
+                    // child that has silently lost its parent.
+                    self.source_file = old_source_file;
+                    self.pop_program_swap(old_program);
+                    return None;
+                }
                 if parent_template.is_none() && self.extends_cycle_detected {
                     // The parent is this component's own descendant (see the
                     // stack check above). Unwind what this level set up and
@@ -41043,6 +41083,11 @@ impl CfmlVirtualMachine {
                         .cloned()
                 })
             };
+            // Set when this construction ran the type's `static { }` block and it
+            // failed. The (partial) scope is registered all the same — Lucee
+            // counts the class as initialised, so only THIS first load raises —
+            // and the error is re-raised right after (see below).
+            let mut static_init_error: Option<StaticInitFailure> = None;
             let static_handle: Option<CfmlStruct> =
                 if let Some(r) = &record {
                     r.static_handle.clone()
@@ -41104,8 +41149,22 @@ impl CfmlVirtualMachine {
                     {
                         let mut seed: ValueMap = ValueMap::default();
                         seed.insert(&*cfml_common::key::well_known::STATIC, CfmlValue::Struct(h.clone()));
-                        let _ = self.execute_function_with_args(&initfn, Vec::new(), Some(&seed));
+                        // The block runs inside a codegen-emitted catch-all that
+                        // parks a thrown error in `__static_error` and returns
+                        // normally, so its locals are captured either way: what
+                        // the block assigned before it threw stays in the scope
+                        // (Lucee parity). A non-catchable exit (abort, timeout)
+                        // still comes back as `Err` and is raised the same way.
+                        let init_result =
+                            self.execute_function_with_args(&initfn, Vec::new(), Some(&seed));
                         let caps = self.captured_locals.take().unwrap_or_default();
+                        static_init_error = match init_result {
+                            Err(e) => Some(StaticInitFailure::Raw(e)),
+                            Ok(_) => caps
+                                .get(cfml_common::component::STATIC_INIT_ERROR_KEY)
+                                .cloned()
+                                .map(StaticInitFailure::Thrown),
+                        };
                         for (k, v) in caps {
                             // `static` itself is the SCOPE, not a member of it:
                             // a scoped write inside the block (`static.Seed = s`)
@@ -41188,6 +41247,21 @@ impl CfmlVirtualMachine {
                     }
                 };
             _ct.lap(6);
+            // The type's `static { }` block threw. The class is initialised from
+            // here on (its partial scope is registered above), but THIS load
+            // fails with the block's own error — Lucee raises it from whatever
+            // first loaded the class: `new`, `createObject`,
+            // `getComponentMetaData`, `Cls::sf()`. No pseudo-constructor runs.
+            // Reported as `None` + the stash, like a failing body (below).
+            if let Some(failure) = static_init_error.take() {
+                self.source_file = old_source_file;
+                self.pop_program_swap(old_program);
+                self.last_component_compile_error = Some(match failure {
+                    StaticInitFailure::Raw(e) => e,
+                    StaticInitFailure::Thrown(exc) => self.error_from_thrown_value(exc),
+                });
+                return None;
+            }
             // One probe per construction, shared by the two seeding sites below.
             let static_declared = match &record {
                 Some(r) => r.static_declared,

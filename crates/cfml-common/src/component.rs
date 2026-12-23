@@ -1097,6 +1097,12 @@ pub fn is_reserved_component_key(k: &str) -> bool {
     RESERVED.iter().any(|r| k.eq_ignore_ascii_case(r))
 }
 
+/// Local of the synthetic `__cfc_static_init__` frame in which codegen parks an
+/// error thrown by a `static { }` block (see `compile_component`). The VM reads
+/// it back from the frame's captured locals and re-raises it once the partial
+/// static scope is registered.
+pub const STATIC_INIT_ERROR_KEY: &str = "__static_error";
+
 /// Lightweight, borrowed read view over a component instance.
 ///
 /// It abstracts over the two possible backings: the legacy marker struct

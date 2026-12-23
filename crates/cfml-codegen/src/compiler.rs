@@ -5788,9 +5788,25 @@ impl CfmlCompiler {
             let mut static_instrs = Vec::new();
             let prev_depth = self.function_depth;
             self.function_depth += 1;
+            // The block runs inside a catch-all that parks a thrown error in the
+            // reserved local `__static_error` and then returns NORMALLY. The VM
+            // needs the frame's locals even when the block throws — Lucee keeps
+            // what the block assigned before the throw (measured: a later
+            // `static` read still sees them) — and an error exit hands nothing
+            // back. The VM re-raises the parked error once the partial scope is
+            // registered (`resolve_component_template`). Raw ops, not a `Try`
+            // node, so no statement-level hook (coverage line counting) sees it.
+            let try_start = static_instrs.len();
+            static_instrs.push(BytecodeOp::TryStart(0));
             for stmt in &component.static_body {
                 self.compile_statement(stmt, &mut static_instrs);
             }
+            static_instrs.push(BytecodeOp::TryEnd);
+            let jump_over = static_instrs.len();
+            static_instrs.push(BytecodeOp::Jump(0));
+            static_instrs[try_start] = BytecodeOp::TryStart(static_instrs.len());
+            static_instrs.push(BytecodeOp::StoreLocal(Name::intern(cfml_common::component::STATIC_INIT_ERROR_KEY)));
+            static_instrs[jump_over] = BytecodeOp::Jump(static_instrs.len());
             self.function_depth = prev_depth;
             static_instrs.push(BytecodeOp::Null);
             static_instrs.push(BytecodeOp::Return);
