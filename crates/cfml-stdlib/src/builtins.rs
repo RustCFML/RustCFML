@@ -10014,11 +10014,107 @@ fn fn_file_copy(args: Vec<CfmlValue>) -> CfmlResult {
 }
 
 fn fn_directory_create(args: Vec<CfmlValue>) -> CfmlResult {
-    let path = get_str(&args, 0);
-    match std::fs::create_dir_all(&path) {
-        Ok(_) => Ok(CfmlValue::Null),
-        Err(e) => Err(CfmlError::runtime(format!("directoryCreate: {}", e))),
+    // directoryCreate(path [, createPath=true [, ignoreExists=false]])
+    let flag = |i: usize, default: bool| match args.get(i) {
+        None | Some(CfmlValue::Null) => default,
+        Some(v) => v.is_true(),
+    };
+    create_directory("directoryCreate", &get_str(&args, 0), flag(1, true), flag(2, false))
+}
+
+/// Lucee's `Directory.actionCreate`. An existing directory is an error unless
+/// `ignore_exists`. The last component is made by a plain `mkdir`, so of two
+/// callers racing for the same path exactly one succeeds: CFML code uses this
+/// as an exclusive lock.
+fn create_directory(label: &str, path: &str, create_path: bool, ignore_exists: bool) -> CfmlResult {
+    use std::io::ErrorKind;
+    let target = std::path::Path::new(path);
+    let fail = |msg: String| Err(CfmlError::application(format!("{}: {}", label, msg)));
+    if create_path {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return fail(e.to_string());
+            }
+        }
     }
+    match std::fs::create_dir(target) {
+        Ok(()) => Ok(CfmlValue::Null),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if !target.is_dir() {
+                fail(format!("can't create directory [{}], a file exists with the same name", path))
+            } else if ignore_exists {
+                Ok(CfmlValue::Null)
+            } else {
+                fail(format!("Directory [{}] already exists", path))
+            }
+        }
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+/// Lucee's `Directory.actionRename`: the source must be a directory and the
+/// destination must not exist (an empty one included).
+fn rename_directory(label: &str, from: &str, to: &str, create_path: bool) -> CfmlResult {
+    let fail = |msg: String| Err(CfmlError::application(format!("{}: {}", label, msg)));
+    let source = std::path::Path::new(from);
+    let target = std::path::Path::new(to);
+    if !source.exists() {
+        return fail(format!("The directory [{}] doesn't exist", from));
+    }
+    if !source.is_dir() {
+        return fail(format!("The file [{}] exists, but it isn't a directory", from));
+    }
+    let exists = || fail(format!("New directory [{}] already exists", to));
+    if target.exists() {
+        return exists();
+    }
+    if create_path {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return fail(e.to_string());
+            }
+        }
+    }
+    match rename_no_replace(source, target) {
+        Ok(()) => Ok(CfmlValue::Null),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => exists(),
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+/// `rename` that never replaces the destination. `std::fs::rename` silently
+/// replaces an empty directory on Unix, so a destination created after the
+/// check above would be lost. Linux can refuse that in the kernel; elsewhere,
+/// and on filesystems without the flag, the check above is all there is.
+#[cfg(target_os = "linux")]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (c_from, c_to) = (c(from)?, c(to)?);
+    // SAFETY: both pointers are NUL-terminated strings that outlive the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => std::fs::rename(from, to),
+        _ => Err(err),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 fn fn_directory_exists(args: Vec<CfmlValue>) -> CfmlResult {
@@ -10107,8 +10203,14 @@ fn fn_directory_list(args: Vec<CfmlValue>) -> CfmlResult {
             // regardless of whether their own name matches the filter. The type
             // filter (dir|file|all) gates which entries are emitted but never
             // suppresses recursion.
-            if (is_file || is_dir)
-                && entry_type.admits(is_dir)
+            // A dangling link (or socket, FIFO) is neither: Lucee lists it
+            // under type="all" and leaves it out of "dir" and "file".
+            let admitted = match entry_type {
+                cfml_common::dirlist::EntryType::All => true,
+                cfml_common::dirlist::EntryType::Dir => is_dir,
+                cfml_common::dirlist::EntryType::File => is_file,
+            };
+            if admitted
                 && wildcard.is_none_or(|w| w.matches(&file_name))
             {
                 match list_info {
@@ -18357,10 +18459,10 @@ fn fn_cfdirectory(args: Vec<CfmlValue>) -> CfmlResult {
             Ok(CfmlValue::Query(CfmlQuery::from_parts(columns, rows)))
         }
         "create" => {
-            fs::create_dir_all(&directory).map_err(|e| {
-                CfmlError::runtime(format!("cfdirectory create failed: {}", e))
-            })?;
-            Ok(CfmlValue::Null)
+            let create_path = get_ci(opts, "createpath").map_or(true, |v| v.is_true());
+            let skip = get_ci(opts, "nameconflict")
+                .is_some_and(|v| v.as_string().trim().eq_ignore_ascii_case("skip"));
+            create_directory("cfdirectory create", &directory, create_path, skip)
         }
         "delete" => {
             fs::remove_dir_all(&directory).map_err(|e| {
@@ -18377,10 +18479,8 @@ fn fn_cfdirectory(args: Vec<CfmlValue>) -> CfmlResult {
                     "cfdirectory rename requires 'newdirectory' attribute".into(),
                 ));
             }
-            fs::rename(&directory, &new_dir).map_err(|e| {
-                CfmlError::runtime(format!("cfdirectory rename failed: {}", e))
-            })?;
-            Ok(CfmlValue::Null)
+            let create_path = get_ci(opts, "createpath").map_or(true, |v| v.is_true());
+            rename_directory("cfdirectory rename", &directory, &new_dir, create_path)
         }
         // "copy" is VM-intercepted (`intercepts_querydir::cfdirectory_copy`).
         _ => Err(CfmlError::runtime(format!(
@@ -21622,12 +21722,12 @@ fn fn_file_get_mime_type(args: Vec<CfmlValue>) -> CfmlResult {
 }
 
 fn fn_directory_rename(args: Vec<CfmlValue>) -> CfmlResult {
-    let old_path = get_str(&args, 0);
-    let new_path = get_str(&args, 1);
-    match std::fs::rename(&old_path, &new_path) {
-        Ok(_) => Ok(CfmlValue::Null),
-        Err(e) => Err(CfmlError::runtime(format!("directoryRename(): {}", e))),
-    }
+    // directoryRename(oldPath, newPath [, createPath=true])
+    let create_path = match args.get(2) {
+        None | Some(CfmlValue::Null) => true,
+        Some(v) => v.is_true(),
+    };
+    rename_directory("directoryRename", &get_str(&args, 0), &get_str(&args, 1), create_path)
 }
 
 fn fn_directory_copy(args: Vec<CfmlValue>) -> CfmlResult {

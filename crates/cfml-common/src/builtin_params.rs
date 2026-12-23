@@ -169,6 +169,7 @@ static SIGNATURES: &[(&str, &[&[&str]])] = &[
     ("directorycreate", &[&["path", "directory"], &["createpath", "doparent"], &["ignoreexists"]]),
     ("directorydelete", &[&["path", "directory"], &["recurse", "recursive"]]),
     ("directoryexists", &[&["path", "directory", "absolute_path", "absolutepath"]]),
+    ("directoryrename", &[&["oldpath", "oldfilepath", "directory"], &["newpath", "newdirectory"], &["createpath"]]),
     ("dollarformat", &[&["number", "value"]]),
     ("duplicate", &[&["object", "var", "value", "variable_name", "obj"], &["deep", "deepcopy"]]),
     ("expandpath", &[&["path", "relativepath", "relative_path"]]),

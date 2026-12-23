@@ -191,3 +191,7 @@ aws-credential-types = { version = "1", optional = true }
 # cargo-machete matches on crate names; these are imported under another name.
 [package.metadata.cargo-machete]
 ignored = ["md-5", "kamadak-exif"]
+
+# renameat2(RENAME_NOREPLACE) for directoryRename.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
