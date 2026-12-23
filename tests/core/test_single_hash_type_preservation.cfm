@@ -36,7 +36,7 @@ suiteBegin("Core: single hash-expression preserves type");
     (mixed literal + #expr#) case -- that must still produce a string.
 
     Note the tag-attribute path ALREADY does this (see single_hash_expr in
-    cfml-compiler/src/tag_parser.rs, used by cfparam / cfhttp / cfargument and
+    cfml-tags/src/tag_parser.rs, used by cfparam / cfhttp / cfargument and
     exercised by the cfloop control below) -- this test pins the same rule for
     the general expression path (cfset, function args, struct/array literals,
     cfreturn).

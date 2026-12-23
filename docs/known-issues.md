@@ -334,7 +334,7 @@ in CLI mode and work under `--serve`); only the `<cflogin>` wrapper is not.
 ³ `createObject()` covers the same ground, including the Java shims.
 ⁴ RustCFML has native WebSocket support with a different surface — see `docs/websockets.md`.
 
-The list lives in `UNSUPPORTED_TAG_STATEMENTS` (`crates/cfml-compiler/src/parser.rs`).
+The list lives in `UNSUPPORTED_TAG_STATEMENTS` (`crates/cfml-script/src/parser.rs`).
 Implementing a tag means **deleting it from that list**;
 `tests/core/test_script_tag_statement_refusals.cfm` asserts the two syntaxes agree, so
 a stale entry fails the suite rather than quietly disabling the new support.
