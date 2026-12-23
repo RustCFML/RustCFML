@@ -1,0 +1,18 @@
+[package]
+name = "cfml-ast"
+description = "The CFML syntax tree shared by the RustCFML front ends and consumed by cfml-codegen."
+keywords = ["cfml", "coldfusion", "parser", "rustcfml"]
+categories = ["parser-implementations", "compilers"]
+readme = "../../README.md"
+documentation = "https://docs.rs/cfml-ast"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+# Not published to crates.io — RustCFML ships as binaries (see cfml-compiler).
+publish = false
+
+[dependencies]
+cfml-source = { workspace = true }
