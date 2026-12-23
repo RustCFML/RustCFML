@@ -18,57 +18,26 @@
 //! suite because these are `server.*` keys — server-level by design, so no
 //! app-level config can set them and `tests/runner.cfm` cannot ask for them.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod common;
 
 fn webroot() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/server_hardening_app")
 }
 
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+type Server = common::ServerProc;
 
 fn start_server() -> Server {
-    // `--port 0` and read the port back from the ready banner. Picking a free
-    // port first and passing it in raced the suite's other servers, which start
-    // in parallel: two tests could be handed the same port, one server failed
-    // to bind, and its test probed the OTHER test's server as "ready" and then
-    // got ConnectionRefused once that one shut down.
+    // The port comes from the ready banner (`--port 0`), never from a
+    // pick-then-pass `free_port()`: see common/mod.rs.
     let root = webroot();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(&root)
-        .arg("--port")
-        .arg("0")
-        .arg("--cfconfig")
-        .arg(root.join(".cfconfig.json"))
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let port = lines
-        .by_ref()
-        .map_while(Result::ok)
-        .find_map(|line| {
-            let addr = line.split("running on http://").nth(1)?;
-            addr.split_whitespace().next()?.rsplit(':').next()?.parse::<u16>().ok()
-        })
-        .expect("server exited before printing its ready banner");
-    // Keep draining stdout so the server never blocks on a full pipe.
-    std::thread::spawn(move || lines.for_each(drop));
-    Server { child, port }
+    common::spawn_serve(&root, |cmd| {
+        cmd.arg("--cfconfig").arg(root.join(".cfconfig.json"));
+    })
 }
 
 /// One HTTP/1.0 request; returns the raw response (status line, headers, body).
