@@ -4600,6 +4600,7 @@ impl CfmlCompiler {
                 else_if: Vec::new(),
                 else_branch: None,
                 else_location: None,
+                generated: false,
                 location: loc,
             })),
             // The loop variable is assigned exactly as the source spells it, so
@@ -4628,6 +4629,7 @@ impl CfmlCompiler {
                     location: loc,
                 })]),
                 finally_location: Some(cfml_common::position::SourceLocation::SYNTHETIC),
+                generated: false,
                 location: loc,
             }),
             instructions,
