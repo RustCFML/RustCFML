@@ -16,71 +16,31 @@
 //! the age reaper — which also sweeps files a dead process left behind.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::time::Duration;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod common;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upload_streaming")
 }
 
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Held from picking a port until the server is accepting on it. free_port()
-/// binds :0 and releases it, so two tests starting at once can be handed the
-/// SAME port: one server binds, the other exits with "Address already in use",
-/// both readiness probes still succeed (they reach the survivor), and the loser
-/// then gets "Connection refused" once the other test kills its server. Seen as
-/// an intermittent CI failure of streamed_upload_arrives_intact_and_exposes_no_raw_body.
-static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type Server = common::ServerProc;
 
 fn start_server() -> Server {
     start_server_in(fixtures_dir(), None)
 }
 
 fn start_server_in(root: PathBuf, cfconfig: Option<PathBuf>) -> Server {
-    let _serialised = START.lock().unwrap_or_else(|e| e.into_inner());
-    let port = free_port();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustcfml"));
-    cmd.arg("--serve").arg(root).arg("--port").arg(port.to_string());
-    if let Some(cfg) = cfconfig {
-        cmd.arg("--cfconfig").arg(cfg);
-    }
-    let child = cmd.spawn().expect("spawn rustcfml --serve");
-    let mut server = Server { child, port };
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return server;
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs).
+    common::spawn_serve(root, |cmd| {
+        if let Some(cfg) = cfconfig {
+            cmd.arg("--cfconfig").arg(cfg);
         }
-        if let Ok(Some(status)) = server.child.try_wait() {
-            panic!("rustcfml --serve exited before accepting connections: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("rustcfml --serve not accepting connections on port {port} after 30s");
+    })
 }
 
 /// POST one file part (plus a plain field) and return the response body.

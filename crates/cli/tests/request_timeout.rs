@@ -18,56 +18,27 @@
 //! way to ask for one.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+mod common;
 
 fn webroot() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/request_timeout_app")
 }
 
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+type Server = common::ServerProc;
 
 /// The fixture's `.cfconfig.json` sets `server.requestTimeout: 2` and turns
 /// debugging on so the error page carries the message we assert against.
 fn start_server() -> Server {
-    let port = free_port();
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs).
     let root = webroot();
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(&root)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--cfconfig")
-        .arg(root.join(".cfconfig.json"))
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    for _ in 0..200 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Server { child, port }
+    common::spawn_serve(&root, |cmd| {
+        cmd.arg("--cfconfig").arg(root.join(".cfconfig.json"));
+    })
 }
 
 fn http_get(port: u16, path: &str) -> String {
