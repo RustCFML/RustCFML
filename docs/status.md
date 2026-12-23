@@ -162,7 +162,11 @@ CFML Source → Tag Preprocessor (tag_parser.rs) → CFScript
 ```
 crates/
 ├── cfml-common/     # CfmlValue, CfmlError, Position
-├── cfml-compiler/   # Lexer, Parser, AST, Tag Preprocessor
+├── cfml-source/     # Positions, lowering names, source scanners
+├── cfml-ast/        # The syntax tree
+├── cfml-script/     # CFScript front end: token, lexer, parser
+├── cfml-tags/       # Tag front end: tag preprocessor
+├── cfml-compiler/   # Facade over the four above
 ├── cfml-codegen/    # AST → BytecodeOp
 ├── cfml-vm/         # Stack-based VM
 ├── cfml-stdlib/     # 400+ built-in functions
