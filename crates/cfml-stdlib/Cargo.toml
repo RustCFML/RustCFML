@@ -30,9 +30,8 @@ default = ["http", "database", "xml", "security", "smtp", "html", "zip_support",
 spreadsheet = ["dep:umya-spreadsheet", "dep:calamine", "dep:imagesize"]
 # Raster image manipulation (imageNew/imageRead/imageResize/... + <cfimage>).
 # Backed by the pure-Rust `image` crate, so it builds for wasm32 as well as
-# native. Default features of `image` are all pure-Rust codecs (png/jpeg/gif/
-# bmp/tiff/webp/ico/...); AVIF/HEIC (which need C libs) stay OFF so the wasm
-# and demo builds keep working.
+# native. See the `image` dependency below for the codec list and why AVIF is
+# not in it (AVIF decode would need a C library and break the wasm build).
 image_support = ["dep:image", "dep:imageproc", "dep:ab_glyph", "dep:kamadak-exif", "dep:qrcode"]
 # SVG -> raster. Implies image_support (the result is an image object) and is
 # native-only — see the `resvg` dependency note.
@@ -109,10 +108,19 @@ scrypt = { version = "0.11", optional = true }
 argon2 = { version = "0.5", optional = true }
 pbkdf2 = { version = "0.12", optional = true, features = ["simple"] }
 quick-xml = { version = "0.41", optional = true }
-# Pure-Rust imaging (decode/encode/resize/rotate/crop/flip). `default-features`
-# left ON — all default codecs are pure-Rust and build for wasm32. Do NOT enable
-# `avif`/`avif-native`/`hdr`-via-C: those pull C deps and break the wasm build.
-image = { version = "0.25", optional = true }
+# Pure-Rust imaging (decode/encode/resize/rotate/crop/flip). Every codec listed
+# is pure Rust and builds for wasm32. This is image 0.25's default feature set
+# (`rayon` + `default-formats`) MINUS `avif`: `decode_bytes` sniffs the format
+# from content, so every other format in the list is readable (and writable, when
+# a decoded file is saved under its own format) from CFML today, and stays so.
+# `avif` is the exception: in image 0.25 it is the rav1e/ravif ENCODER only (the
+# decoder is `avif-native`, a C dependency, never enabled), and no CFML path can
+# select it (`format_from_name` has no avif; a decoded avif never succeeds). It
+# cost ~40 CPU-s of every cold build for code that cannot be reached.
+# Do NOT enable `avif-native`: it pulls dav1d (C) and breaks the wasm build.
+image = { version = "0.25", optional = true, default-features = false, features = [
+    "rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp",
+] }
 # Tier 2/3 drawing, filters and geometric transforms. `default-features = false`
 # drops imageproc's `rayon` feature (threads → not wasm32-safe); we only need the
 # single-threaded drawing/filter/transform routines, which are pure-Rust.
