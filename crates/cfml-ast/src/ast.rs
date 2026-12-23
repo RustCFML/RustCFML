@@ -173,6 +173,10 @@ pub struct If {
     /// The `else` keyword of the terminal `else`, when there is one.
     pub else_location: Option<SourceLocation>,
     pub location: SourceLocation,
+    /// Scaffolding the tag lowering made up (a `cfparam` default test, a lock's
+    /// acquire test), not a decision in the user's source: it is not measured
+    /// for branch coverage.
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +261,8 @@ pub struct Try {
     /// The `finally` keyword, when there is one.
     pub finally_location: Option<SourceLocation>,
     pub location: SourceLocation,
+    /// Lowering scaffolding, as for [`If::generated`].
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone)]

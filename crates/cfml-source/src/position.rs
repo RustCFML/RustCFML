@@ -55,6 +55,26 @@ impl SourceLocation {
         self.start.line == 0
     }
 
+    /// The same place, marked as code the front-end invented around a source
+    /// construct (a loop's setup, a lock's acquire call): it keeps its line, so
+    /// an error raised inside it still reports the tag, but it is not a
+    /// statement OF the source and coverage does not count it. The mark is
+    /// column 0: real columns are 1-based, so no parsed node carries it.
+    pub fn generated(self) -> Self {
+        Self { start: Position { column: 0, ..self.start }, end: self.end }
+    }
+
+    /// See [`SourceLocation::generated`].
+    pub fn is_generated(&self) -> bool {
+        self.start.column == 0 && self.start.line != 0
+    }
+
+    /// Not a statement of the source: synthetic or generated. Coverage counts
+    /// only the rest.
+    pub fn is_uncounted(&self) -> bool {
+        self.start.column == 0
+    }
+
     pub fn new(start: Position, end: Position) -> Self {
         Self { start, end }
     }

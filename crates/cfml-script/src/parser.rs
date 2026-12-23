@@ -2601,6 +2601,7 @@ impl Parser {
             else_if,
             else_branch,
             else_location,
+            generated: false,
             location: loc,
         })
     }
@@ -3269,6 +3270,7 @@ impl Parser {
                     set_row(ident(&cur_tmp)),
                 ]),
                 finally_location: Some(SourceLocation::SYNTHETIC),
+                generated: false,
                 location: loc,
             });
             // Run [hoist…, loop] exactly once via a one-shot `for`.
@@ -3582,6 +3584,7 @@ impl Parser {
             catches,
             finally_body,
             finally_location,
+            generated: false,
             location: loc,
         })
     }
@@ -3667,6 +3670,7 @@ impl Parser {
             else_if: vec![],
             else_branch: None,
             else_location: None,
+            generated: false,
             location: loc,
         })))
     }
@@ -3909,6 +3913,7 @@ impl Parser {
             else_if: vec![],
             else_branch: None,
             else_location: None,
+            generated: false,
             location: loc,
         })))
     }
@@ -4735,6 +4740,7 @@ impl Parser {
                                 else_if: vec![],
                                 else_branch: None,
                                 else_location: None,
+                                generated: false,
                                 location: loc,
                             })));
                         }
@@ -4749,6 +4755,7 @@ impl Parser {
                             else_if: vec![],
                             else_branch: None,
                             else_location: None,
+                            generated: false,
                             location: loc,
                         })));
                     }
@@ -4957,6 +4964,7 @@ impl Parser {
                     catches: vec![],
                     finally_body: Some(vec![lock_end]),
                     finally_location: Some(SourceLocation::SYNTHETIC),
+                    generated: false,
                     location: loc,
                 });
                 // if (__cflock_start(attrs)) { try { body } finally { __cflock_end } } —
@@ -4967,6 +4975,7 @@ impl Parser {
                     else_if: vec![],
                     else_branch: None,
                     else_location: None,
+                    generated: false,
                     location: loc,
                 }));
                 CfmlNode::Statement(Statement::Output(Output {
@@ -5080,6 +5089,7 @@ impl Parser {
                     }],
                     finally_body: Some(vec![end]),
                     finally_location: Some(SourceLocation::SYNTHETIC),
+                    generated: false,
                     location: loc,
                 });
                 CfmlNode::Statement(Statement::Output(Output {
@@ -5331,6 +5341,7 @@ impl Parser {
             catches: vec![],
             finally_body: Some(vec![lock_end]),
             finally_location: Some(SourceLocation::SYNTHETIC),
+            generated: false,
             location: loc,
         });
 
@@ -5343,6 +5354,7 @@ impl Parser {
                 else_if: vec![],
                 else_branch: None,
                 else_location: None,
+                generated: false,
                 location: loc,
             }))],
             location: loc,
@@ -9012,6 +9024,7 @@ fn try_lower_dynamic_param(
             else_if: vec![],
             else_branch: None,
             else_location: None,
+            generated: false,
             location: loc,
         })))
     } else {
@@ -9063,6 +9076,7 @@ fn try_lower_dynamic_param(
             else_if: vec![],
             else_branch: None,
             else_location: None,
+            generated: false,
             location: loc,
         })))
     }
