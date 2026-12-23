@@ -18,13 +18,13 @@ making the corresponding source available to recipients at those locations.
 
 Summary
 -------
-  MIT License (MIT) — 594 crate(s)
-  Apache License 2.0 (Apache-2.0) — 47 crate(s)
+  MIT License (MIT) — 576 crate(s)
+  Apache License 2.0 (Apache-2.0) — 46 crate(s)
   Unicode License v3 (Unicode-3.0) — 20 crate(s)
-  BSD 3-Clause "New" or "Revised" License (BSD-3-Clause) — 13 crate(s)
+  BSD 3-Clause "New" or "Revised" License (BSD-3-Clause) — 11 crate(s)
   ISC License (ISC) — 8 crate(s)
   Mozilla Public License 2.0 (MPL-2.0) — 8 crate(s)
-  BSD 2-Clause "Simplified" License (BSD-2-Clause) — 7 crate(s)
+  BSD 2-Clause "Simplified" License (BSD-2-Clause) — 4 crate(s)
   zlib License (Zlib) — 3 crate(s)
   Community Data License Agreement Permissive 2.0 (CDLA-Permissive-2.0) — 2 crate(s)
   BSD Zero Clause License (0BSD) — 1 crate(s)
@@ -49,7 +49,6 @@ Dependencies
   pic-scale 0.7.12 — https://github.com/awxkee/pic-scale
   pxfm 0.1.30 — https://github.com/awxkee/pxfm
 [Apache-2.0]
-  imgref 1.12.3 — https://github.com/kornelski/imgref
   opentelemetry-proto 0.32.0 — https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto
 [Apache-2.0]
   prometheus 0.14.0 — https://github.com/tikv/rust-prometheus
@@ -95,12 +94,6 @@ Dependencies
   ryu 1.0.23 — https://github.com/dtolnay/ryu
   sync_wrapper 1.0.2 — https://github.com/Actyx/sync_wrapper
 [BSD-2-Clause]
-  v_frame 0.3.9 — https://github.com/rust-av/v_frame
-[BSD-2-Clause]
-  rav1e 0.8.1 — https://github.com/xiph/rav1e/
-[BSD-2-Clause]
-  av1-grain 0.2.5 — https://github.com/rust-av/av1-grain
-[BSD-2-Clause]
   arrayref 0.3.9 — https://github.com/droundy/arrayref
 [BSD-2-Clause]
   kamadak-exif 0.6.1 — https://github.com/kamadak/exif-rs
@@ -110,10 +103,6 @@ Dependencies
   comrak 0.56.0 — https://github.com/kivikakk/comrak
 [BSD-3-Clause]
   matchit 0.8.4 — https://github.com/ibraheemdev/matchit
-[BSD-3-Clause]
-  avif-serialize 0.8.9 — https://github.com/kornelski/avif-serialize
-[BSD-3-Clause]
-  ravif 0.13.0 — https://github.com/kornelski/cavif-rs
 [BSD-3-Clause]
   tiny-skia-path 0.12.0 — https://github.com/linebender/tiny-skia/tree/master/path
   tiny-skia 0.12.0 — https://github.com/linebender/tiny-skia
@@ -203,7 +192,6 @@ Dependencies
   log 0.4.34 — https://github.com/rust-lang/log
   num-bigint 0.4.8 — https://github.com/rust-num/num-bigint
   num-complex 0.4.6 — https://github.com/rust-num/num-complex
-  num-derive 0.4.2 — https://github.com/rust-num/num-derive
   num-integer 0.1.47 — https://github.com/rust-num/num-integer
   num-iter 0.1.46 — https://github.com/rust-num/num-iter
   num-rational 0.4.2 — https://github.com/rust-num/num-rational
@@ -341,8 +329,6 @@ Dependencies
 [MIT]
   pbkdf2 0.12.2 — https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2
 [MIT]
-  bitstream-io 4.10.0 — https://github.com/tuffy/bitstream-io
-[MIT]
   fnv 1.0.7 — https://github.com/servo/rust-fnv
 [MIT]
   tokio-tungstenite 0.29.0 — https://github.com/snapview/tokio-tungstenite
@@ -350,7 +336,6 @@ Dependencies
 [MIT]
   des 0.8.1 — https://github.com/RustCrypto/block-ciphers
 [MIT]
-  aligned 0.4.3 — https://github.com/rust-embedded-community/aligned
   cty 0.2.2 — https://github.com/japaric/cty
 [MIT]
   enumflags2_derive 0.7.12 — https://github.com/meithecatte/enumflags2
@@ -390,8 +375,6 @@ Dependencies
   bytes 1.12.1 — https://github.com/tokio-rs/bytes
 [MIT]
   thousands 0.2.0 — https://github.com/tov/thousands-rs
-[MIT]
-  as-slice 0.2.1 — https://github.com/japaric/as-slice
 [MIT]
   fearless_simd 0.4.1 — https://github.com/linebender/fearless_simd
   fearless_simd 1.1.0 — https://github.com/linebender/fearless_simd
@@ -491,8 +474,6 @@ Dependencies
   iana-time-zone 0.1.65 — https://github.com/strawlab/iana-time-zone
 [MIT]
   memmap2 0.9.12 — https://github.com/RazrFalcon/memmap2-rs
-[MIT]
-  no_std_io2 0.9.4 — https://github.com/wcampbell0x2a/no-std-io2
 [MIT]
   p384 0.14.0 — https://github.com/RustCrypto/elliptic-curves
 [MIT]
@@ -675,8 +656,6 @@ Dependencies
 [MIT]
   pretty-hex 0.3.0 — https://github.com/wolandr/pretty-hex
 [MIT]
-  arg_enum_proc_macro 0.3.4 — https://github.com/lu-zero/arg_enum_proc_macro
-[MIT]
   tiff 0.11.3 — https://github.com/image-rs/image-tiff
 [MIT]
   crc32fast 1.5.3 — https://github.com/srijs/rust-crc32fast
@@ -698,13 +677,9 @@ Dependencies
 [MIT]
   rgb 0.8.53 — https://github.com/kornelski/rust-rgb
 [MIT]
-  noop_proc_macro 0.3.0 — https://github.com/lu-zero/noop_proc_macro
-[MIT]
   triomphe 0.1.17 — https://github.com/Manishearth/triomphe
 [MIT]
   ureq 2.12.1 — https://github.com/algesten/ureq
-[MIT]
-  av-scenechange 0.14.1 — https://github.com/rust-av/av-scenechange
 [MIT]
   email_address 0.2.9 — https://github.com/johnstonskj/rust-email_address.git
 [MIT]
@@ -719,8 +694,6 @@ Dependencies
   jsonschema 0.46.10 — https://github.com/Stranger6667/jsonschema
   referencing 0.46.10 — https://github.com/Stranger6667/jsonschema
 [MIT]
-  maybe-rayon 0.1.1 — https://github.com/shssoichiro/maybe-rayon
-[MIT]
   pulp 0.22.3 — https://github.com/sarah-quinones/pulp/
 [MIT]
   email-encoding 0.4.4 — https://github.com/lettre/email-encoding
@@ -733,7 +706,6 @@ Dependencies
 [MIT]
   manyhow-macros 0.11.4 — https://github.com/ModProg/manyhow
 [MIT]
-  aligned-vec 0.6.4 — https://github.com/sarah-ek/aligned-vec/
   reborrow 0.5.5 — https://github.com/sarah-ek/reborrow/
 [MIT]
   safe_arch 1.2.0 — https://github.com/Lokathor/safe_arch
@@ -742,9 +714,6 @@ Dependencies
   proc-macro-utils 0.10.0 — https://github.com/ModProg/proc-macro-utils
 [MIT]
   web-time 1.1.0 — https://github.com/daxpedda/web-time
-[MIT]
-  equator-macro 0.4.2 — https://github.com/sarah-ek/equator/
-  equator 0.4.2 — https://github.com/sarah-ek/equator/
 [MIT]
   fluent-uri 0.4.1 — https://github.com/yescallop/fluent-uri-rs
 [MIT]
@@ -772,10 +741,7 @@ Dependencies
   num-cmp 0.1.0 — https://github.com/lifthrasiir/num-cmp
   objc2-core-foundation 0.3.2 — https://github.com/madsmtm/objc2
   objc2-system-configuration 0.3.2 — https://github.com/madsmtm/objc2
-  profiling-procmacros 1.0.18 — https://github.com/aclysma/profiling
-  profiling 1.0.18 — https://github.com/aclysma/profiling
   pulp-wasm-simd-flag 0.1.1 — https://github.com/sarah-quinones/pulp/
-  simd_helpers 0.1.0 — https://github.com/lu-zero/simd_helpers
   socketioxide-core 0.17.0 — https://github.com/totodore/socketioxide
   socketioxide-parser-common 0.17.0 — https://github.com/totodore/socketioxide
   socketioxide 0.17.0 — https://github.com/totodore/socketioxide
@@ -857,7 +823,6 @@ Dependencies
   once_cell 1.21.4 — https://github.com/matklad/once_cell
   parking 2.2.1 — https://github.com/smol-rs/parking
   paste 1.0.15 — https://github.com/dtolnay/paste
-  pastey 0.1.1 — https://github.com/as1100k/pastey
   pastey 0.2.3 — https://github.com/as1100k/pastey
   pin-project-internal 1.1.13 — https://github.com/taiki-e/pin-project
   pin-project-lite 0.2.19 — https://github.com/taiki-e/pin-project-lite
@@ -953,8 +918,6 @@ Dependencies
 [MIT]
   gif 0.14.2 — https://github.com/image-rs/image-gif
 [MIT]
-  y4m 0.8.0 — https://github.com/image-rs/y4m.git
-[MIT]
   data-encoding 2.11.1 — https://github.com/ia0/data-encoding
 [MIT]
   aws-lc-sys 0.46.0 — https://github.com/aws/aws-lc-rs
@@ -1029,8 +992,6 @@ Dependencies
   hashlink 0.12.2 — https://github.com/djc/hashlink
 [MIT]
   urlencoding 2.1.3 — https://github.com/kornelski/rust_urlencoding
-[MIT]
-  loop9 0.1.5 — https://gitlab.com/kornelski/loop9.git
 [MIT-0]
   borrow-or-share 0.2.4 — https://github.com/yescallop/borrow-or-share
 [MPL-2.0]
@@ -2151,7 +2112,6 @@ Applies to:
 Apache License 2.0 (Apache-2.0)
 
 Applies to:
-  - imgref 1.12.3
   - opentelemetry-proto 0.32.0
 ================================================================================
 
@@ -3518,105 +3478,6 @@ limitations under the License.
 BSD 2-Clause "Simplified" License (BSD-2-Clause)
 
 Applies to:
-  - v_frame 0.3.9
-================================================================================
-
-BSD 2-Clause License
-
-Copyright (c) 2017-2022, the rav1e contributors
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-- Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-- Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-================================================================================
-BSD 2-Clause "Simplified" License (BSD-2-Clause)
-
-Applies to:
-  - rav1e 0.8.1
-================================================================================
-
-BSD 2-Clause License
-
-Copyright (c) 2017-2023, the rav1e contributors
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-================================================================================
-BSD 2-Clause "Simplified" License (BSD-2-Clause)
-
-Applies to:
-  - av1-grain 0.2.5
-================================================================================
-
-BSD 2-Clause License
-
-Copyright (c) 2022-2022, the rav1e contributors
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-- Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-- Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-================================================================================
-BSD 2-Clause "Simplified" License (BSD-2-Clause)
-
-Applies to:
   - arrayref 0.3.9
 ================================================================================
 
@@ -3736,80 +3597,6 @@ Applies to:
 BSD 3-Clause License
 
 Copyright (c) 2013, Julien Schmidt
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-================================================================================
-BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-
-Applies to:
-  - avif-serialize 0.8.9
-================================================================================
-
-BSD 3-Clause License
-
-Copyright (c) 2020, Cloudflare, Inc.
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-================================================================================
-BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-
-Applies to:
-  - ravif 0.13.0
-================================================================================
-
-BSD 3-Clause License
-
-Copyright (c) 2020, Kornel
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -4750,7 +4537,6 @@ Applies to:
   - log 0.4.34
   - num-bigint 0.4.8
   - num-complex 0.4.6
-  - num-derive 0.4.2
   - num-integer 0.1.47
   - num-iter 0.1.46
   - num-rational 0.4.2
@@ -6137,39 +5923,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - bitstream-io 4.10.0
-================================================================================
-
-Copyright (c) 2017 Brian Langenberger
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
   - fnv 1.0.7
 ================================================================================
 
@@ -6265,7 +6018,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - aligned 0.4.3
   - cty 0.2.2
 ================================================================================
 
@@ -6846,39 +6598,6 @@ Applies to:
 ================================================================================
 
 Copyright (c) 2018 Jesse A. Tov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
-  - as-slice 0.2.1
-================================================================================
-
-Copyright (c) 2018 Jorge Aparicio
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -8189,33 +7908,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
-  - no_std_io2 0.9.4
-================================================================================
-
-Copyright (c) 2020-2021  Brendan Molloy <brendan@bbqsrc.net>
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
@@ -10140,35 +9832,6 @@ SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - arg_enum_proc_macro 0.3.4
-================================================================================
-
-MIT License
-
-Copyright (c) 2018 Luca Barbato
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
   - tiff 0.11.3
 ================================================================================
 
@@ -10449,35 +10112,6 @@ SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - noop_proc_macro 0.3.0
-================================================================================
-
-MIT License
-
-Copyright (c) 2019 Luca Barbato
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
   - triomphe 0.1.17
 ================================================================================
 
@@ -10519,35 +10153,6 @@ Applies to:
 MIT License
 
 Copyright (c) 2019 Martin Algesten
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
-  - av-scenechange 0.14.1
-================================================================================
-
-MIT License
-
-Copyright (c) 2019 Multimedia and Rust
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10753,35 +10358,6 @@ SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - maybe-rayon 0.1.1
-================================================================================
-
-MIT License
-
-Copyright (c) 2021 Joshua Holmer
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
   - pulp 0.22.3
 ================================================================================
 
@@ -10956,7 +10532,6 @@ SOFTWARE.
 MIT License (MIT)
 
 Applies to:
-  - aligned-vec 0.6.4
   - reborrow 0.5.5
 ================================================================================
 
@@ -11039,36 +10614,6 @@ Applies to:
 MIT License
 
 Copyright (c) 2023 dAxpeDDa
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
-  - equator-macro 0.4.2
-  - equator 0.4.2
-================================================================================
-
-MIT License
-
-Copyright (c) 2023 sarah
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -11199,10 +10744,7 @@ Applies to:
   - num-cmp 0.1.0
   - objc2-core-foundation 0.3.2
   - objc2-system-configuration 0.3.2
-  - profiling-procmacros 1.0.18
-  - profiling 1.0.18
   - pulp-wasm-simd-flag 0.1.1
-  - simd_helpers 0.1.0
   - socketioxide-core 0.17.0
   - socketioxide-parser-common 0.17.0
   - socketioxide 0.17.0
@@ -11670,7 +11212,6 @@ Applies to:
   - once_cell 1.21.4
   - parking 2.2.1
   - paste 1.0.15
-  - pastey 0.1.1
   - pastey 0.2.3
   - pin-project-internal 1.1.13
   - pin-project-lite 0.2.19
@@ -12318,36 +11859,6 @@ Applies to:
 The MIT License (MIT)
 
 Copyright (c) 2015 nwin
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
-  - y4m 0.8.0
-================================================================================
-
-The MIT License (MIT)
-
-Copyright (c) 2015-2019 PistonDevelopers
-Copyright (c) 2019 image-rs contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -13287,21 +12798,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-
-================================================================================
-MIT License (MIT)
-
-Applies to:
-  - loop9 0.1.5
-================================================================================
-
-© Kornel Lesiński
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT No Attribution (MIT-0)
