@@ -8,67 +8,24 @@
 //! with 400. A body inside both limits must still arrive whole.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::Duration;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod common;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multipart_limits")
 }
 
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Held from picking a port until the server is accepting on it: free_port()
-/// binds :0 and releases it, so two tests starting at once can be handed the
-/// same port (see request_body_limit.rs).
-static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type Server = common::ServerProc;
 
 fn start_server() -> Server {
-    let _serialised = START.lock().unwrap_or_else(|e| e.into_inner());
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(fixtures_dir())
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--cfconfig")
-        .arg(fixtures_dir().join(".cfconfig.json"))
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    let mut server = Server { child, port };
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return server;
-        }
-        if let Ok(Some(status)) = server.child.try_wait() {
-            panic!("rustcfml --serve exited before accepting connections: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("rustcfml --serve not accepting connections on port {port} after 30s");
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs).
+    common::spawn_serve(fixtures_dir(), |cmd| {
+        cmd.arg("--cfconfig").arg(fixtures_dir().join(".cfconfig.json"));
+    })
 }
 
 /// POST a multipart body of `text_parts` plain fields followed by one file part

@@ -11,59 +11,22 @@
 //! Fixture: `tests/fixtures/cold_app_create_app`.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::Duration;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+mod common;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cold_app_create_app")
 }
 
-/// A spawned server that is killed on drop.
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+type Server = common::ServerProc;
 
 fn start_server() -> Server {
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(fixtures_dir())
-        .arg("--port")
-        .arg(port.to_string())
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    // A debug-build server under a fully parallel `cargo test --workspace` can
-    // take well over 5s to bind; time out loudly instead of falling through to
-    // an opaque connect panic in the first http_get.
-    let mut server = Server { child, port };
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return server;
-        }
-        if let Ok(Some(status)) = server.child.try_wait() {
-            panic!("rustcfml --serve exited before accepting connections: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("rustcfml --serve not accepting connections on port {port} after 30s");
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs).
+    common::spawn_serve(fixtures_dir(), |_| {})
 }
 
 /// Minimal HTTP/1.0 GET returning the full response (headers + body).

@@ -17,9 +17,7 @@
 //! parser: `<sio-type>[<namespace>,][<ack-id>]<json>` — e.g.
 //! `42/echo,7["say",{…}]` = EVENT on `/echo`, ack id 7, args `["say",{…}]`.
 
-use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -28,63 +26,20 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+mod common;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ws_app")
 }
 
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Held from picking a port until the server is accepting on it: free_port()
-/// binds :0 and releases it, so two tests starting at once can be handed the
-/// same port. One server then fails to bind and exits, both readiness probes
-/// still succeed against the survivor, and the loser's requests are refused
-/// once the other test stops its server (an intermittent CI failure).
-static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type Server = common::ServerProc;
 
 async fn start_server() -> Server {
-    let _serialised = START.lock().unwrap_or_else(|e| e.into_inner());
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(fixtures_dir())
-        .arg("--port")
-        .arg(port.to_string())
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    // A debug-build server under a fully parallel `cargo test --workspace` can
-    // take well over 5s to bind; time out loudly instead of falling through to
-    // an opaque connect panic in the first request.
-    let mut server = Server { child, port };
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if std::net::TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return server;
-        }
-        if let Ok(Some(status)) = server.child.try_wait() {
-            panic!("rustcfml --serve exited before accepting connections: {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("rustcfml --serve not accepting connections on port {port} after 30s");
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs).
+    common::spawn_serve(fixtures_dir(), |_| {})
 }
 
 /// A decoded inbound socket.io packet (only the kinds the tests care about).
