@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/cfml-source",
     "crates/cfml-ast",
+    "crates/cfml-script",
     "crates/cfml-common",
     "crates/cfml-config",
     "crates/cfml-compiler",
@@ -42,6 +43,7 @@ license = "MIT"
 [workspace.dependencies]
 cfml-source = { path = "crates/cfml-source", version = "0.769.0" }
 cfml-ast = { path = "crates/cfml-ast", version = "0.769.0" }
+cfml-script = { path = "crates/cfml-script", version = "0.769.0" }
 cfml-common = { path = "crates/cfml-common", version = "0.769.0" }
 cfml-config = { path = "crates/cfml-config", version = "0.769.0" }
 cfml-compiler = { path = "crates/cfml-compiler", version = "0.769.0" }
