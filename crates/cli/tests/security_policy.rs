@@ -7,19 +7,32 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
+mod common;
+
 struct Server {
-    child: Child,
-    port: u16,
+    proc: common::ServerProc,
     root: PathBuf,
+}
+
+impl std::ops::Deref for Server {
+    type Target = common::ServerProc;
+    fn deref(&self) -> &common::ServerProc {
+        &self.proc
+    }
+}
+
+impl std::ops::DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut common::ServerProc {
+        &mut self.proc
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.proc.shutdown();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -55,27 +68,13 @@ fn start(tag: &str, cfconfig: &str, files: &[(&str, &str)], extra: &[&str]) -> S
 }
 
 fn spawn(root: PathBuf, web: &Path, cfg: &Path, extra: &[&str]) -> Server {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(web)
-        .args(["--port", "0", "--cfconfig"])
-        .arg(cfg)
-        .args(extra)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let port = lines
-        .by_ref()
-        .map_while(Result::ok)
-        .find_map(|line| {
-            let addr = line.split("running on http://").nth(1)?;
-            addr.split_whitespace().next()?.rsplit(':').next()?.parse::<u16>().ok()
-        })
-        .expect("server exited before printing its ready banner");
-    std::thread::spawn(move || lines.for_each(drop));
-    Server { child, port, root }
+    let proc = common::spawn_serve(web, |cmd| {
+        cmd.arg("--cfconfig")
+            .arg(cfg)
+            .args(extra)
+            .stderr(Stdio::null());
+    });
+    Server { proc, root }
 }
 
 fn request(port: u16, raw: &str) -> String {
