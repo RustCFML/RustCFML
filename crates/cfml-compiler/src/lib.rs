@@ -1,11 +1,15 @@
 //! CFML Compiler - Parser and AST
+//!
+//! A facade over the front-end crates (`cfml-source`, `cfml-ast`,
+//! `cfml-script`, the tag preprocessor), keeping the module paths the
+//! downstream crates already use.
 
-// The syntax tree lives in `cfml-ast`; re-exported at its old path.
+// The syntax tree lives in `cfml-ast`, the script front end in `cfml-script`;
+// re-exported at their old paths.
 pub use cfml_ast::ast;
-pub mod lexer;
+pub use cfml_script::{lexer, token};
 pub mod param_meta;
 pub mod parser;
 pub mod tag_parser;
-pub mod token;
 
 pub use param_meta::param_metadata_default;
