@@ -10,6 +10,6 @@ pub use cfml_ast::ast;
 pub use cfml_script::{lexer, token};
 pub mod param_meta;
 pub mod parser;
-pub mod tag_parser;
+pub use cfml_tags::tag_parser;
 
 pub use param_meta::param_metadata_default;

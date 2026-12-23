@@ -23,3 +23,4 @@ cfml-common = { workspace = true }
 cfml-ast = { workspace = true }
 cfml-script = { workspace = true }
 cfml-source = { workspace = true }
+cfml-tags = { workspace = true }
