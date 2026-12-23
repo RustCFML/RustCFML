@@ -3,6 +3,10 @@
 /// RustCFML workspace version (cfml-common inherits `version.workspace = true`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// Defined in `cfml-source` (the front ends need them without all of this
+// crate); re-exported so every path through `cfml_common` is unchanged.
+pub use cfml_source::{position, query_options};
+
 pub mod builtin_params;
 pub mod builtins_meta;
 pub mod cfmstr;
@@ -30,8 +34,6 @@ pub mod null_support;
 pub mod numeric;
 pub mod objcodec;
 pub mod perf_counters;
-pub mod position;
-pub mod query_options;
 pub mod session_cookie;
 pub mod sql_colons;
 pub mod stack_guard;

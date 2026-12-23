@@ -108,7 +108,7 @@ impl Parser {
     pub fn new(source: String) -> Self {
         // Tag islands are lowered to script first; a malformed one becomes
         // an error token so the parse fails with its message.
-        let (expanded, error) = if !source.contains(crate::tag_parser::FENCE) {
+        let (expanded, error) = if !source.contains(cfml_source::scan::FENCE) {
             (source, None)
         } else {
             match crate::tag_parser::script_islands_checked(&source) {
@@ -4597,7 +4597,7 @@ impl Parser {
                 };
                 let proc_mode = !out_vars.is_empty() || want_rc;
                 if want_rc || result_attr.is_some() {
-                    stmts.push(assign(crate::tag_parser::PROC_START_TICK_VAR, call("getTickCount", vec![])));
+                    stmts.push(assign(cfml_source::lowering::PROC_START_TICK_VAR, call("getTickCount", vec![])));
                 }
                 if proc_results.is_empty() && !proc_mode {
                     if !opt_pairs.is_empty() {
@@ -4620,11 +4620,11 @@ impl Parser {
                     opt_pairs.push((str_lit("returnType"), str_lit(rt)));
                     qe_args.push(Expression::Struct(Struct { pairs: opt_pairs, ordered: false, location: loc }));
                     if !proc_mode {
-                        stmts.push(assign(crate::tag_parser::PROC_RESULT_SETS_VAR, call("queryExecute", qe_args)));
+                        stmts.push(assign(cfml_source::lowering::PROC_RESULT_SETS_VAR, call("queryExecute", qe_args)));
                     } else {
-                        stmts.push(assign(crate::tag_parser::PROC_RESULT_VAR, call("queryExecute", qe_args)));
-                        stmts.push(assign(crate::tag_parser::PROC_RESULT_SETS_VAR, Expression::MemberAccess(Box::new(MemberAccess {
-                            object: Box::new(ident(crate::tag_parser::PROC_RESULT_VAR)),
+                        stmts.push(assign(cfml_source::lowering::PROC_RESULT_VAR, call("queryExecute", qe_args)));
+                        stmts.push(assign(cfml_source::lowering::PROC_RESULT_SETS_VAR, Expression::MemberAccess(Box::new(MemberAccess {
+                            object: Box::new(ident(cfml_source::lowering::PROC_RESULT_VAR)),
                             member: "resultSets".to_string(),
                             null_safe: false,
                             location: loc,
@@ -4634,20 +4634,20 @@ impl Parser {
                         // A driver without multi-set support may hand back one query, and a
                         // procedure that returns no result set yields the mutation struct.
                         let rs_or_empty = Expression::Ternary(Box::new(Ternary {
-                            condition: Box::new(call("isQuery", vec![ident(crate::tag_parser::PROC_RESULT_SETS_VAR)])),
-                            then_expr: Box::new(Expression::Array(Array { elements: vec![ident(crate::tag_parser::PROC_RESULT_SETS_VAR)], location: loc })),
+                            condition: Box::new(call("isQuery", vec![ident(cfml_source::lowering::PROC_RESULT_SETS_VAR)])),
+                            then_expr: Box::new(Expression::Array(Array { elements: vec![ident(cfml_source::lowering::PROC_RESULT_SETS_VAR)], location: loc })),
                             else_expr: Box::new(Expression::Array(Array { elements: vec![], location: loc })),
                             location: loc,
                         }));
-                        stmts.push(assign(crate::tag_parser::PROC_RESULT_SETS_VAR, Expression::Ternary(Box::new(Ternary {
-                            condition: Box::new(call("isArray", vec![ident(crate::tag_parser::PROC_RESULT_SETS_VAR)])),
-                            then_expr: Box::new(ident(crate::tag_parser::PROC_RESULT_SETS_VAR)),
+                        stmts.push(assign(cfml_source::lowering::PROC_RESULT_SETS_VAR, Expression::Ternary(Box::new(Ternary {
+                            condition: Box::new(call("isArray", vec![ident(cfml_source::lowering::PROC_RESULT_SETS_VAR)])),
+                            then_expr: Box::new(ident(cfml_source::lowering::PROC_RESULT_SETS_VAR)),
                             else_expr: Box::new(rs_or_empty),
                             location: loc,
                         }))));
                     }
                     for (name, set, maxrows) in proc_results {
-                        let rs = ident(crate::tag_parser::PROC_RESULT_SETS_VAR);
+                        let rs = ident(cfml_source::lowering::PROC_RESULT_SETS_VAR);
                         let mut then_branch = vec![assign(&name, Expression::ArrayAccess(Box::new(ArrayAccess {
                             array: Box::new(rs.clone()),
                             index: Box::new(set.clone()),
@@ -4715,7 +4715,7 @@ impl Parser {
                         let value = Expression::Elvis(Box::new(Elvis {
                             left: Box::new(Expression::ArrayAccess(Box::new(ArrayAccess {
                                 array: Box::new(Expression::MemberAccess(Box::new(MemberAccess {
-                                    object: Box::new(ident(crate::tag_parser::PROC_RESULT_VAR)),
+                                    object: Box::new(ident(cfml_source::lowering::PROC_RESULT_VAR)),
                                     member: "outputs".to_string(),
                                     null_safe: false,
                                     location: loc,
@@ -4741,12 +4741,12 @@ impl Parser {
                 let elapsed = || Expression::BinaryOp(Box::new(BinaryOp {
                     left: Box::new(call("getTickCount", vec![])),
                     operator: BinaryOpType::Sub,
-                    right: Box::new(ident(crate::tag_parser::PROC_START_TICK_VAR)),
+                    right: Box::new(ident(cfml_source::lowering::PROC_START_TICK_VAR)),
                     location: loc,
                 }));
                 let status = || if want_rc {
                     Expression::MemberAccess(Box::new(MemberAccess {
-                        object: Box::new(ident(crate::tag_parser::PROC_RESULT_VAR)),
+                        object: Box::new(ident(cfml_source::lowering::PROC_RESULT_VAR)),
                         member: "statusCode".to_string(),
                         null_safe: false,
                         location: loc,

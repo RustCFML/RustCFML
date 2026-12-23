@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cfml-source",
     "crates/cfml-common",
     "crates/cfml-config",
     "crates/cfml-compiler",
@@ -38,6 +39,7 @@ homepage = "https://github.com/RustCFML/RustCFML"
 license = "MIT"
 
 [workspace.dependencies]
+cfml-source = { path = "crates/cfml-source", version = "0.769.0" }
 cfml-common = { path = "crates/cfml-common", version = "0.769.0" }
 cfml-config = { path = "crates/cfml-config", version = "0.769.0" }
 cfml-compiler = { path = "crates/cfml-compiler", version = "0.769.0" }
