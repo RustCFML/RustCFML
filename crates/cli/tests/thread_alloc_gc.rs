@@ -30,74 +30,51 @@
 //! `spawn_cfthread` removed, the sweeps after the drop reclaim nothing.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+mod common;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/thread_alloc_gc_app")
 }
 
 struct Server {
-    child: Child,
-    port: u16,
+    proc: common::ServerProc,
     stderr: Arc<Mutex<Vec<String>>>,
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+impl std::ops::Deref for Server {
+    type Target = common::ServerProc;
+    fn deref(&self) -> &common::ServerProc {
+        &self.proc
     }
 }
 
 fn start_server(extra_env: &[(&str, &str)]) -> Server {
-    let port = free_port();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustcfml"));
-    cmd.arg("--serve")
-        .arg(fixtures_dir())
-        .arg("--port")
-        .arg(port.to_string())
-        .env("RUSTCFML_GC_DEBUG", "1");
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd
-        .stderr(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("spawn rustcfml --serve");
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs).
+    let mut proc = common::spawn_serve(fixtures_dir(), |cmd| {
+        cmd.env("RUSTCFML_GC_DEBUG", "1");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.stderr(Stdio::piped());
+    });
     // Drain stderr on a helper thread so the child can never block on a full
     // pipe, and keep every line for the assertion.
     let stderr = Arc::new(Mutex::new(Vec::new()));
-    let pipe = child.stderr.take().expect("stderr piped");
+    let pipe = proc.child.stderr.take().expect("stderr piped");
     let sink = Arc::clone(&stderr);
     std::thread::spawn(move || {
         for line in BufReader::new(pipe).lines().map_while(Result::ok) {
             sink.lock().unwrap().push(line);
         }
     });
-    let mut server = Server { child, port, stderr };
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return server;
-        }
-        if let Ok(Some(status)) = server.child.try_wait() {
-            panic!("rustcfml --serve exited before accepting connections: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("rustcfml --serve not accepting connections on port {port} after 30s");
+    Server { proc, stderr }
 }
 
 fn http_get(port: u16, path: &str) -> String {

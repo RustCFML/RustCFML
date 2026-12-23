@@ -6,46 +6,18 @@
 //! before authentication existed they could only ever be refused.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-fn free_port() -> u16 {
-    use std::sync::Mutex;
-    static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    for _ in 0..50 {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral port")
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut seen = HANDED_OUT.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains(&port) {
-            seen.push(port);
-            return port;
-        }
-    }
-    panic!("could not find an unused port in 50 attempts");
-}
+mod common;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_auth_app")
 }
 
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+type Server = common::ServerProc;
 
 struct Res {
     status: u16,
@@ -68,36 +40,15 @@ impl Res {
 }
 
 impl Server {
+    /// Spawn a serve-mode server and return only once it is genuinely serving:
+    /// bound (ready banner) and answering a full HTTP round trip, which forces
+    /// the application through boot.
     fn start() -> Self {
-        for attempt in 1..=5 {
-            let port = free_port();
-            let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-                .arg("--serve")
-                .arg(fixtures_dir())
-                .arg("--port")
-                .arg(port.to_string())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("spawn rustcfml --serve");
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                if child.try_wait().expect("poll child").is_some() {
-                    break;
-                }
-                if serves_http(port) {
-                    return Server { child, port };
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let _ = attempt;
-        }
-        panic!("could not start `rustcfml --serve`");
+        // `--port 0`: the port is read from the ready banner, not picked first
+        // (see common/mod.rs).
+        let mut server = common::spawn_serve(fixtures_dir(), |_| {});
+        server.wait_serving();
+        server
     }
 
     fn request(&self, method: &str, headers: &[(&str, &str)], body: &str) -> Res {
@@ -162,27 +113,6 @@ impl Server {
         )
         .json()
     }
-}
-
-fn serves_http(port: u16) -> bool {
-    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    if s.write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 12];
-    let mut got = 0;
-    while got < buf.len() {
-        match s.read(&mut buf[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(_) => return false,
-        }
-    }
-    buf[..got].starts_with(b"HTTP/")
 }
 
 #[test]

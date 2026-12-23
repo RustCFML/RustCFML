@@ -11,172 +11,35 @@
 //!   * disconnect auto-removes from rooms (no panic / clean teardown);
 //!   * a `.cfm` page calling `wsPublish` reaches a connected client.
 
-use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Ask the OS for an unused port, then release it so the child can bind it.
-///
-/// The release is unavoidable — the child binds the port itself — so there is
-/// always a window in which another process can take it. With 11 tests starting
-/// servers at once that window loses often enough to matter, so callers MUST
-/// handle the child failing to bind; `start_server` retries on a fresh port.
-///
-/// Ports already handed out by this process are skipped: two tests drawing the
-/// same port from the OS is the common case when many bind/close in a burst.
-fn free_port() -> u16 {
-    use std::sync::Mutex;
-    static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    for _ in 0..50 {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral port")
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut seen = HANDED_OUT.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains(&port) {
-            seen.push(port);
-            return port;
-        }
-    }
-    panic!("could not find an unused port in 50 attempts");
-}
+mod common;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ws_app")
 }
 
-/// A spawned server that is killed on drop.
-struct Server {
-    child: Child,
-    port: u16,
-}
+type Server = common::ServerProc;
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Spawn a serve-mode server and return only once it is genuinely accepting.
+/// Spawn a serve-mode server and return only once it is genuinely serving.
 ///
-/// This used to poll for up to 5s and then return the `Server` REGARDLESS of
-/// whether anything was listening. When it lost the `free_port` race the child
-/// died with "Address already in use (os error 48)" and exit code 1, but the
-/// harness ignored that and handed back a dead server — so the test failed far
-/// away at `connect_async` with a misleading `Connection refused`. Running the
-/// 11 tests in parallel, that cost roughly one spurious failure per run, on a
-/// different test each time.
-///
-/// Now: a child that exits is detected and retried on a fresh port, and a
-/// server that never accepts panics with the child's own output instead of
-/// being passed off as healthy.
+/// The port is read from the server's ready banner (`--port 0`), so two tests
+/// can never be handed the same port, and a server that dies before binding is
+/// reported with its exit status rather than handed back dead (see
+/// common/mod.rs). A bare bind only proves the listener exists: the application
+/// boots and registers its WS channels afterwards, so one full HTTP round trip
+/// (`wait_serving`) forces the boot before any test fires an upgrade into that
+/// window, where it would be answered with a 404/failure and die on
+/// `connect_async(..).expect()` far from the cause.
 async fn start_server() -> Server {
-    const ATTEMPTS: usize = 5;
-    const READY_TIMEOUT: Duration = Duration::from_secs(30);
-
-    let mut last_failure = String::new();
-    for attempt in 1..=ATTEMPTS {
-        let port = free_port();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-            .arg("--serve")
-            .arg(fixtures_dir())
-            .arg("--port")
-            .arg(port.to_string())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn rustcfml --serve");
-
-        let deadline = std::time::Instant::now() + READY_TIMEOUT;
-        loop {
-            match child.try_wait().expect("poll server child") {
-                // Exited before accepting — lost the port race, or a real
-                // startup failure. Either way its own stderr says which.
-                Some(status) => {
-                    last_failure = format!(
-                        "attempt {attempt}: server exited ({status}) before accepting on port \
-                         {port}{}",
-                        child_output(&mut child)
-                    );
-                    break;
-                }
-                None => {}
-            }
-            if serves_http(port) {
-                return Server { child, port };
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                last_failure = format!(
-                    "attempt {attempt}: server never accepted on port {port} within \
-                     {READY_TIMEOUT:?}{}",
-                    child_output(&mut child)
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-    panic!("could not start `rustcfml --serve` in {ATTEMPTS} attempts. Last: {last_failure}");
-}
-
-/// Is the server actually SERVING, not merely bound?
-///
-/// A bare `TcpStream::connect` only proves the listener exists. The bind happens
-/// before the CFML application has booted and registered its WS channels, so a
-/// connect-only probe let tests fire an upgrade into that window — where it is
-/// answered with a 404/failure and the test dies on `connect_async(..).expect()`
-/// somewhere far from the cause. One full HTTP round-trip forces the app through
-/// boot, so by the time this returns true the channels are registered.
-fn serves_http(port: u16) -> bool {
-    use std::io::{Read, Write};
-    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    if s.write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 12];
-    let mut got = 0;
-    while got < buf.len() {
-        match s.read(&mut buf[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(_) => return false,
-        }
-    }
-    buf[..got].starts_with(b"HTTP/")
-}
-
-/// Drain whatever the child managed to say, for panic messages.
-fn child_output(child: &mut Child) -> String {
-    use std::io::Read;
-    let mut out = String::new();
-    if let Some(mut s) = child.stdout.take() {
-        let mut buf = String::new();
-        let _ = s.read_to_string(&mut buf);
-        out.push_str(&buf);
-    }
-    if let Some(mut s) = child.stderr.take() {
-        let mut buf = String::new();
-        let _ = s.read_to_string(&mut buf);
-        out.push_str(&buf);
-    }
-    if out.trim().is_empty() {
-        String::new()
-    } else {
-        format!("\n--- server output ---\n{}", out.trim())
-    }
+    let mut server = common::spawn_serve(fixtures_dir(), |_| {});
+    server.wait_serving();
+    server
 }
 
 /// Receive the next text frame, parsed as JSON, within a timeout.
@@ -590,50 +453,36 @@ async fn whisper_relays_to_peers_without_running_cfml() {
 // transport + cli wiring*. Run it explicitly:
 //   cargo test -p rustcfml-cli --features cluster --test websocket_raw -- --ignored
 #[cfg(feature = "cluster")]
-fn start_cluster_node(http_port: u16, gossip_port: u16, peer_gossip: u16, node: &str) -> Child {
+fn start_cluster_node(
+    gossip: common::PortReservation,
+    peer_gossip: u16,
+    node: &str,
+) -> common::ServerProc {
     use std::io::Write;
+    let gossip_port = gossip.port();
     let cfg_path = std::env::temp_dir().join(format!("rustcfml_ws_cluster_{node}_{gossip_port}.json"));
     let cfg = format!(
         r#"{{"sessionStorage":"clusterCache","caches":{{"clusterCache":{{"provider":"cluster","storage":true,"properties":{{"listenAddr":"127.0.0.1:{gossip_port}","nodeName":"{node}","seeds":["127.0.0.1:{peer_gossip}"]}}}}}}}}"#
     );
     std::fs::File::create(&cfg_path).unwrap().write_all(cfg.as_bytes()).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(fixtures_dir())
-        .arg("--port")
-        .arg(http_port.to_string())
-        .arg("--cfconfig")
-        .arg(&cfg_path)
-        .spawn()
-        .expect("spawn clustered rustcfml --serve");
-    // A debug-build server under a fully parallel `cargo test --workspace` can
-    // take well over 5s to bind; time out loudly instead of falling through to
-    // an opaque connect panic in the first request.
-    let mut child = child;
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if std::net::TcpStream::connect(("127.0.0.1", http_port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return child;
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!("clustered rustcfml --serve exited before accepting connections: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("clustered rustcfml --serve not accepting connections on port {http_port} after 30s");
+    // The HTTP port is read from the ready banner. The GOSSIP port cannot be:
+    // it goes into the config file (and into the peer's seeds) before either
+    // node exists, so it is a reserved port, released just before the spawn.
+    drop(gossip);
+    common::spawn_serve(fixtures_dir(), |cmd| {
+        cmd.arg("--cfconfig").arg(&cfg_path);
+    })
 }
 
 #[tokio::test]
 #[ignore = "real 2-process gossip cluster; timing-sensitive — run with --features cluster -- --ignored"]
 #[cfg(feature = "cluster")]
 async fn cluster_broadcast_reaches_client_on_other_node() {
-    let (ga, gb) = (free_port(), free_port());
-    let (ha, hb) = (free_port(), free_port());
-    let mut node_a = start_cluster_node(ha, ga, gb, "nodeA");
-    let mut node_b = start_cluster_node(hb, gb, ga, "nodeB");
+    let (ga, gb) = (common::reserve_port(), common::reserve_port());
+    let (ga_port, gb_port) = (ga.port(), gb.port());
+    let node_a = start_cluster_node(ga, gb_port, "nodeA");
+    let node_b = start_cluster_node(gb, ga_port, "nodeB");
+    let (ha, hb) = (node_a.port, node_b.port);
     // Give the gossip cluster time to converge (LAN profile is sub-second, but
     // both processes also need their channel CFCs ready).
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -662,8 +511,7 @@ async fn cluster_broadcast_reaches_client_on_other_node() {
     .expect("cross-node broadcast did not reach the client on node B");
     assert_eq!(said["d"]["hello"], "world", "payload survives the cross-node hop");
 
-    let _ = node_a.kill();
-    let _ = node_b.kill();
+    drop((node_a, node_b));
 }
 
 /// Minimal HTTP GET without pulling in a full client crate — just enough to
@@ -692,7 +540,7 @@ async fn reqwest_get(url: &str) -> String {
 // docs tell you to build the server in `onApplicationStart` and read it back
 // from `application.io`, which could not have worked.
 //
-// (`serves_http` above does one HTTP round trip before any test connects, and
+// (`wait_serving` in `start_server` does one HTTP round trip before any test connects, and
 // its comment says that is what forces the app through boot. That was true
 // then. A socket no longer depends on it.)
 
