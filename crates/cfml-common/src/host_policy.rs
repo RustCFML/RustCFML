@@ -19,6 +19,9 @@
 //!
 //! Both switches only ever turn ON: there is no way for application code to
 //! relax them once the process has started.
+//!
+//! The CLI script flag (see [`enter_cli_script_mode`]) is one-way too. Only the
+//! one-shot run paths set it, and each ends the process without ever serving.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +29,19 @@ use crate::vm::{CfmlError, CfmlErrorType};
 
 static SANDBOX: AtomicBool = AtomicBool::new(false);
 static HOST_READS_CONFINED: AtomicBool = AtomicBool::new(false);
+static CLI_SCRIPT: AtomicBool = AtomicBool::new(false);
+
+/// Mark this process as a one-shot CLI script run (`rustcfml file.cfs`, `-c`), as opposed to
+/// `--serve`. Only then may `System.exit(code)` end the process.
+pub fn enter_cli_script_mode() {
+    CLI_SCRIPT.store(true, Ordering::Release);
+}
+
+/// Whether [`enter_cli_script_mode`] has been called.
+#[inline]
+pub fn is_cli_script_mode() -> bool {
+    CLI_SCRIPT.load(Ordering::Acquire)
+}
 
 /// Refuse host writes and process execution for the rest of the process.
 pub fn enable_sandbox() {

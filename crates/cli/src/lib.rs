@@ -1353,6 +1353,8 @@ fn configure_cfml_logging(cfconfig: &mut RustCfmlConfig, webroot: Option<&std::p
 }
 
 fn execute_code_with_file(source: &str, debug: bool, source_file: Option<String>, bytecode_cache_dir: Option<PathBuf>) {
+    // One-shot script run: `System.exit(code)` is allowed here (and refused under --serve).
+    cfml_common::host_policy::enter_cli_script_mode();
     // CLI mode: load .cfconfig.json once, attach via a minimal ServerState so
     // the VM picks up runtime knobs, datasource registry, and security flags.
     // Without this, CFML tests can't observe cfconfig effects.
@@ -6478,6 +6480,9 @@ fn run_embedded_cli(vfs: Arc<dyn Vfs>, base_dir: &str, entry: &str, file_count: 
 
     let mut extra_globals = ValueMap::default();
     extra_globals.insert("cli".to_string(), CfmlValue::strukt(cli_scope));
+
+    // A bundled CLI app is a one-shot script run too: `System.exit(code)` is allowed.
+    cfml_common::host_policy::enter_cli_script_mode();
 
     // Execute
     match compile_and_run(

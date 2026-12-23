@@ -33198,6 +33198,9 @@ impl CfmlVirtualMachine {
                     "java.net.inetaddress" => handle_java_inetaddress(&m, all_args, object),
                     "java.net.url" => java_shims::handle_java_url(&m, all_args, object),
                     "java.io.file" => handle_java_file(&m, all_args, object),
+                    "java.lang.system" if matches!(m.as_str(), "exit") => {
+                        self.java_system_exit(all_args)
+                    }
                     "java.lang.system" => handle_java_system(&m, all_args, object),
                     "java.lang.system.out" | "java.lang.system.err" => {
                         java_shims::handle_java_printstream(&m, all_args, object)
