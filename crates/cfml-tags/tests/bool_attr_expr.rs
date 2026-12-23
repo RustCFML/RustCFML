@@ -13,7 +13,7 @@
 //! `#expr#` value never matched the literal true/yes/false/no arms and fell
 //! through to interpolation. These tests lock that in.
 
-use cfml_compiler::tag_parser::tags_to_script;
+use cfml_tags::tag_parser::tags_to_script;
 
 /// A `#myBool#` value compiles to the bare expression `myBool`
 /// (single_hash_expr preserves native type), never the literal `false`.
