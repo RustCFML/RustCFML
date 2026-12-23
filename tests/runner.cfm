@@ -533,6 +533,7 @@ include "harness.cfm";
 <cf_runtest file="oop/test_mock204_backref_writeback.cfm" />
 <cf_runtest file="oop/test_dotted_function_names.cfm" />
 <cf_runtest file="oop/test_static.cfm" />
+<cf_runtest file="oop/test_static_block_throws.cfm" />
 <cf_runtest file="oop/test_soft_keyword_function_name.cfm" />
 <cf_runtest file="oop/test_preside_serve_fixes.cfm" />
 <cf_runtest file="oop/test_preside_testbox_fixes.cfm" />

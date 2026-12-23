@@ -25,17 +25,27 @@ pub(crate) fn op_is_defined(
 }
 
 /// `LoadStaticHolder`
+///
+/// A class that EXISTS but fails to load (a parse error, or a `static { }` block
+/// that throws on this first load) raises its own error, exactly as `new` does;
+/// a name that resolves to nothing at all still pushes `null`.
 #[inline]
 pub(crate) fn op_load_static_holder(
     vm: &mut CfmlVirtualMachine,
     stack: &mut Vec<CfmlValue>,
     locals: &ValueMap,
     name: &Name,
-) {
-    let holder = vm
-        .resolve_static_holder(name, &locals)
-        .unwrap_or(CfmlValue::Null);
-    stack.push(holder);
+) -> Result<(), cfml_common::vm::CfmlError> {
+    match vm.resolve_static_holder(name, &locals) {
+        Some(holder) => stack.push(holder),
+        None => {
+            if let Some(err) = vm.last_component_compile_error.take() {
+                return Err(err);
+            }
+            stack.push(CfmlValue::Null);
+        }
+    }
+    Ok(())
 }
 
 /// `SetLastExceptionFromLocal`

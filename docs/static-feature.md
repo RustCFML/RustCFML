@@ -96,6 +96,22 @@ NOTE: `new X()` errors are **not catchable** in CFML `try/catch` in this engine
 (pre-existing behavior, independent of static) — so this is verified manually,
 not in the CFML suite.
 
+
+### A `static { }` block that throws
+Lucee (measured on 7.1.2.191) raises the block's own error — type, message and
+detail intact, not wrapped — from whatever FIRST loads the class: `new`,
+`createObject("component", …)` without `init`, `getComponentMetaData`, `Cls::sf()`.
+The class then counts as initialised: the next load succeeds, the block does not
+re-run, no pseudo-constructor ran for the failed load, and what the block assigned
+before it threw stays in the static scope. A child whose parent's block throws
+raises the parent's error on its own first load (its own block not having run);
+its next load runs the child's block. This engine does the same: codegen wraps
+the block in a catch-all that parks the error in `__static_error` and returns
+normally, so the frame's locals are captured; `resolve_component_template`
+registers the partial scope and then re-raises through
+`last_component_compile_error`. See known-issues §132. Tests:
+`tests/oop/test_static_block_throws.cfm`, `crates/cfml-vm/tests/static_block_throws.rs`.
+
 ---
 
 ## File map (line numbers approximate — grep the symbol)
