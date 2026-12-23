@@ -210,3 +210,36 @@ impl CfmlVirtualMachine {
         Err(intercepts_common::unhandled())
     }
 }
+
+impl CfmlVirtualMachine {
+    /// `System.exit(code)`: end the whole process at once, as the JVM does in Lucee
+    /// (no `catch`, `finally`, `onError` or `onRequestEnd` runs). Only a one-shot CLI script run may do
+    /// this; under `--serve` a request must never be able to stop the server, so it is a security error.
+    ///
+    /// Output: the ROOT buffer is written to stdout first (`saved_output_buffers[0]` when captures are
+    /// nested, else `output_buffer`). Text held by an inner `savecontent`/`cfsilent`/custom-tag capture
+    /// is discarded, as that text was never going to reach the response. In a `cfthread` run on a child
+    /// VM the parent VM's unflushed root output is not reachable from here and is lost, as is the
+    /// thread's own captured body output.
+    pub(crate) fn java_system_exit(&mut self, args: Vec<CfmlValue>) -> CfmlResult {
+        if !cfml_common::host_policy::is_cli_script_mode() {
+            return Err(CfmlError::new(
+                "System.exit is only available when running a script from the CLI, not under --serve".to_string(),
+                CfmlErrorType::Custom("security".to_string()),
+            ));
+        }
+        let code = args
+            .first()
+            .map(|a| a.as_string().trim().parse::<f64>().unwrap_or(0.0) as i64)
+            .unwrap_or(0);
+        let root: &String = self.saved_output_buffers.first().unwrap_or(&self.output_buffer);
+        {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(root.as_bytes());
+            let _ = out.flush();
+        }
+        // Keep the low 8 bits, as a POSIX exit status does, so every platform reports the same value.
+        std::process::exit((code & 0xff) as i32)
+    }
+}
