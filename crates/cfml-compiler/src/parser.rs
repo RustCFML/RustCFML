@@ -1,10 +1,9 @@
 //! CFML Parser - Converts tokens to AST
 
-use crate::ast::*;
+use cfml_ast::ast::*;
 use crate::lexer::{Lexer, TokenWithLoc};
 use crate::token::Token;
-use cfml_common::position::SourceLocation;
-use std::convert::TryFrom;
+use cfml_source::position::SourceLocation;
 
 pub struct Parser {
     tokens: Vec<TokenWithLoc>,
@@ -4611,11 +4610,11 @@ impl Parser {
                     // `{ resultSets, outputs }` and each `variable` takes its
                     // value (NULL as "").
                     let rt = if !proc_mode {
-                        cfml_common::query_options::RESULT_SETS_RETURN_TYPE
+                        cfml_source::query_options::RESULT_SETS_RETURN_TYPE
                     } else if want_rc {
-                        cfml_common::query_options::PROC_RESULT_RC_RETURN_TYPE
+                        cfml_source::query_options::PROC_RESULT_RC_RETURN_TYPE
                     } else {
-                        cfml_common::query_options::PROC_RESULT_RETURN_TYPE
+                        cfml_source::query_options::PROC_RESULT_RETURN_TYPE
                     };
                     opt_pairs.push((str_lit("returnType"), str_lit(rt)));
                     qe_args.push(Expression::Struct(Struct { pairs: opt_pairs, ordered: false, location: loc }));
@@ -8936,17 +8935,6 @@ fn is_simple_ident(s: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-impl TryFrom<CfmlNode> for Statement {
-    type Error = ();
-
-    fn try_from(node: CfmlNode) -> Result<Self, Self::Error> {
-        match node {
-            CfmlNode::Statement(s) => Ok(s),
-            _ => Err(()),
-        }
-    }
 }
 
 /// The `variable` of each OUT/INOUT `procparam` in a script `storedproc` body,
