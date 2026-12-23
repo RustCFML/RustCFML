@@ -3,7 +3,7 @@
 //! untrusted CFML source, so unbounded expression recursion is a denial of
 //! service (a few hundred bytes of `((((...))))` crashes the host).
 
-use cfml_compiler::parser::Parser;
+use cfml_script::parser::Parser;
 
 fn parse_on_stack(source: String) -> bool {
     // 8 MiB matches the default main-thread stack. Without a depth bound this
