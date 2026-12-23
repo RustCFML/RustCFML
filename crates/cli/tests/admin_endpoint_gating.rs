@@ -5,15 +5,11 @@
 //! catch-all forward onto a front controller does not hide them. Fixture
 //! `tests/fixtures/admin_endpoint_app`, one server per config file.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/admin_endpoint_app")
@@ -32,33 +28,39 @@ impl Drop for Server {
 }
 
 fn start_server(cfconfig: &str) -> Server {
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
+    // `--port 0` and read the port back from the ready banner. Picking a free
+    // port first and passing it in raced this file's other servers, which start
+    // in parallel: two tests could be handed the same port, one server failed to
+    // bind, and its test probed the OTHER test's server as "ready" -- then got a
+    // wrong-config answer or ConnectionReset/Refused once that test's server was
+    // killed. The banner is printed only after the listener is bound.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
         .arg("--serve")
         .arg(fixtures_dir())
         .arg("--port")
-        .arg(port.to_string())
+        .arg("0")
         .arg("--cfconfig")
         .arg(fixtures_dir().join(cfconfig))
         .stderr(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn rustcfml --serve");
-    let mut server = Server { child, port };
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return server;
-        }
-        if let Ok(Some(status)) = server.child.try_wait() {
-            panic!("rustcfml --serve exited before accepting connections: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("rustcfml --serve not accepting connections on port {port} after 30s");
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let port = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let addr = line.split("running on http://").nth(1)?;
+            addr.split_whitespace().next()?.rsplit(':').next()?.parse::<u16>().ok()
+        });
+    let Some(port) = port else {
+        let _ = child.kill();
+        let status = child.wait();
+        panic!("rustcfml --serve exited before printing its ready banner: {status:?}");
+    };
+    // Keep draining stdout so the server never blocks on a full pipe.
+    std::thread::spawn(move || lines.for_each(drop));
+    Server { child, port }
 }
 
 fn http_get(port: u16, path: &str, extra_headers: &str) -> (u16, String) {
