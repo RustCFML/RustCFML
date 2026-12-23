@@ -428,6 +428,10 @@ mod inner {
     /// derived from it, so a single cluster/port carries both subsystems.
     pub struct ClusterNode {
         shared: Arc<SharedState>,
+        /// The address memberlist actually bound (the real port when the
+        /// configured one was 0).
+        #[allow(dead_code)]
+        bound: SocketAddr,
     }
 
     impl ClusterNode {
@@ -508,6 +512,7 @@ mod inner {
                     .map_err(|e| format!("memberlist init failed: {}", e))?;
 
             let memberlist = Arc::new(memberlist);
+            let bound = *memberlist.advertise_address();
 
             // Drain membership events: refresh the member view the application
             // channels read, tell them the view changed, and on a peer leaving
@@ -697,7 +702,14 @@ mod inner {
                 shared.node_name, bind
             );
 
-            Ok(Self { shared })
+            Ok(Self { shared, bound })
+        }
+
+        /// The address this node listens on, with the real port when it was
+        /// started on port 0.
+        #[allow(dead_code)]
+        pub fn listen_addr(&self) -> SocketAddr {
+            self.bound
         }
 
         /// A session store backed by this cluster node.
@@ -1015,19 +1027,18 @@ mod inner {
         use super::*;
         use crate::session::discovery::{Discovery, StaticSeeds};
 
-        fn free_port() -> u16 {
-            std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-        }
-
+        /// Nodes bind `127.0.0.1:0`: memberlist binds TCP on port 0 itself (and UDP
+        /// on the same port, retrying with a fresh one on a collision), so there
+        /// is no pick-then-bind window. A peer's port is read back from the
+        /// running node (`listen_addr()`).
         async fn node(
             name: &str,
-            port: u16,
             seed: Option<u16>,
             key: &str,
         ) -> ClusterNode {
             let seeds: Vec<String> = seed.map(|p| format!("127.0.0.1:{p}")).into_iter().collect();
             ClusterNode::start(
-                &format!("127.0.0.1:{port}"),
+                "127.0.0.1:0",
                 Discovery::Static(StaticSeeds::new(&seeds)),
                 name.to_string(),
                 None,
@@ -1053,17 +1064,15 @@ mod inner {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn members_with_the_same_key_converge() {
-            let (pa, pb) = (free_port(), free_port());
-            let a = node("enc-a", pa, None, KEY_A).await;
-            let _b = node("enc-b", pb, Some(pa), KEY_A).await;
+            let a = node("enc-a", None, KEY_A).await;
+            let _b = node("enc-b", Some(a.listen_addr().port()), KEY_A).await;
             assert_eq!(members_after(&a, 2).await, 2, "same-key nodes did not converge");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_node_with_another_key_is_not_admitted() {
-            let (pa, pb) = (free_port(), free_port());
-            let a = node("key-a", pa, None, KEY_A).await;
-            let _intruder = node("key-b", pb, Some(pa), KEY_B).await;
+            let a = node("key-a", None, KEY_A).await;
+            let _intruder = node("key-b", Some(a.listen_addr().port()), KEY_B).await;
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             assert_eq!(a.app_transport().members().len(), 1, "a wrong-key node joined");
         }
