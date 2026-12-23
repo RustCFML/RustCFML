@@ -20,3 +20,4 @@ publish = false
 
 [dependencies]
 cfml-common = { workspace = true }
+cfml-source = { workspace = true }

@@ -1,0 +1,18 @@
+[package]
+name = "cfml-source"
+description = "Source positions, shared lowering constants and source scanners for the RustCFML front ends. No dependencies."
+keywords = ["cfml", "coldfusion", "parser", "rustcfml"]
+categories = ["parser-implementations", "compilers"]
+readme = "../../README.md"
+documentation = "https://docs.rs/cfml-source"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+# Not published to crates.io — RustCFML ships as binaries (see cfml-compiler).
+publish = false
+
+[dependencies]
+
