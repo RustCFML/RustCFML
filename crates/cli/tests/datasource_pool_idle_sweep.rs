@@ -22,29 +22,32 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+mod common;
 
 fn webroot() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pool_idle_sweep_app")
 }
 
 struct Server {
-    child: Child,
-    port: u16,
+    proc: common::ServerProc,
     stderr_path: PathBuf,
+}
+
+impl std::ops::Deref for Server {
+    type Target = common::ServerProc;
+    fn deref(&self) -> &common::ServerProc {
+        &self.proc
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.proc.shutdown();
         let _ = std::fs::remove_file(&self.stderr_path);
     }
 }
@@ -56,29 +59,21 @@ impl Server {
 }
 
 fn start_server(idle_ttl_secs: &str) -> Server {
-    let port = free_port();
-    let stderr_path = std::env::temp_dir().join(format!("rustcfml-pool-idle-sweep-{port}.log"));
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs). The stderr log can no longer be named after the port
+    // (it is not known until the server is up), so it is named by pid + a counter.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let stderr_path = std::env::temp_dir().join(format!(
+        "rustcfml-pool-idle-sweep-{}-{}.log",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let stderr = File::create(&stderr_path).expect("create stderr log");
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(webroot())
-        .arg("--port")
-        .arg(port.to_string())
-        .env("RUSTCFML_DB_POOL_IDLE_TTL", idle_ttl_secs)
-        .stderr(Stdio::from(stderr))
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    for _ in 0..200 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Server { child, port, stderr_path }
+    let proc = common::spawn_serve(webroot(), |cmd| {
+        cmd.env("RUSTCFML_DB_POOL_IDLE_TTL", idle_ttl_secs)
+            .stderr(Stdio::from(stderr));
+    });
+    Server { proc, stderr_path }
 }
 
 /// GET with a bounded read: a server that never answers is a failure here,

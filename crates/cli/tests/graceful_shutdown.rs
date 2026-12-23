@@ -15,40 +15,23 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+mod common;
 
 fn docroot() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/graceful_shutdown_app")
 }
 
-fn start(port: u16) -> Child {
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(docroot())
-        .arg("--port")
-        .arg(port.to_string())
-        .stderr(Stdio::inherit())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    for _ in 0..600 {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
-            return child;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("server did not start on {port}");
+fn start() -> common::ServerProc {
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs).
+    common::spawn_serve(docroot(), |cmd| {
+        cmd.stderr(Stdio::inherit());
+    })
 }
 
 fn get(port: u16, path: &str, timeout: Duration) -> std::io::Result<String> {
@@ -80,29 +63,21 @@ fn signal(child: &Child, sig: &str) {
 /// run OUTSIDE a container, because the default action for an unhandled SIGTERM
 /// kills the process anyway. It pins the contract, not the regression. The test
 /// below is the one that fails without the fix (verified).
-/// The tests each pick a port with free_port() (bind :0, release) and start a
-/// server on it; run concurrently they can be handed the same port, one server
-/// fails to bind, and the other test's signals reach the wrong process. They are
-/// short, so run them one at a time.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
 fn sigterm_stops_an_idle_server_promptly() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let port = free_port();
-    let mut child = start(port);
+    let mut server = start();
     let t0 = Instant::now();
-    signal(&child, "-TERM");
+    signal(&server.child, "-TERM");
     let mut exited = false;
     for _ in 0..100 {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if matches!(server.child.try_wait(), Ok(Some(_))) {
             exited = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     if !exited {
-        let _ = child.kill();
+        let _ = server.child.kill();
         panic!(
             "server was still running 10s after SIGTERM — an unhandled SIGTERM is \
              ignored as PID 1 in a container, which turns every `docker stop` into \
@@ -124,14 +99,13 @@ fn sigterm_stops_an_idle_server_promptly() {
 /// gets a truncated read instead of its response.
 #[test]
 fn a_request_in_flight_survives_sigterm() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let port = free_port();
-    let mut child = start(port);
+    let mut server = start();
+    let port = server.port;
 
     let handle = std::thread::spawn(move || get(port, "/slow.cfm", Duration::from_secs(30)));
     // Let the request get inside the engine before signalling.
     std::thread::sleep(Duration::from_millis(1000));
-    signal(&child, "-TERM");
+    signal(&server.child, "-TERM");
 
     let body = handle
         .join()
@@ -143,11 +117,11 @@ fn a_request_in_flight_survives_sigterm() {
     );
 
     for _ in 0..100 {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if matches!(server.child.try_wait(), Ok(Some(_))) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = child.kill();
+    let _ = server.child.kill();
     panic!("server did not exit after draining the in-flight request");
 }

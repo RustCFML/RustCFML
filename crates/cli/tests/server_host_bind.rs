@@ -20,72 +20,64 @@
 //! fixture file that the parallel test runner would race on.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+mod common;
+
+/// Kills and reaps the child when the test ends, however it ends.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/server_host_bind")
 }
 
-struct Server {
-    child: Child,
-    cfconfig: PathBuf,
-}
+/// A `server.host`-pinning cfconfig written to a per-test temp file, removed on drop.
+struct HostConfig(PathBuf);
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.cfconfig);
+impl HostConfig {
+    fn write(host: &str, tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("rustcfml_host_bind_{tag}_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            format!("{{\n  \"server\": {{\n    \"host\": \"{host}\"\n  }}\n}}\n"),
+        )
+        .expect("write cfconfig");
+        HostConfig(path)
     }
 }
 
-/// Start `--serve` with a server-level cfconfig pinning `server.host`.
-fn spawn(host: &str, port: u16, tag: &str) -> Server {
-    let cfconfig = std::env::temp_dir().join(format!("rustcfml_host_bind_{tag}.json"));
-    std::fs::write(
-        &cfconfig,
-        format!("{{\n  \"server\": {{\n    \"host\": \"{host}\"\n  }}\n}}\n"),
-    )
-    .expect("write cfconfig");
-
-    let child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(fixtures_dir())
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--cfconfig")
-        .arg(&cfconfig)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    Server { child, cfconfig }
+impl Drop for HostConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[test]
 fn server_host_loopback_binds_and_serves() {
-    let port = free_port();
-    let mut server = spawn("127.0.0.1", port, "loopback");
+    let cfg = HostConfig::write("127.0.0.1", "loopback");
+    // `--port 0`: the port is read from the ready banner, not picked first
+    // (see common/mod.rs). The banner is printed only once the listener is
+    // bound, so reaching this line already proves the bind took place; the
+    // connect below still checks a loopback client is accepted.
+    let server = common::spawn_serve(fixtures_dir(), |cmd| {
+        cmd.arg("--cfconfig").arg(&cfg.0);
+    });
+    let port = server.port;
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut connected = false;
     while Instant::now() < deadline {
-        // A socket whose local and peer addresses match connected to ITSELF (Linux
-        // TCP simultaneous open on an ephemeral-range port), not to a server.
-        if TcpStream::connect(("127.0.0.1", port))
-            .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
-        {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             connected = true;
             break;
         }
@@ -114,21 +106,39 @@ fn server_host_loopback_binds_and_serves() {
         body.contains("host-bind-ok"),
         "loopback-bound server did not serve the fixture; got:\n{body}"
     );
-
-    let _ = server.child.kill();
 }
 
 #[test]
 fn unbindable_server_host_fails_instead_of_silently_binding_everything() {
     // RFC 5737 TEST-NET-1: reserved for documentation, present on no interface.
-    let port = free_port();
-    let mut server = spawn("192.0.2.1", port, "testnet");
+    //
+    // This test needs a port BEFORE the server exists: it asserts afterwards that
+    // nothing is listening on the very port it was told to bind, and the server
+    // never reaches its banner (the bind is what must fail), so the banner cannot
+    // supply one. See `reserve_port` for the residual (microsecond) window.
+    let cfg = HostConfig::write("192.0.2.1", "testnet");
+    let reservation = common::reserve_port();
+    let port = reservation.port();
+    let mut guard = {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustcfml"));
+        cmd.arg("--serve")
+            .arg(fixtures_dir())
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--cfconfig")
+            .arg(&cfg.0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        drop(reservation);
+        KillOnDrop(cmd.spawn().expect("spawn rustcfml --serve"))
+    };
+    let child = &mut guard.0;
 
     // The process must exit non-zero rather than fall back to 0.0.0.0.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut status = None;
     while Instant::now() < deadline {
-        match server.child.try_wait().expect("try_wait") {
+        match child.try_wait().expect("try_wait") {
             Some(s) => {
                 status = Some(s);
                 break;
