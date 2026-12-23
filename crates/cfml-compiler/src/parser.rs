@@ -695,16 +695,27 @@ impl Parser {
             })));
         }
 
-        if self.match_token(&Token::Import) {
-            // `import "java.lang.String";` — Lucee accepts a quoted path as well
-            // as the bare `import java.lang.String;` form (GH #357).
+        // `import` is a statement only when a path follows it; `import = 5`,
+        // `import.x` and `import(...)` use it as an ordinary identifier, which
+        // Lucee accepts (a soft keyword, like `include` above).
+        if matches!(self.peek(0), Token::Import)
+            && (matches!(self.peek(1), Token::String(_)) || self.is_identifier_like_at(1))
+        {
+            self.advance();
+            // `import "java.lang.String";` (quoted) and the bare dotted form
+            // `import java.lang.String;` / `import com.foo.*;` / `import java:java.util.List;`
+            // are the same statement on Lucee (GH #357).
             let path = if let Token::String(ref lit) = self.peek(0).clone() {
                 self.advance();
                 lit.clone()
             } else {
-                self.extract_identifier()?
+                self.parse_import_path()?
             };
-            let alias = if self.match_token(&Token::Identifier("as".into())) {
+            // `check` compares the variant only, so `match_token(Identifier("as"))`
+            // swallowed ANY next identifier — fatal for a semicolon-less import
+            // (Lucee ends the statement at the line feed).
+            let alias = if self.peek_word(0, "as") && self.is_identifier_like_at(1) {
+                self.advance();
                 Some(self.extract_identifier()?)
             } else {
                 None
@@ -6652,6 +6663,29 @@ impl Parser {
                 | Token::XorKeyword | Token::EqKeyword | Token::NeqKeyword
                 | Token::GtKeyword | Token::GteKeyword | Token::LtKeyword
                 | Token::LteKeyword | Token::ModKeyword | Token::IsKeyword)
+    }
+
+    /// The bare dotted path of an unquoted `import`: `a.b.C`, `a.b.*`, or a
+    /// `java:`-prefixed one. Stops at `;`, a newline-separated next statement,
+    /// or `as` (our alias extension), none of which can continue the path.
+    fn parse_import_path(&mut self) -> Result<String, ParseError> {
+        let mut path = self.extract_identifier()?;
+        if matches!(self.peek(0), Token::Colon) && self.is_identifier_like_at(1) {
+            self.advance();
+            path.push(':');
+            path.push_str(&self.extract_identifier()?);
+        }
+        while matches!(self.peek(0), Token::Dot) {
+            self.advance();
+            path.push('.');
+            if matches!(self.peek(0), Token::Star) {
+                self.advance();
+                path.push('*');
+                break;
+            }
+            path.push_str(&self.extract_identifier()?);
+        }
+        Ok(path)
     }
 
     fn extract_identifier(&mut self) -> Result<String, ParseError> {

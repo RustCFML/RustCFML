@@ -771,6 +771,7 @@ include "harness.cfm";
       script tag, so its body block was read as a struct literal (GH #485). --->
 <cf_runtest file="tags/test_gh485_storedproc_script_form.cfm" />
 <cf_runtest file="tags/test_tags_cfimport.cfm" />
+<cf_runtest file="core/test_script_import_unquoted.cfm" />
 <cf_runtest file="tags/test_tags_cfthread.cfm" />
 <cf_runtest file="tags/test_cfthread_metadata.cfm" />
 <cf_runtest file="tags/test_cfthread_status_without_join.cfm" />

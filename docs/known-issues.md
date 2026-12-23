@@ -285,6 +285,7 @@ These do **not** silently no-op — they throw a clear message (listed for compl
 | `xmlTransform()` | Throws — no XSLT engine. |
 | `xmlValidate()` | Throws — no schema-validation engine. |
 | `<cfimport>` without `taglib` | Throws — Java/JSP class imports unsupported (custom-tag taglibs work). |
+| Script `import a.b.C;` / `import "a.b.C";` / `import a.b.*;` (also inside a component) | Parses (unquoted and quoted alike, like Lucee) but is a no-op: it does not make the short name resolvable, so `new C()` / `createObject("component", "C")` after the import still fails where Lucee resolves it. The `as` alias is a RustCFML extension — Lucee rejects it. |
 | `<cffile action="...">` outside the supported actions | Throws "not implemented". |
 | `<cfthread action="...">` outside run/join/terminate | Throws "not supported". |
 | `createObject("java", "…")` for a class outside the shimmed set | Throws "Java class […] is not supported" (RustCFML has no JVM; only a curated set of `java.*` standard-library classes are shimmed). |
