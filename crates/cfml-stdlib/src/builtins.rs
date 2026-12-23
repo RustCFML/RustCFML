@@ -21273,17 +21273,70 @@ fn fn_get_file_from_path(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::string(file_name))
 }
 
+/// `getCanonicalPath(path)` as Lucee 7.1.2 answers it (measured, not Java's
+/// `File.getCanonicalPath`): a LEXICAL cleanup that never consults the disk for
+/// the result and never resolves symlinks.
+///
+/// - `\` becomes `/`; empty and `.` segments vanish; `..` pops a segment and
+///   stops at the root. This applies to missing paths too.
+/// - A relative path is taken against the working directory.
+/// - A trailing slash the caller wrote survives (`missing/`, `file.txt/`).
+/// - Otherwise a slash is appended when the path AS WRITTEN names an existing
+///   directory (the OS resolves its `..` and symlinks): `d` -> `d/`, `d/..` ->
+///   `parent/`, but `missing/..` and `file.txt/..` get none.
+///
+/// Windows keeps its native separator in the result; a `\\?\` verbatim prefix
+/// is shed first (GH #422).
 fn fn_get_canonical_path(args: Vec<CfmlValue>) -> CfmlResult {
-    let path = get_str(&args, 0);
-    match std::fs::canonicalize(&path) {
-        // Shed Windows' `\\?\` extended-length prefix: `canonicalize` returns
-        // it, and it is not a path the caller can feed back to the file BIFs
-        // (GH #422, the same defect expandPath had).
-        Ok(p) => Ok(CfmlValue::string(cfml_common::vfs::strip_verbatim_prefix(
-            &p.to_string_lossy(),
-        ))),
-        Err(_) => Ok(CfmlValue::string(path)),
+    Ok(CfmlValue::string(lucee_canonical_path(&get_str(&args, 0))))
+}
+
+fn lucee_canonical_path(raw: &str) -> String {
+    let given = cfml_common::vfs::strip_verbatim_prefix(raw).replace('\\', "/");
+    // Absolute spelling of the path as written, dots and all, for the OS probe.
+    let is_abs = |p: &str| {
+        p.starts_with('/')
+            || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
+    };
+    let absolute = if is_abs(&given) {
+        given.clone()
+    } else {
+        let cwd = std::env::current_dir()
+            .map(|d| cfml_common::vfs::strip_verbatim_prefix(&d.to_string_lossy()).replace('\\', "/"))
+            .unwrap_or_else(|_| "/".to_string());
+        format!("{}/{}", cwd.trim_end_matches('/'), given)
+    };
+    let is_dir = std::path::Path::new(&absolute).is_dir();
+
+    // Split off the root: `/`, `C:/` or (Windows) `//server/share/`.
+    let (root, rest) = if let Some(r) = absolute.strip_prefix("//").filter(|_| cfg!(windows)) {
+        let mut parts = r.splitn(3, '/');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        (format!("//{}/{}/", server, share), parts.next().unwrap_or("").to_string())
+    } else if absolute.len() >= 2 && absolute.as_bytes()[1] == b':' {
+        (format!("{}/", &absolute[..2]), absolute[2..].to_string())
+    } else {
+        ("/".to_string(), absolute.clone())
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
     }
+    let mut out = format!("{}{}", root, segs.join("/"));
+    if !out.ends_with('/') && (given.ends_with('/') || is_dir) {
+        out.push('/');
+    }
+    if cfg!(windows) {
+        out = out.replace('/', "\\");
+    }
+    out
 }
 
 fn fn_system_output(args: Vec<CfmlValue>) -> CfmlResult {
@@ -24680,5 +24733,52 @@ mod proc_outputs_tests {
         assert_eq!(proc_call_name("{call dbo.p(?)}").as_deref(), Some("dbo.p"));
         assert_eq!(proc_call_name("  CALL p").as_deref(), Some("p"));
         assert_eq!(proc_call_name("SELECT 1"), None);
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod canonical_path_tests {
+    use super::lucee_canonical_path as c;
+
+    // Lucee 7.1.2.191 on Linux, measured: symlinks are NOT resolved, and the
+    // directory slash follows the path as written.
+    #[test]
+    fn symlinks_are_left_alone_and_probed_as_written() {
+        let root = std::env::temp_dir().join(format!("rcfml_canon_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("d/sub")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("f.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("f.txt"), root.join("lnk")).unwrap();
+        std::os::unix::fs::symlink(root.join("d"), root.join("dlnk")).unwrap();
+        std::os::unix::fs::symlink(root.join("other/nowhere"), root.join("dang")).unwrap();
+        let r = root.to_string_lossy().to_string();
+        let p = |s: &str| format!("{}/{}", r, s);
+        assert_eq!(c(&p("lnk")), p("lnk"));
+        assert_eq!(c(&p("lnk/")), p("lnk/"));
+        assert_eq!(c(&p("lnk/..")), r);
+        assert_eq!(c(&p("lnk/x")), p("lnk/x"));
+        assert_eq!(c(&p("lnk/../f.txt")), p("f.txt"));
+        assert_eq!(c(&p("dang")), p("dang"));
+        assert_eq!(c(&p("dang/..")), r);
+        assert_eq!(c(&p("dlnk")), p("dlnk/"));
+        assert_eq!(c(&p("dlnk/.")), p("dlnk/"));
+        assert_eq!(c(&p("dlnk/..")), format!("{}/", r));
+        assert_eq!(c(&p("dlnk/sub/..")), p("dlnk/"));
+        assert_eq!(c(&p("dlnk/../d")), p("d/"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_and_relative() {
+        assert_eq!(c("/"), "/");
+        assert_eq!(c("//"), "/");
+        assert_eq!(c("/.."), "/");
+        assert_eq!(c("/../../x"), "/x");
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().to_string();
+        assert_eq!(c(""), format!("{}/", cwd));
+        assert_eq!(c("zz_nope/../y/./x"), format!("{}/y/x", cwd));
+        assert_eq!(c("a\\b/"), format!("{}/a/b/", cwd));
     }
 }
