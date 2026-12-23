@@ -4,7 +4,7 @@
 //! Every CFML tag attribute supports `#expr#` interpolation. RustCFML's cfcookie
 //! tag parser special-cases `secure`/`httponly`: it compares the RAW attribute
 //! string to "true"/"yes" at parse time
-//! (crates/cfml-compiler/src/tag_parser.rs, the `"cfcookie"` arm), so an
+//! (crates/cfml-tags/src/tag_parser.rs, the `"cfcookie"` arm), so an
 //! expression like `secure="#true#"` or `secure="#myBool#"` is seen as the
 //! literal text `#true#` → not "true"/"yes" → emitted as `false`. The flag is
 //! therefore ALWAYS dropped when set via an expression; only a literal

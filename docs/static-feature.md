@@ -116,22 +116,22 @@ registers the partial scope and then re-raises through
 
 ## File map (line numbers approximate — grep the symbol)
 
-**`crates/cfml-compiler/src/token.rs`**
+**`crates/cfml-script/src/token.rs`**
 - `Token::ColonColon` (~L62)
 
-**`crates/cfml-compiler/src/lexer.rs`**
+**`crates/cfml-script/src/lexer.rs`**
 - `:` → `::` lexing (~L114-120)
 
-**`crates/cfml-compiler/src/ast.rs`**
+**`crates/cfml-ast/src/ast.rs`**
 - `Component.static_body: Vec<Statement>` (~L38)
 - `Expression::StaticCall` (~L305), `Expression::StaticMember` (~L306)
 - `struct StaticMember` (~L407), pre-existing `struct StaticCall` (~L395)
 
-**`crates/cfml-compiler/src/parser.rs`**
+**`crates/cfml-script/src/parser.rs`**
 - `static { }` block collection in `parse_component` (~L3224-3232, `static_body`)
 - `::` postfix parsing in `parse_call` (~L4505)
 
-**`crates/cfml-compiler/src/tag_parser.rs`**
+**`crates/cfml-tags/src/tag_parser.rs`**
 - `<cfstatic>` → `static { }` conversion (~L1320)
 
 **`crates/cfml-codegen/src/compiler.rs`**

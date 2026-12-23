@@ -26,7 +26,11 @@ CFML Source (.cfm / .cfc)
 ```plaintext
 crates/
 ├── cfml-common/     # Shared types: CfmlValue, CfmlError, Position
-├── cfml-compiler/   # Lexer, Parser, AST, Tag Preprocessor
+├── cfml-source/     # Positions, lowering names, source scanners (no dependencies)
+├── cfml-ast/        # The syntax tree
+├── cfml-script/     # CFScript front end: token, lexer, parser
+├── cfml-tags/       # Tag front end: tag preprocessor
+├── cfml-compiler/   # Facade over the four above (the path downstream crates import)
 ├── cfml-codegen/    # Bytecode compiler (AST → BytecodeOp)
 ├── cfml-vm/         # Stack-based bytecode VM
 ├── cfml-stdlib/     # 400+ built-in functions (feature-gated subsystems)
