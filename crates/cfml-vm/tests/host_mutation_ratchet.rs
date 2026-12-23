@@ -29,7 +29,7 @@ const BASELINE: &[(&str, usize)] = &[
     ("cfml-vm/src/upload_temp.rs", 10),
     ("cfml-vm/src/web.rs", 12), // +2: the multi-file registry and empty-file-input unit tests clean up their temp paths
     ("cfml-vm/src/mcp/client.rs", 1),
-    ("cfml-stdlib/src/builtins.rs", 34), // +1: cfzip removes a partial file past its cap (cfzip is sandbox-refused)
+    ("cfml-stdlib/src/builtins.rs", 39), // +1: cfzip removes a partial file past its cap (cfzip is sandbox-refused); +5: the getCanonicalPath symlink unit test builds and removes a temp tree
     ("cfml-stdlib/src/file_handles.rs", 2),
     ("cfml-stdlib/src/image.rs", 2),
     ("cfml-stdlib/src/s3_builtins.rs", 1),
