@@ -21,6 +21,17 @@ mod app_scope_abort_persist;
 mod cfexecute_signals;
 mod cold_app_create;
 mod concurrent_fn_registry;
+#[cfg(feature = "coverage")]
+mod coverage_fixtures;
+#[cfg(feature = "coverage")]
+mod coverage_provider;
+#[cfg(feature = "coverage")]
+mod coverage_recompile;
+#[cfg(feature = "coverage")]
+mod coverage_requests;
+// Without the `coverage` feature the same binary must refuse a request for coverage.
+#[cfg(not(feature = "coverage"))]
+mod coverage_absent;
 mod datasource_default_bare_query;
 mod datasource_pool_idle_sweep;
 mod debug_memory_panel;

@@ -1,0 +1,61 @@
+== src/PseudoPropAbstract.cfc
+fileHits instrumented=true
+  @156 hits=2 [name="label" default="abs";⏎	f]
+  @206 hits=0 [ 1; }⏎}⏎]
+== src/PseudoPropAccessors.cfc
+fileHits instrumented=true
+  @168 hits=2 [name="label" default="p";⏎	pro]
+  @204 hits=2 [name="size" type="numeric" def]
+== src/PseudoPropChild.cfc
+fileHits instrumented=true
+  @198 hits=2 [name="label" type="numeric" de]
+  @298 hits=0 [ "child"; }⏎}⏎]
+== src/PseudoPropConcrete.cfc
+fileHits instrumented=true
+  @123 hits=0 [ 2; }⏎}⏎]
+== src/PseudoPropDynamic.cfc
+fileHits instrumented=true
+  @185 hits=2 [name="fixed" default="1";⏎	pro]
+  @221 hits=2 [name="dyn" default="#url.x#";⏎]
+== src/PseudoPropGetter.cfc
+fileHits instrumented=true
+  @154 hits=2 [name="label" default="p";⏎	fun]
+  @209 hits=2 [ "explicit"; }⏎}⏎]
+== src/PseudoPropIface.cfc
+fileHits instrumented=false
+== src/PseudoPropImpl.cfc
+fileHits instrumented=true
+  @138 hits=2 [name="label";⏎	function getLab]
+  @181 hits=0 [ "impl"; }⏎}⏎]
+== src/PseudoPropMixed.cfc
+fileHits instrumented=true
+  @183 hits=2 [<cfproperty name="a" default="]
+  @218 hits=2 [<cfset variables.v = 1>⏎	<cfsc]
+  @243 hits=2 [<cfscript>⏎		variables.w = 2;⏎]
+  @256 hits=2 [variables.w = 2;⏎	</cfscript>⏎]
+  @287 hits=2 [<cfproperty name="d" default="]
+  @343 hits=0 [<cfreturn 1></cffunction>⏎</cf]
+== src/PseudoPropParent.cfc
+fileHits instrumented=true
+  @173 hits=4 [name="label" default="p";⏎	pro]
+  @209 hits=4 [name="other" default="x";⏎	fun]
+  @264 hits=0 [ "parent"; }⏎}⏎]
+== src/PseudoPropScript.cfc
+fileHits instrumented=true
+  @196 hits=2 [name="a" type="string" default]
+  @242 hits=2 [name="b";⏎	function f() { retu]
+  @274 hits=0 [ 1; }⏎}⏎]
+== src/PseudoPropTag.cfc
+fileHits instrumented=true
+  @112 hits=2 [<cfproperty name="a" type="str]
+  @161 hits=2 [<cfproperty name="b">⏎	<cffunc]
+  @205 hits=0 [<cfreturn 1></cffunction>⏎</cf]
+== src/PseudoPropTagChild.cfc
+fileHits instrumented=true
+  @167 hits=2 [<cfproperty name="label" type=]
+  @279 hits=0 [<cfreturn "child"></cffunction]
+== src/PseudoPropTagParent.cfc
+fileHits instrumented=true
+  @66 hits=4 [<cfproperty name="label" defau]
+  @105 hits=4 [<cfproperty name="other" defau]
+  @172 hits=0 [<cfreturn "parent"></cffunctio]

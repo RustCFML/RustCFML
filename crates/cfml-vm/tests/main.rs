@@ -15,6 +15,9 @@
 //!     duplicate-symbol error.
 //!   * `template_case_insensitive` — `set_current_dir` (changes the cwd under
 //!     every concurrently running test).
+//!   * `coverage`, `coverage_property`, `coverage_tag_statements` — call
+//!     `coverage::enable()`, which flips the process-wide coverage flag and so
+//!     changes how every other test's templates compile.
 //!   * `foreign_tags_poc` — declares a loadable module with `module!` (same
 //!     duplicate-symbol reason as the `foreign_*` targets above).
 //!   * `tag_ast_golden` — compiles the whole corpus of `.cfm`/`.cfc` files and is run

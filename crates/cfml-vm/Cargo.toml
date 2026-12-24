@@ -130,6 +130,21 @@ name = "foreign_file_changes"
 path = "tests/foreign_file_changes.rs"
 
 [[test]]
+name = "coverage"
+path = "tests/coverage.rs"
+required-features = ["coverage"]
+
+[[test]]
+name = "coverage_property"
+path = "tests/coverage_property.rs"
+required-features = ["coverage"]
+
+[[test]]
+name = "coverage_tag_statements"
+path = "tests/coverage_tag_statements.rs"
+required-features = ["coverage"]
+
+[[test]]
 name = "foreign_tags_poc"
 path = "tests/foreign_tags_poc.rs"
 

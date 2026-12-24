@@ -1,0 +1,87 @@
+== src/Calc.cfc
+if line 4 offset=65 parent=0 then@92 | else@-(implicit)
+  reached=3 then=2 else=1 covered 2/2
+if line 6 offset=- parent=1 then@142 | else@-(implicit)
+  reached=1 then=1 else=0 covered 1/2
+== src/DoWhile.cfc
+loop line 7 offset=- parent=0 body@221
+  reached=n/a body=4 covered 1/1
+if line 15 offset=412 parent=0 then@451 | else@-(implicit)
+  reached=1 then=0 else=n/a covered 0/1
+loop line 17 offset=- parent=0 body@451
+  reached=n/a body=0 covered 0/1
+== src/Edge.cfc
+if line 5 offset=83 parent=0 then@90 | else@102
+  reached=2 then=2 else=0 covered 1/2
+if line 6 offset=121 parent=0 then@164 | else@-(implicit)
+  reached=2 then=2 else=n/a covered 1/1
+loop line 8 offset=- parent=0 body@164
+  reached=n/a body=2 covered 1/1
+switch line 11 offset=223 parent=0 case@- | case@284 | default@351
+  reached=2 case=n/a case=1 default=1 covered 2/2
+loop line 19 offset=381 parent=0 body@398
+  reached=2 body=4 covered 1/1
+catch line 20 offset=418 parent=0 catch@477
+  reached=2 catch=0 covered 0/1
+== src/ElseIf.cfc
+if line 6 offset=183 parent=0 then@205 | else@-(implicit)
+  reached=11 then=1 else=10 covered 2/2
+if line 8 offset=- parent=1 then@275 | else@-(implicit)
+  reached=10 then=2 else=8 covered 2/2
+if line 12 offset=- parent=2 then@331 | else@-(implicit)
+  reached=8 then=2 else=6 covered 2/2
+if line 15 offset=- parent=3 then@387 | else@-(implicit)
+  reached=6 then=1 else=5 covered 2/2
+if line 18 offset=- parent=4 then@445 | else@-(implicit)
+  reached=5 then=1 else=4 covered 2/2
+if line 19 offset=- parent=5 then@550 | else@-(implicit)
+  reached=4 then=3 else=1 covered 2/2
+if line 23 offset=- parent=6 then@655 | else@691
+  reached=1 then=0 else=1 covered 1/2
+if line 34 offset=786 parent=0 then@814 | else@-(implicit)
+  reached=2 then=0 else=2 covered 1/2
+if line 36 offset=- parent=8 then@865 | else@-(implicit)
+  reached=2 then=1 else=1 covered 2/2
+== src/Mix.cfc
+switch line 5 offset=112 parent=0 case@158 | case@230 | default@301
+  reached=3 case=2 case=1 default=0 covered 2/3
+loop line 15 offset=339 parent=0 body@377
+  reached=3 body=6 covered 1/1
+loop line 18 offset=412 parent=0 body@436
+  reached=3 body=0 covered 0/1
+catch line 21 offset=462 parent=0 catch@578
+  reached=3 catch=0 covered 0/1
+if line 22 offset=480 parent=0 then@505 | else@-(implicit)
+  reached=3 then=0 else=3 covered 1/2
+if line 28 offset=616 parent=0 then@637 | else@680
+  reached=3 then=2 else=1 covered 2/2
+if line 33 offset=718 parent=0 then@741 | else@-
+  reached=3 then=0 else=n/a covered 0/1
+== src/edge.cfm
+catch line 1 offset=0 parent=0 catch@40
+  reached=1 catch=0 covered 0/1
+loop line 2 offset=108 parent=0 body@135
+  reached=1 body=0 covered 0/1
+loop line 3 offset=156 parent=0 body@187
+  reached=1 body=1 covered 1/1
+if line 4 offset=210 parent=0 then@218 | else@-
+  reached=1 then=1 else=n/a covered 1/1
+== src/imported.cfm
+switch line 3 offset=71 parent=0 case@125 | default@204
+  reached=0 case=0 default=0 covered 0/2
+catch line 8 offset=246 parent=0 catch@296
+  reached=0 catch=0 covered 0/1
+== src/lib/case.cfm
+== src/tags.cfm
+if line 2 offset=35 parent=0 then@57 | else@-(implicit)
+  reached=2 then=0 else=2 covered 1/2
+if line 4 offset=- parent=1 then@97 | else@124
+  reached=2 then=1 else=1 covered 2/2
+switch line 9 offset=146 parent=0 case@200 | default@242
+  reached=2 case=1 default=1 covered 2/2
+loop line 13 offset=284 parent=0 body@329
+  reached=2 body=4 covered 1/1
+if line 16 offset=353 parent=0 then@375 | else@-(implicit)
+  reached=2 then=0 else=2 covered 1/2
+if line 18 offset=- parent=5 then@420 | else@-(implicit)
+  reached=2 then=1 else=1 covered 2/2

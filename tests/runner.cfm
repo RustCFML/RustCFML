@@ -1504,4 +1504,10 @@ if ( !isRustCFML() ) {
 <!--- A cffunction attribute named ns:key or data-x keeps its whole name. --->
 <cf_runtest file="oop/test_function_namespaced_attributes.cfm" />
 
+<!--- The branch-coverage provider contract of lucee-coverage: Coverage.start()/stop() and the
+      /luceecoverage analysis component TestBox's CoverageGeneratorLuceeCoverage drives. --->
+<cf_runtest file="stdlib/test_coverage_provider.cfm" rustcfmlOnly="true" why="the recorder is this engine's own; the same contract on Lucee is lucee-coverage's agent" />
+<cf_runtest file="stdlib/test_coverage_lucee_counting.cfm" rustcfmlOnly="true" why="the recorder is this engine's own; the expected listings are Lucee's, measured with lucee-coverage's agent" />
+<cf_runtest file="stdlib/test_ast_quirks.cfm" rustcfmlOnly="true" why="astQuirks describes this engine's own AST; the Lucee words are the contract's v2 3.7" />
+
 <cfscript> printSummary(); </cfscript>
