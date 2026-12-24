@@ -16,7 +16,10 @@ fn parse(src: String) -> Result<(), String> {
 }
 
 fn chain(link: &str, n: usize) -> String {
-    format!("<cfscript>x = a{};</cfscript>", link.repeat(n))
+    // Script source, as the parser takes it: tag source goes through the tag
+    // preprocessor first (and a template that ends inside an expression is a
+    // parse error since GH #611, rather than re-reading the previous token).
+    format!("x = a{};", link.repeat(n))
 }
 
 #[test]
