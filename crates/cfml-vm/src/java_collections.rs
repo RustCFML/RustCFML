@@ -201,7 +201,14 @@ impl State {
 #[derive(Debug)]
 pub struct JavaColl {
     kind: Kind,
-    st: Mutex<State>,
+    /// Shared: an unmodifiable view reads and writes the same elements as the
+    /// collection it wraps (`Collections.unmodifiableList` is a view, not a copy).
+    st: Arc<Mutex<State>>,
+    /// `Some(class)` for an unmodifiable collection — a view from
+    /// `Collections.unmodifiableList/Set`, or an immutable `List.of`/`toList()`
+    /// result — carrying the JVM class it reports. Every path that would change
+    /// the elements refuses ([`readonly_refusal`]).
+    readonly: Option<&'static str>,
 }
 
 impl JavaColl {
@@ -212,12 +219,12 @@ impl JavaColl {
 
 impl CfmlNative for JavaColl {
     fn class_name(&self) -> &str {
-        self.kind.class()
+        self.readonly.unwrap_or_else(|| self.kind.class())
     }
     fn call_method(&mut self, name: &str, _args: Vec<CfmlValue>) -> CfmlResult {
         Err(CfmlError::runtime(format!(
             "{}.{}() is not supported by RustCFML's shim",
-            self.kind.class(),
+            self.class_name(),
             name
         )))
     }
@@ -249,7 +256,7 @@ impl CfmlNative for JavaColl {
         let mut st = self.lock().clone();
         st.items = Vec::new();
         st.hashes = Vec::new();
-        Some(wrap(JavaColl { kind: self.kind, st: Mutex::new(st) }))
+        Some(wrap(JavaColl { kind: self.kind, st: Arc::new(Mutex::new(st)), readonly: self.readonly }))
     }
     fn duplicate_fill(&self, shell: &CfmlValue, copy: &mut dyn FnMut(&CfmlValue) -> CfmlValue) {
         let (items, hashes) = {
@@ -274,7 +281,7 @@ fn wrap<T: CfmlNative + 'static>(t: T) -> CfmlValue {
 
 /// An empty collection of `kind`.
 fn empty(kind: Kind) -> CfmlValue {
-    wrap(JavaColl { kind, st: Mutex::new(State::new(kind)) })
+    wrap(JavaColl { kind, st: Arc::new(Mutex::new(State::new(kind))), readonly: None })
 }
 
 fn with_coll<R>(v: &CfmlValue, f: impl FnOnce(&JavaColl) -> R) -> Option<R> {
@@ -368,6 +375,32 @@ pub fn collection_items_try(v: &CfmlValue) -> Option<(Kind, Vec<CfmlValue>)> {
     .flatten()
 }
 
+/// `Collections.unmodifiableList/Set(v)`: a read-only VIEW of `v`, which sees
+/// every later change to `v` and refuses its own. `None` when `v` is not one of
+/// these collections (the caller keeps whatever it did before).
+pub fn unmodifiable_view(v: &CfmlValue, want_set: bool) -> Option<CfmlValue> {
+    let (kind, st) = with_coll(v, |c| (c.kind, c.st.clone()))?;
+    if is_readonly(v) {
+        return Some(v.clone());
+    }
+    // The JDK picks the wrapper from the interface it is asked for and the
+    // `RandomAccess` marker, not from the concrete class.
+    let class = match (want_set, kind) {
+        (true, _) => "java.util.Collections$UnmodifiableSet",
+        (false, Kind::ArrayList) => "java.util.Collections$UnmodifiableRandomAccessList",
+        (false, _) => "java.util.Collections$UnmodifiableList",
+    };
+    Some(wrap(JavaColl { kind, st, readonly: Some(class) }))
+}
+
+/// An immutable list holding `items`, reporting `class` (for the stream and
+/// `List.of` shims: `java.util.ImmutableCollections$ListN`).
+pub fn new_immutable_list(items: Vec<CfmlValue>, class: &'static str) -> CfmlValue {
+    let mut st = State::new(Kind::ArrayList);
+    st.items = items;
+    wrap(JavaColl { kind: Kind::ArrayList, st: Arc::new(Mutex::new(st)), readonly: Some(class) })
+}
+
 /// Which collection `v` is, if it is one.
 pub fn collection_kind(v: &CfmlValue) -> Option<Kind> {
     with_coll(v, |c| c.kind)
@@ -396,6 +429,90 @@ fn jerr(class: &str, msg: &str) -> CfmlError {
 /// A Java exception with no message: Lucee reports its class name as the message.
 fn jerr_bare(class: &str) -> CfmlError {
     jerr(class, class)
+}
+
+/// `UnsupportedOperationException`, as the JDK's unmodifiable collections throw it.
+fn uoe() -> CfmlError {
+    jerr_bare("java.lang.UnsupportedOperationException")
+}
+
+/// The class an unmodifiable collection reports, `None` for a modifiable one.
+fn readonly_class(v: &CfmlValue) -> Option<&'static str> {
+    with_coll(v, |c| c.readonly).flatten()
+}
+
+/// Is `v` an unmodifiable collection?
+pub(crate) fn is_readonly(v: &CfmlValue) -> bool {
+    readonly_class(v).is_some()
+}
+
+/// What an unmodifiable collection answers to a call that would change it, or
+/// `None` when `m` does not change a collection.
+///
+/// `m` is the method (or the array member a BIF stands for), `args` the
+/// arguments after the receiver, `len` the current size. The JDK wrappers throw
+/// `UnsupportedOperationException` from their own methods; Lucee's array
+/// functions have their own checks in front of some of them, whose messages are
+/// reproduced here (Lucee 7.1.2, per path).
+pub(crate) fn readonly_refusal(
+    kind: Kind,
+    m: &str,
+    args: &[CfmlValue],
+    len: usize,
+    items: &dyn Fn() -> Vec<CfmlValue>,
+) -> Option<CfmlError> {
+    let at = |i: usize| args.get(i).map(|v| v.as_string()).unwrap_or_default();
+    // The array-function family only applies to a List.
+    if kind.is_list() {
+        match m {
+            "pop" | "shift" => {
+                return Some(CfmlError::expression("can not pop Element from array".to_string()))
+            }
+            "swap" => {
+                return Some(CfmlError::expression("can't swap values of array".to_string()))
+            }
+            "set" if args.len() >= 3 => {
+                return Some(CfmlError::expression(format!(
+                    "can not set Element at position [{}]",
+                    at(0)
+                )))
+            }
+            "deleteat" | "splice" => {
+                return Some(CfmlError::expression(format!(
+                    "can not remove Element at position [{}]",
+                    at(0)
+                )))
+            }
+            "delete" | "deletenocase" => {
+                // Removing a value that is not there changes nothing, and
+                // answers false, as it does for an array.
+                let want = at(0);
+                let nocase = m == "deletenocase";
+                let pos = items().iter().position(|e| {
+                    let t = e.as_string();
+                    if nocase { t.eq_ignore_ascii_case(&want) } else { t == want }
+                });
+                return pos.map(|p| {
+                    CfmlError::expression(format!("can not remove Element at position [{}]", p + 1))
+                });
+            }
+            "insertat" => {
+                return Some(CfmlError::expression(format!(
+                    "can't insert value to array at position {}, array goes from 1 to {}",
+                    at(0),
+                    len
+                )))
+            }
+            "append" | "prepend" | "push" | "unshift" | "resize" | "sort" => return Some(uoe()),
+            _ => {}
+        }
+    }
+    match m {
+        "add" | "addall" | "addfirst" | "addlast" | "offer" | "offerfirst" | "offerlast"
+        | "remove" | "removeall" | "retainall" | "removeif" | "removefirst" | "removelast"
+        | "replaceall" | "clear" | "poll" | "pollfirst" | "polllast" | "sort" => Some(uoe()),
+        _ => None,
+    }
 }
 
 fn oob_len(i: i64, len: usize) -> CfmlError {
@@ -863,6 +980,9 @@ fn iter_method(it: &JavaIter, m: &str, args: &[CfmlValue]) -> CfmlResult {
                 return Err(jerr_bare("java.lang.IllegalStateException"));
             };
             check_mods(it, &st)?;
+            if is_readonly(&it.src) {
+                return Err(uoe());
+            }
             if it.kind.is_list() {
                 with_coll(&it.src, |c| {
                     let mut s = c.lock();
@@ -1085,7 +1205,7 @@ fn clone_coll(object: &CfmlValue, kind: Kind) -> CfmlValue {
         // HashMap.clone() re-sizes from the element count.
         st.cap = table_size_for((st.items.len() as f32 / st.load) as usize + 1);
     }
-    wrap(JavaColl { kind, st: Mutex::new(st) })
+    wrap(JavaColl { kind, st: Arc::new(Mutex::new(st)), readonly: None })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1097,9 +1217,17 @@ fn call(
     args: Vec<CfmlValue>,
     locals: &ValueMap,
 ) -> CfmlResult {
-    let class = kind.class();
+    let class = readonly_class(object).unwrap_or(kind.class());
     let is_list = kind.is_list();
     let a0 = args.first();
+
+    // ---- unmodifiable ----
+    if is_readonly(object) {
+        let len = st_of(object, |s| s.items.len());
+        if let Some(e) = readonly_refusal(kind, m, &args, len, &|| items_of(object)) {
+            return Err(e);
+        }
+    }
 
     // ---- universal ----
     match m {
@@ -1301,7 +1429,7 @@ fn list_call(
     args: Vec<CfmlValue>,
     locals: &ValueMap,
 ) -> CfmlResult {
-    let class = kind.class();
+    let class = readonly_class(object).unwrap_or(kind.class());
     let a0 = args.first();
     let linked = kind == Kind::LinkedList;
     let nse = || jerr_bare("java.util.NoSuchElementException");
@@ -1562,7 +1690,7 @@ fn shadow_call(
 ) -> CfmlResult {
     let arr = CfmlValue::array(ordered_of(object, kind));
     let out = vm.call_member_function(&arr, m, &mut args, None, locals)?;
-    if MUTATING_MEMBERS.contains(&m) {
+    if MUTATING_MEMBERS.contains(&m) && !is_readonly(object) {
         if let CfmlValue::Array(a) = &arr {
             st_of(object, |s| {
                 s.items = a.snapshot();
@@ -1590,7 +1718,7 @@ fn set_call(
     args: Vec<CfmlValue>,
     locals: &ValueMap,
 ) -> CfmlResult {
-    let class = kind.class();
+    let class = readonly_class(object).unwrap_or(kind.class());
     let a0 = args.first();
     let tree = kind == Kind::TreeSet;
     let nse = || jerr_bare("java.util.NoSuchElementException");
@@ -1850,12 +1978,20 @@ pub(crate) fn predicate_seam(bif: &str, args: &[CfmlValue]) -> Option<CfmlResult
         "isinstanceof" => {
             let kind = args.first().and_then(collection_kind)?;
             let want = args.get(1)?.as_string().to_ascii_lowercase();
+            // A view or an immutable list is not an ArrayList/HashSet: it reports
+            // its own class, and answers to the interfaces.
+            let own = match readonly_class(args.first()?) {
+                Some(c) => want == c.to_ascii_lowercase(),
+                None => want == kind.class().to_ascii_lowercase(),
+            };
+            let ro = readonly_class(args.first()?).is_some();
             let ok = matches!(want.as_str(), "java.lang.object" | "java.util.collection" | "java.lang.iterable")
-                || want == kind.class().to_ascii_lowercase()
+                || own
+                || (ro && kind.is_list() && want == "java.util.randomaccess")
                 || (kind.is_list() && want == "java.util.list")
                 || (!kind.is_list() && want == "java.util.set")
                 || (kind == Kind::TreeSet && matches!(want.as_str(), "java.util.sortedset" | "java.util.navigableset"))
-                || (kind == Kind::LinkedHashSet && want == "java.util.hashset")
+                || (kind == Kind::LinkedHashSet && !ro && want == "java.util.hashset")
                 || (kind == Kind::LinkedList && matches!(want.as_str(), "java.util.deque" | "java.util.queue"));
             Some(boolean(ok))
         }
@@ -1898,11 +2034,18 @@ pub(crate) fn mutator_seam(
     }
     let first = args.first()?.clone();
     let kind = collection_kind(&first)?;
+    if kind.is_list() && is_readonly(&first) {
+        let len = st_of(&first, |s| s.items.len());
+        let member = bif.strip_prefix("array").unwrap_or(bif);
+        if let Some(e) = readonly_refusal(kind, member, &args[1..], len, &|| items_of(&first)) {
+            return Some(Err(e));
+        }
+    }
     let arr = CfmlValue::array(ordered_of(&first, kind));
     args[0] = arr.clone();
     let f = CfmlVirtualMachine::builtin_fn_value(bif);
     let out = vm.call_function(&f, std::mem::take(args), locals);
-    if kind.is_list() && out.is_ok() {
+    if kind.is_list() && out.is_ok() && !is_readonly(&first) {
         if let CfmlValue::Array(a) = &arr {
             st_of(&first, |s| {
                 s.items = a.snapshot();
@@ -1964,15 +2107,21 @@ pub(crate) fn handles(v: &CfmlValue) -> bool {
 /// The fused `arrayAppend(<ident>, v)` op, for a collection held in a variable: a
 /// List grows in place; a Set is left alone, as on Lucee. `false` if `target` is
 /// not one of these collections.
-pub(crate) fn append_in_place(target: &CfmlValue, value: &CfmlValue) -> bool {
-    with_coll(target, |c| {
+pub(crate) fn append_in_place(target: &CfmlValue, value: &CfmlValue) -> Result<bool, CfmlError> {
+    match with_coll(target, |c| {
         if c.kind.is_list() {
+            if c.readonly.is_some() {
+                return Err(uoe());
+            }
             let mut s = c.lock();
             s.items.push(value.clone());
             s.mods += 1;
         }
-    })
-    .is_some()
+        Ok(())
+    }) {
+        Some(done) => done.map(|()| true),
+        None => Ok(false),
+    }
 }
 
 /// Is `v` a List (ArrayList / LinkedList)?
@@ -1995,6 +2144,9 @@ pub(crate) fn list_get_1based(v: &CfmlValue, n: i64) -> Option<CfmlValue> {
 /// `1e15` aborts the process on allocation failure, which no `try` can catch.
 pub(crate) fn list_set_1based(v: &CfmlValue, n: i64, value: CfmlValue) -> Result<(), CfmlError> {
     with_coll(v, |c| {
+        if c.readonly.is_some() {
+            return Err(uoe());
+        }
         let mut s = c.lock();
         let i = usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX);
         if i >= s.items.len() {
