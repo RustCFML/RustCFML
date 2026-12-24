@@ -20,7 +20,7 @@ pub(crate) const DEFERRED_TO_VM: &[&str] = &[
     "structsome", "structevery", "listeach", "listmap",
     "listfilter", "listreduce", "listsome", "listevery",
     "listreduceright", "stringeach", "stringmap", "stringfilter",
-    "stringreduce", "stringsome", "stringevery", "stringsort",
+    "stringreduce", "stringsome", "stringevery",
     "collectioneach", "collectionmap", "collectionfilter", "collectionreduce",
     "collectionsome", "collectionevery", "each", "queryeach",
     "querymap", "queryfilter", "queryreduce", "querysort",

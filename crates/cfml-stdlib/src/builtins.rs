@@ -836,7 +836,7 @@ pub fn get_builtin_functions() -> HashMap<String, BuiltinFunction> {
     f.insert("stringReduce".to_string(), fn_list_each);   // VM intercepts
     f.insert("stringSome".to_string(), fn_list_each);     // VM intercepts
     f.insert("stringEvery".to_string(), fn_list_each);    // VM intercepts
-    f.insert("stringSort".to_string(), fn_list_each);     // VM intercepts
+    f.insert("stringSort".to_string(), fn_string_sort);
 
     // ---- Collection higher-order functions (VM-intercepted stubs) ----
     f.insert("collectionEach".to_string(), fn_list_each);    // VM intercepts
@@ -21562,6 +21562,19 @@ fn lucee_canonical_path(raw: &str) -> String {
         out = out.replace('/', "\\");
     }
     out
+}
+
+/// `stringSort(string)`: the string's characters in order. No comparator: as on
+/// Lucee, a second argument is an error.
+fn fn_string_sort(args: Vec<CfmlValue>) -> CfmlResult {
+    if args.len() > 1 {
+        return Err(CfmlError::expression(
+            "Too many arguments (1:2) in function call [stringSort]".to_string(),
+        ));
+    }
+    let mut chars: Vec<char> = get_str(&args, 0).chars().collect();
+    chars.sort_unstable();
+    Ok(CfmlValue::string(chars.into_iter().collect::<String>()))
 }
 
 fn fn_system_output(args: Vec<CfmlValue>) -> CfmlResult {

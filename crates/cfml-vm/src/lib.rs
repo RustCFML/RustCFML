@@ -19535,6 +19535,59 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// Stable O(n log n) sort through a CFML comparator, ordering as
+    /// `arraySort()` does: see [`Self::stable_merge_sort`] for the argument
+    /// order. `member` selects the scope a member call runs the callback in.
+    fn sort_by_callback(
+        &mut self,
+        items: Vec<CfmlValue>,
+        callback: &CfmlValue,
+        locals: &ValueMap,
+        member: bool,
+        arg: &dyn Fn(&CfmlValue) -> CfmlValue,
+    ) -> Result<Vec<CfmlValue>, CfmlError> {
+        Self::stable_merge_sort(items, &mut |l, r| {
+            let cb_args = vec![arg(r), arg(l)];
+            self.closure_parent_writeback = None;
+            self.closure_parent_deletes = None;
+            let res = if member {
+                let scope = self.callback_scope(callback, locals);
+                self.call_function(callback, cb_args, &scope)?
+            } else {
+                self.call_function(callback, cb_args, locals)?
+            };
+            if let Some(ref wb) = self.closure_parent_writeback {
+                Self::write_back_to_captured_scope(callback, wb);
+            }
+            Ok(Self::sort_cmp_value(&res))
+        })
+    }
+
+    /// `querySort(q, fn)` / `q.sort(fn)`: reorder the rows in place.
+    fn query_sort_by_callback(
+        &mut self,
+        q: &cfml_common::dynamic::CfmlQuery,
+        callback: &CfmlValue,
+        locals: &ValueMap,
+        member: bool,
+    ) -> Result<(), CfmlError> {
+        let mut rows = q.rows();
+        let order = (0..rows.len()).map(|i| CfmlValue::Int(i as i64)).collect();
+        let index = |v: &CfmlValue| match v {
+            CfmlValue::Int(i) => *i as usize,
+            _ => unreachable!("sort items are row indices"),
+        };
+        let order = self.sort_by_callback(order, callback, locals, member, &|v| {
+            CfmlValue::strukt(rows[index(v)].clone())
+        })?;
+        let rows = order.iter().map(|v| std::mem::take(&mut rows[index(v)])).collect();
+        q.with_write(|d| {
+            let cols = d.columns.clone();
+            *d = cfml_common::dynamic::CfmlQueryData::from_named_rows(cols, rows);
+        });
+        Ok(())
+    }
+
     /// Stable top-down merge sort calling `cmp(left, right)`; the result is
     /// the comparator's value for `cmp(right_item, left_item)` as seen by the
     /// callback, and the right item is emitted first only when it is `< 0`.
@@ -20842,44 +20895,6 @@ impl CfmlVirtualMachine {
                     }
                     return Ok(CfmlValue::Bool(true));
                 }
-                "stringsort" => {
-                    if let Some(str_val) = args.get(0) {
-                        let s = str_val.as_string();
-                        let mut chars: Vec<char> = s.chars().collect();
-                        if let Some(callback) = args.get(1) {
-                            let callback = callback.clone();
-                            // Bubble sort with callback comparator
-                            let len = chars.len();
-                            for i in 0..len {
-                                for j in 0..len - 1 - i {
-                                    let cb_args = vec![
-                                        CfmlValue::string(chars[j].to_string()),
-                                        CfmlValue::string(chars[j + 1].to_string()),
-                                    ];
-                                    self.closure_parent_writeback = None;
-                                    self.closure_parent_deletes = None;
-                                    let cmp =
-                                        self.call_function(&callback, cb_args, parent_locals)?;
-                                    if let Some(ref wb) = self.closure_parent_writeback {
-                                        Self::write_back_to_captured_scope(&callback, wb);
-                                    }
-                                    let cmp_val = match &cmp {
-                                        CfmlValue::Int(n) => *n,
-                                        CfmlValue::Double(d) => *d as i64,
-                                        _ => 0,
-                                    };
-                                    if cmp_val > 0 {
-                                        chars.swap(j, j + 1);
-                                    }
-                                }
-                            }
-                        } else {
-                            chars.sort();
-                        }
-                        return Ok(CfmlValue::string(chars.into_iter().collect::<String>()));
-                    }
-                    return Ok(CfmlValue::string(String::new()));
-                }
                 // ---- Collection Higher-Order Functions ----
                 "collectioneach" | "each" => {
                     if let (Some(collection), Some(callback)) = (args.get(0), args.get(1)) {
@@ -21394,41 +21409,12 @@ impl CfmlVirtualMachine {
                                 return Ok(CfmlValue::Bool(true));
                             }
                             let callback = callback.clone();
-                            let mut rows = q.rows();
-                            // Bubble sort (closure calls can't be used with sort_by)
-                            let n = rows.len();
-                            for i in 0..n {
-                                for j in 0..n - 1 - i {
-                                    let a = CfmlValue::strukt(rows[j].clone());
-                                    let b = CfmlValue::strukt(rows[j + 1].clone());
-                                    let cb_args = vec![a, b];
-                                    self.closure_parent_writeback = None;
-                                    self.closure_parent_deletes = None;
-                                    let cmp =
-                                        self.call_function(&callback, cb_args, parent_locals)?;
-                                    if let Some(ref wb) = self.closure_parent_writeback {
-                                        Self::write_back_to_captured_scope(&callback, wb);
-                                    }
-                                    let cmp_val = match &cmp {
-                                        CfmlValue::Int(n) => *n,
-                                        CfmlValue::Double(d) => *d as i64,
-                                        _ => 0,
-                                    };
-                                    if cmp_val > 0 {
-                                        rows.swap(j, j + 1);
-                                    }
-                                }
-                            }
-                            // querySort sorts IN PLACE (reference-typed): write
-                            // the ordered rows back to the shared handle. The
+                            self.query_sort_by_callback(q, &callback, parent_locals, false)?;
+                            // querySort sorts IN PLACE (reference-typed). The
                             // FUNCTION returns a boolean on Lucee, not the query
                             // — verified on 7.1.0.204 for both the comparator and
                             // the column form. (The `q.sort()` MEMBER does return
                             // the query, for chaining; that arm is separate.)
-                            q.with_write(|d| {
-                                let cols = d.columns.clone();
-                                *d = cfml_common::dynamic::CfmlQueryData::from_named_rows(cols, rows);
-                            });
                             self.arg_ref_writeback = None;
                             return Ok(CfmlValue::Bool(true));
                         }
@@ -34562,35 +34548,8 @@ impl CfmlVirtualMachine {
                             query_sort_by_columns(q, &cols, &dirs)?;
                             return Ok(object.clone());
                         }
-                        let mut rows = q.rows();
-                        let n = rows.len();
-                        for i in 0..n {
-                            for j in 0..n.saturating_sub(1 + i) {
-                                let a = CfmlValue::strukt(rows[j].clone());
-                                let b = CfmlValue::strukt(rows[j + 1].clone());
-                                let cb_args = vec![a, b];
-                                self.closure_parent_writeback = None;
-                                self.closure_parent_deletes = None;
-                                let cmp =
-                                    self.call_function(&callback, cb_args, &self.callback_scope(&callback, caller_locals))?;
-                                if let Some(ref wb) = self.closure_parent_writeback {
-                                    Self::write_back_to_captured_scope(&callback, wb);
-                                }
-                                let cmp_val = match &cmp {
-                                    CfmlValue::Int(n) => *n,
-                                    CfmlValue::Double(d) => *d as i64,
-                                    _ => 0,
-                                };
-                                if cmp_val > 0 {
-                                    rows.swap(j, j + 1);
-                                }
-                            }
-                        }
                         // Member .sort() sorts the receiver IN PLACE (reference-typed).
-                        q.with_write(|d| {
-                            let cols = d.columns.clone();
-                            *d = cfml_common::dynamic::CfmlQueryData::from_named_rows(cols, rows);
-                        });
+                        self.query_sort_by_callback(q, &callback, caller_locals, true)?;
                         return Ok(object.clone());
                     }
                     return Ok(object.clone());
