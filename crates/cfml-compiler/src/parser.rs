@@ -1260,6 +1260,35 @@ impl Parser {
                 None
             };
             if let Some(strategy) = strategy {
+                if let TagStmt::Extension(ref bare) = strategy {
+                    // `documentsection { … }`: a body and no attributes, valid
+                    // on Lucee. An identifier followed by `{` is not otherwise a
+                    // statement, so no expression is shadowed.
+                    if matches!(self.peek(1), Token::LBrace) {
+                        self.advance(); // consume the tag keyword
+                        let body = self.parse_block()?;
+                        return Ok(Self::ext_tag_statement(bare, Vec::new(), Some(body), stmt_loc));
+                    }
+                    // `cfdocument( format="pdf" ) { … }`: the function form with
+                    // a body. Without a body the call stays on the expression
+                    // path, as before.
+                    let prefixed = matches!(self.peek(0), Token::Identifier(ref s)
+                        if s.len() > 2 && s[..2].eq_ignore_ascii_case("cf"));
+                    if prefixed && matches!(self.peek(1), Token::LParen) {
+                        let saved = self.current;
+                        self.advance(); // consume the tag keyword
+                        self.advance(); // consume `(`
+                        if let Ok(attrs) = self.parse_tag_call_attrs() {
+                            if self.match_token(&Token::RParen) && self.check(&Token::LBrace) {
+                                let body = self.parse_block()?;
+                                let attrs =
+                                    attrs.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+                                return Ok(Self::ext_tag_statement(bare, attrs, Some(body), stmt_loc));
+                            }
+                        }
+                        self.current = saved;
+                    }
+                }
                 if self.is_identifier_like_at(1) && matches!(self.peek(2), Token::Equal) {
                     self.advance(); // consume the tag keyword
                     let mut attrs: Vec<(String, Expression)> = Vec::new();
@@ -3863,7 +3892,11 @@ impl Parser {
             self.consume(&Token::Equal)?;
             let value = self.parse_expression()?;
             attrs.push((key, value));
-            if !self.match_token(&Token::Comma) {
+            // Lucee lets a tag call's attributes be separated by whitespace
+            // alone, as in tag syntax: `cfloop( from="1" to="2" index="i" )`.
+            if !self.match_token(&Token::Comma)
+                && !(self.is_identifier_like() && matches!(self.peek(1), Token::Equal))
+            {
                 break;
             }
         }

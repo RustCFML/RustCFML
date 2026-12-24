@@ -19,6 +19,8 @@ include "harness.cfm";
 <cf_runtest file="core/test_recursion_and_depth_limits.cfm" />
 <cf_runtest file="core/test_tag_islands.cfm" />
 <cf_runtest file="core/test_script_tag_statement_refusals.cfm" rustcfmlOnly="true" />
+<cf_runtest file="core/test_script_tag_body_forms.cfm" />
+<cf_runtest file="core/test_script_ext_tag_body_forms.cfm" rustcfmlOnly="true" why="Lucee without its PDF extension refuses documentsection at compile time" />
 <cf_runtest file="core/test_numeric_string_equality.cfm" />
 <cf_runtest file="core/test_closure_var_shadows_captured_after_nested_call.cfm" />
 <cf_runtest file="core/test_page_variables_scope_members.cfm" />
