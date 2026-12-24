@@ -503,6 +503,21 @@ impl Drop for EncodeForGuard {
     }
 }
 
+/// Push the tag's own `encodeFor="…"` (if any) onto the `ENCODE_FOR` stack for as
+/// long as the returned guard lives.
+fn push_encode_for(attrs: &std::collections::HashMap<String, String>) -> EncodeForGuard {
+    let encode_for = attrs
+        .get("encodefor")
+        .map(|v| strip_hashes(v).trim_matches(|c| c == '"' || c == '\'').to_lowercase())
+        .filter(|v| !v.is_empty());
+    if let Some(ref kind) = encode_for {
+        ENCODE_FOR.with(|e| e.borrow_mut().push(kind.clone()));
+    }
+    EncodeForGuard {
+        active: encode_for.is_some(),
+    }
+}
+
 /// Maximum body-tag nesting depth handled by the preprocessor.
 ///
 /// `tags_to_script_inner` recurses once per nested body tag (`<cfoutput>`,
@@ -1078,16 +1093,7 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
             // auto-encodes every `#expr#` in the body. Push it for the duration
             // of the body walk so nested tags inherit it and the previous
             // encoding (if any) is restored on the way out.
-            let encode_for = attrs
-                .get("encodefor")
-                .map(|v| strip_hashes(v).trim_matches(|c| c == '"' || c == '\'').to_lowercase())
-                .filter(|v| !v.is_empty());
-            if let Some(ref kind) = encode_for {
-                ENCODE_FOR.with(|e| e.borrow_mut().push(kind.clone()));
-            }
-            let _encode_for_guard = EncodeForGuard {
-                active: encode_for.is_some(),
-            };
+            let _encode_for_guard = push_encode_for(&attrs);
             match attrs.get("query") {
                 None => (tags_to_script_inner(&body, imports, true), consumed),
                 Some(query_raw) => {
@@ -4407,6 +4413,15 @@ fn emit_grouped_query_body(
     let nested_script = match nested_attrs {
         None => String::new(),
         Some(attrs) => {
+            // The detail block is lowered here, not through the `<cfoutput>` arm,
+            // so its own `encodeFor` has to be honoured here: without this its
+            // `#expr#` went out unencoded (or under only the outer's encoding).
+            // Nested wins over the outer, and an absent attribute inherits it.
+            let _detail_encode_for = if inner_tag == "cfoutput" {
+                push_encode_for(&attrs)
+            } else {
+                EncodeForGuard { active: false }
+            };
             if let Some(g2) = attrs.get("group") {
                 let g2 = strip_hashes(g2);
                 let cs2 = group_case_sensitive(&attrs);
