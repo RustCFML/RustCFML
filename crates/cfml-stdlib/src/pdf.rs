@@ -254,11 +254,39 @@ pub fn fn_pdf(args: Vec<CfmlValue>) -> CfmlResult {
     fn_pdf_read(args)
 }
 
-/// `IsPdfObject( value )`
+/// `IsPdfObject( value )`: true for anything that opens as a PDF, as on
+/// Lucee (where the function comes from its PDF extension): a PDF object, PDF
+/// binary, or the path of a PDF file. Binary or a file that merely starts
+/// `%PDF-` is false unless it parses.
 pub fn fn_is_pdf_object(args: Vec<CfmlValue>) -> CfmlResult {
-    let is = matches!(args.first(), Some(CfmlValue::NativeObject(o))
-        if o.read().map(|g| g.class_name() == "Pdf").unwrap_or(false));
+    let is = match args.first() {
+        // `PdfRead()`'s object, and the PDF extension's (RustCFML-Extension-PDF)
+        // `PdfDocument` and `PdfEditor`.
+        Some(CfmlValue::NativeObject(o)) => o
+            .read()
+            .map(|g| matches!(g.class_name(), "Pdf" | "PdfDocument" | "PdfEditor"))
+            .unwrap_or(false),
+        Some(CfmlValue::Binary(b)) => opens_as_pdf(b.to_vec()),
+        Some(CfmlValue::String(s)) => {
+            let path = s.as_str();
+            !path.trim().is_empty()
+                && !path.contains('\n')
+                && cfml_common::vfs::read_regular_file(path)
+                    .map(opens_as_pdf)
+                    .unwrap_or(false)
+        }
+        _ => false,
+    };
     Ok(CfmlValue::Bool(is))
+}
+
+/// A PDF's `%PDF-` header is within its first 1,024 bytes (ISO 32000 §7.5.2).
+fn has_pdf_header(head: &[u8]) -> bool {
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
+fn opens_as_pdf(bytes: Vec<u8>) -> bool {
+    has_pdf_header(&bytes[..bytes.len().min(1024)]) && CfmlPdf::parse(bytes, "").is_ok()
 }
 
 /// Call a method on a PDF object passed as argument 0 — the function-form

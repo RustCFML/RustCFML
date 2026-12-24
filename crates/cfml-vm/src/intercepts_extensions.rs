@@ -11,9 +11,11 @@
 use super::*;
 
 /// Names this module handles. Every one returns — there is no fall-through.
+/// `extensionList()` is here for the same reason: only the engine knows which
+/// extensions are loaded.
 #[inline]
 pub(crate) fn handles(name_lower: &str) -> bool {
-    matches!(name_lower, "getfunctionlist")
+    matches!(name_lower, "getfunctionlist" | "extensionlist")
 }
 
 impl CfmlVirtualMachine {
@@ -38,8 +40,38 @@ impl CfmlVirtualMachine {
                 }
                 Ok(CfmlValue::strukt(out))
             }
+            "extensionlist" => Ok(extension_list_query()),
             // Not ours: the caller turns this back into fall-through.
             _ => Err(intercepts_common::unhandled()),
         }
     }
+}
+
+/// `extensionList()`: Lucee's query of installed extensions, one row per loaded
+/// `.rcx`. The columns are Lucee's that mean something here; an extension has
+/// no GUID, so its name is its `id`. Outside the dispatch `match`, whose string
+/// literals the intercept-declaration guard reads as builtin names.
+fn extension_list_query() -> CfmlValue {
+    const COLUMNS: [&str; 10] = [
+        "id", "version", "name", "symbolicName", "type", "description", "releaseType", "trial",
+        "tags", "functions",
+    ];
+    let query = cfml_common::dynamic::CfmlQuery::new(COLUMNS.iter().map(|c| c.to_string()).collect());
+    let strings =
+        |v: &[String]| CfmlValue::array(v.iter().map(|s| CfmlValue::string(s.clone())).collect());
+    for ext in foreign::extension_summaries() {
+        query.add_row_positional(vec![
+            CfmlValue::string(ext.name.clone()),
+            CfmlValue::string(ext.version.clone()),
+            CfmlValue::string(ext.name.clone()),
+            CfmlValue::string(ext.name.clone()),
+            CfmlValue::string("server".to_string()),
+            CfmlValue::string(ext.description.clone()),
+            CfmlValue::string("all".to_string()),
+            CfmlValue::Bool(false),
+            strings(&ext.tags),
+            strings(&ext.functions),
+        ]);
+    }
+    CfmlValue::Query(query)
 }

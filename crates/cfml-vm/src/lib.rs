@@ -40,6 +40,7 @@ mod intercepts_querydir;
 mod intercepts_objectio;
 mod intercepts_upload;
 mod intercepts_varpath;
+mod intercepts_paths;
 mod intercepts_queryscope;
 mod intercepts_otel;
 mod intercepts_output;
@@ -19710,6 +19711,10 @@ impl CfmlVirtualMachine {
                     return self.execute_function_with_args(&user_func, args, Some(parent_locals));
                 }
                 return Ok(self.otel_trace_context_value());
+            }
+
+            if intercepts_paths::handles(&name_lower) {
+                return self.dispatch_paths(&name_lower, args);
             }
 
             if intercepts_varpath::handles(&name_lower) {
@@ -44203,7 +44208,7 @@ impl CfmlVirtualMachine {
             | "directorylist" | "getfileinfo" | "getprofilestring" | "getprofilesections"
             | "setprofilestring" | "filewrite" | "fileappend" | "filewriteline" | "filedelete"
             | "directorycreate" | "directorydelete" | "filesetaccessmode" | "filesetattribute"
-            | "filesetlastmodified" => &[0],
+            | "filesetlastmodified" | "ispdfobject" | "fileinfo" => &[0],
             "filecopy" | "filemove" | "directorycopy" | "directoryrename" => &[0, 1],
             _ => return,
         };

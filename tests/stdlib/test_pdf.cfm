@@ -15,6 +15,13 @@ fixture = getDirectoryFromPath( getCurrentTemplatePath() ) & "fixtures/sample.pd
 doc = pdfRead( fixture );
 assertTrue( "pdfRead returns a PDF object", isPdfObject( doc ) );
 assertFalse( "and a plain value is not one", isPdfObject( "x" ) );
+// As on Lucee: a PDF file's path and PDF binary are PDF objects too, but only
+// if they open; a file that merely starts %PDF- is not.
+assertTrue( "a PDF file's path is one", isPdfObject( fixture ) );
+assertTrue( "so is PDF binary", isPdfObject( fileReadBinary( fixture ) ) );
+assertFalse( "binary that only starts %PDF- is not", isPdfObject( charsetDecode( "%PDF-1.4 junk", "utf-8" ) ) );
+assertFalse( "nor is a missing file", isPdfObject( fixture & ".missing" ) );
+assertFalse( "nor a number", isPdfObject( 5 ) );
 assert( "pdfPageCount reports the pages", pdfPageCount( doc ), 1 );
 
 info = pdfInfo( doc );

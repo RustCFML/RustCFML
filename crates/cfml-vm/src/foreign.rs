@@ -2194,6 +2194,31 @@ pub fn extension_mappings() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// What `extensionList()` reports about one loaded extension.
+#[derive(Clone, Debug, Default)]
+pub struct ExtensionSummary {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub functions: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+static EXTENSION_SUMMARIES: Mutex<Vec<ExtensionSummary>> = Mutex::new(Vec::new());
+
+/// Record a loaded extension for `extensionList()`. Called once per extension
+/// when it is loaded; a second record under the same name replaces the first.
+pub fn register_extension_summary(summary: ExtensionSummary) {
+    let mut list = EXTENSION_SUMMARIES.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|s| !s.name.eq_ignore_ascii_case(&summary.name));
+    list.push(summary);
+}
+
+/// Every loaded extension, in load order.
+pub fn extension_summaries() -> Vec<ExtensionSummary> {
+    EXTENSION_SUMMARIES.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
 /// How many values an extension is currently keeping alive. For tests and
 /// diagnostics.
 pub fn rooted_count() -> usize {

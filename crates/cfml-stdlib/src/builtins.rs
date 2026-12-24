@@ -1051,7 +1051,10 @@ pub fn get_builtin_functions() -> HashMap<String, BuiltinFunction> {
     f.insert("getTempDirectory".to_string(), fn_get_temp_directory);
     f.insert("getTempFile".to_string(), fn_get_temp_file);
     f.insert("getFileInfo".to_string(), fn_get_file_info);
+    f.insert("fileInfo".to_string(), fn_file_info);
     f.insert("expandPath".to_string(), fn_expand_path);
+    f.insert("contractPath".to_string(), fn_contract_path);
+    f.insert("extensionList".to_string(), fn_extension_list);
     f.insert("sanitizeHtml".to_string(), fn_sanitize_html);
     f.insert("fileReadBinary".to_string(), fn_file_read_binary);
     f.insert("fileGetMimeType".to_string(), fn_file_get_mime_type);
@@ -10139,6 +10142,16 @@ fn fn_get_temp_file(args: Vec<CfmlValue>) -> CfmlResult {
         get_str(&args, 0)
     };
     let prefix = if args.len() >= 2 { get_str(&args, 1) } else { "tmp".to_string() };
+    // The third argument is the extension, with or without its dot
+    // (Lucee: `getTempFile( dir, "x", "pdf" )` and `".pdf"` both give `x….pdf`).
+    let extension = match args.get(2) {
+        None | Some(CfmlValue::Null) => ".tmp".to_string(),
+        Some(v) => {
+            let e = v.as_string();
+            let e = e.trim().trim_start_matches('.');
+            if e.is_empty() { String::new() } else { format!(".{}", e) }
+        }
+    };
     let dir_path = std::path::Path::new(&dir);
 
     for _ in 0..100 {
@@ -10148,7 +10161,7 @@ fn fn_get_temp_file(args: Vec<CfmlValue>) -> CfmlResult {
         let noise = splitmix64(
             (cfml_common::clock::now_unix_nanos() as u64) ^ ((std::process::id() as u64) << 32) ^ n,
         );
-        let path = dir_path.join(format!("{}{:x}{:012x}.tmp", prefix, n, noise & 0xFFFF_FFFF_FFFF));
+        let path = dir_path.join(format!("{}{:x}{:012x}{}", prefix, n, noise & 0xFFFF_FFFF_FFFF, extension));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => return Ok(CfmlValue::string(path.to_string_lossy().to_string())),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -10203,6 +10216,82 @@ fn fn_get_file_info(args: Vec<CfmlValue>) -> CfmlResult {
         );
     }
     Ok(CfmlValue::strukt(info))
+}
+
+/// `fileInfo( path )` and `<cffile action="info">`: Lucee's `FileTag.getInfo`
+/// (path, name, size, type, execute, read, write, fileCreated,
+/// dateLastModified, attributes, mode, checksum).
+fn file_info_struct(path_str: &str) -> CfmlResult {
+    let path = std::path::Path::new(path_str);
+    let meta = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CfmlError::file_not_found(format!("file or directory [{}] does not exist", path_str))
+        } else {
+            CfmlError::runtime(format!("fileInfo: {}", e))
+        }
+    })?;
+    let mut info = ValueMap::default();
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    info.insert("path".to_string(), CfmlValue::string(absolute.to_string_lossy().to_string()));
+    info.insert(
+        "name".to_string(),
+        CfmlValue::string(path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+    );
+    info.insert("size".to_string(), CfmlValue::Int(meta.len() as i64));
+    info.insert("type".to_string(), CfmlValue::string(if meta.is_dir() { "Dir" } else { "File" }));
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode: Option<u32> = None;
+    let readable = if meta.is_dir() { std::fs::read_dir(path).is_ok() } else { std::fs::File::open(path).is_ok() };
+    info.insert("execute".to_string(), CfmlValue::Bool(mode.is_some_and(|m| m & 0o111 != 0)));
+    info.insert("read".to_string(), CfmlValue::Bool(readable));
+    info.insert("write".to_string(), CfmlValue::Bool(!meta.permissions().readonly()));
+    if let Ok(created) = meta.created() {
+        info.insert(
+            "fileCreated".to_string(),
+            CfmlValue::DateTime(cfml_common::datetime::from_system_time(created)),
+        );
+    }
+    if let Ok(modified) = meta.modified() {
+        info.insert(
+            "dateLastModified".to_string(),
+            CfmlValue::DateTime(cfml_common::datetime::from_system_time(modified)),
+        );
+    }
+    info.insert("attributes".to_string(), CfmlValue::string(String::new()));
+    if let Some(m) = mode {
+        info.insert("mode".to_string(), CfmlValue::string(format!("{:o}", m)));
+    }
+    // An MD5 of the content, hex. A folder has none (Lucee leaves the key out).
+    if meta.is_file() {
+        if let Ok(bytes) = std::fs::read(path) {
+            use md5::{Digest, Md5};
+            let digest = Md5::digest(&bytes);
+            let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+            info.insert("checksum".to_string(), CfmlValue::string(hex));
+        }
+    }
+    Ok(CfmlValue::strukt(info))
+}
+
+fn fn_file_info(args: Vec<CfmlValue>) -> CfmlResult {
+    file_info_struct(&get_str(&args, 0))
+}
+
+fn fn_contract_path(args: Vec<CfmlValue>) -> CfmlResult {
+    // Stub: the VM intercepts contractPath (it needs the mappings and the web
+    // root; see intercepts_paths.rs). Outside the VM a path comes back as given.
+    Ok(CfmlValue::string(get_str(&args, 0)))
+}
+
+fn fn_extension_list(_args: Vec<CfmlValue>) -> CfmlResult {
+    // Stub: the VM intercepts extensionList (only it knows which extensions
+    // are loaded; see intercepts_extensions.rs).
+    Ok(CfmlValue::Query(cfml_common::dynamic::CfmlQuery::new(Vec::new())))
 }
 
 fn fn_expand_path(_args: Vec<CfmlValue>) -> CfmlResult {
@@ -18258,6 +18347,7 @@ fn fn_cffile(args: Vec<CfmlValue>) -> CfmlResult {
             CfmlValue::string(str_attr("destination")),
         ]),
         "delete" => fn_file_delete(vec![CfmlValue::string(str_attr("file"))]),
+        "info" => file_info_struct(&str_attr("file")),
         "upload" | "uploadall" => fn_cffile_upload(args),
         _ => Err(CfmlError::runtime(format!(
             "cffile action='{}' is not implemented.",

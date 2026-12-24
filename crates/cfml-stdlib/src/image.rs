@@ -1945,10 +1945,19 @@ fn quality_arg(v: &CfmlValue) -> Result<f32, CfmlError> {
     if s.trim().is_empty() {
         return Ok(0.75);
     }
-    let q: f32 = s
-        .trim()
-        .parse()
-        .map_err(|_| CfmlError::runtime(format!("quality [{}] is not a number", s)))?;
+    // Lucee casts the quality to a number, and a boolean casts to 1 or 0, so
+    // `imageWrite( img, path, true )` (old code meaning overwrite) writes at
+    // quality 1 there instead of failing.
+    if let CfmlValue::Bool(b) = v {
+        return Ok(if *b { 1.0 } else { 0.0 });
+    }
+    let q: f32 = match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" => 1.0,
+        "false" | "no" => 0.0,
+        t => t
+            .parse()
+            .map_err(|_| CfmlError::runtime(format!("quality [{}] is not a number", s)))?,
+    };
     if !(0.0..=1.0).contains(&q) {
         return Err(CfmlError::runtime(
             "value have to be between 0 and 1".to_string(),

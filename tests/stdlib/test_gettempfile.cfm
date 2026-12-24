@@ -12,6 +12,15 @@ try {
 	assert("it is in the directory asked for", getDirectoryFromPath(gtfFirst), gtfDir & "/");
 	assertTrue("the name starts with the prefix", left(getFileFromPath(gtfFirst), 3) == "gtf");
 	assert("the name ends in .tmp", listLast(gtfFirst, "."), "tmp");
+	// The third argument is the extension, with or without its dot (Lucee).
+	gtfTyped = getTempFile(gtfDir, "gtf", "pdf");
+	assert("an extension names the file's type", listLast(gtfTyped, "."), "pdf");
+	gtfDotted = getTempFile(gtfDir, "gtf", ".pdf");
+	assert("a leading dot is not doubled", listLast(gtfDotted, "."), "pdf");
+	assertFalse("…so the name has no '..'", gtfDotted contains "..");
+	// Not counted with the rest below.
+	fileDelete(gtfTyped);
+	fileDelete(gtfDotted);
 
 	// One fast loop: names were the prefix plus the clock, which repeated
 	// whenever two calls fell in the same microsecond (macOS).

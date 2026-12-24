@@ -537,6 +537,13 @@ pub fn load_all(dirs: &[PathBuf], cfg: &ExtensionsCfg) -> (Vec<Extension>, Vec<S
         match load_library(&lib_path, settings) {
             Ok(mut module) => {
                 module.cfml_dir = cfml_dir;
+                foreign::register_extension_summary(foreign::ExtensionSummary {
+                    name: module.name.to_string(),
+                    version: module.version.clone(),
+                    description: c.manifest.as_ref().map(|m| m.description.clone()).unwrap_or_default(),
+                    functions: module.bifs.iter().map(|b| b.name.to_string()).collect(),
+                    tags: module.tags.iter().map(|t| format!("cf{}", t.name)).collect(),
+                });
                 out.push(Extension {
                     name: module.name.to_string(),
                     version: module.version.clone(),
