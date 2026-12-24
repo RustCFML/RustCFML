@@ -50,6 +50,13 @@ const MAX_EXPR_DEPTH: usize = 64;
 /// measured to walk cleanly on both debug and release builds.
 const MAX_CHAIN_TERMS: usize = 20_000;
 
+/// Maximum length of one postfix chain (`a.b.c.d`, `a[1][2]`, `a().b().c()`).
+/// The chain parses in a loop but builds a LEFT-deep tree that the bytecode
+/// compiler walks by recursion, one (large) frame per link, so it is bounded
+/// like `MAX_CHAIN_TERMS`, but lower: a debug build's frame for that walk is
+/// ~16 KB. Fluent builders reach a few dozen links.
+const MAX_POSTFIX_TERMS: usize = 2_000;
+
 /// Maximum statement nesting depth (nested blocks / function declarations).
 ///
 /// A `parse_statement` frame is far larger than an expression frame, so this
@@ -7517,7 +7524,15 @@ impl Parser {
     fn parse_call(&mut self) -> Result<Expression, ParseError> {
         let mut expr = self.parse_primary()?;
 
+        let mut postfix_terms = 0usize;
         loop {
+            postfix_terms += 1;
+            if postfix_terms > MAX_POSTFIX_TERMS {
+                return Err(self.parse_error(&format!(
+                    "expression nesting too deep: more than {} chained member accesses, indexes or calls",
+                    MAX_POSTFIX_TERMS
+                )));
+            }
             if self.match_token(&Token::Dot) {
                 // CFML allows a numeric-literal member key: `a.1` is equivalent
                 // to `a[1]` for both arrays (index) and structs (key "1").

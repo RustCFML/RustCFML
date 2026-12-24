@@ -2800,6 +2800,11 @@ impl CfmlValue {
                 if path.contains(&ptr) {
                     return ("[...]".to_string(), false);
                 }
+                // Depth cut-off, like a cycle: past the native stack's headroom
+                // the rest of the nesting is elided instead of aborting the process.
+                if !crate::stack_guard::has_headroom(crate::stack_guard::WALK_RED_ZONE) {
+                    return ("[...]".to_string(), false);
+                }
                 if let Some(cached) = memo.get(&ptr) {
                     return (cached.clone(), true);
                 }
@@ -2839,6 +2844,11 @@ impl CfmlValue {
                 }
                 let ptr = s.backing_ptr();
                 if path.contains(&ptr) {
+                    return ("{...}".to_string(), false);
+                }
+                // Depth cut-off, like a cycle: past the native stack's headroom
+                // the rest of the nesting is elided instead of aborting the process.
+                if !crate::stack_guard::has_headroom(crate::stack_guard::WALK_RED_ZONE) {
                     return ("{...}".to_string(), false);
                 }
                 if let Some(cached) = memo.get(&ptr) {
@@ -2915,6 +2925,11 @@ impl CfmlValue {
                 if path.contains(&ptr) {
                     return ("[...]".to_string(), false);
                 }
+                // Depth cut-off, like a cycle: past the native stack's headroom
+                // the rest of the nesting is elided instead of aborting the process.
+                if !crate::stack_guard::has_headroom(crate::stack_guard::WALK_RED_ZONE) {
+                    return ("[...]".to_string(), false);
+                }
                 if let Some(cached) = memo.get(&ptr) {
                     return (cached.clone(), true);
                 }
@@ -2965,6 +2980,11 @@ impl CfmlValue {
                 }
                 let ptr = s.backing_ptr();
                 if path.contains(&ptr) {
+                    return ("{...}".to_string(), false);
+                }
+                // Depth cut-off, like a cycle: past the native stack's headroom
+                // the rest of the nesting is elided instead of aborting the process.
+                if !crate::stack_guard::has_headroom(crate::stack_guard::WALK_RED_ZONE) {
                     return ("{...}".to_string(), false);
                 }
                 if let Some(cached) = memo.get(&ptr) {
