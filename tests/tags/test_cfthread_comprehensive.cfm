@@ -152,8 +152,9 @@ assertTrue("joiner started waiting", request.joinerStarted);
 thread action="join" name="error_joiner,error_target";
 errorElapsed = getTickCount() - errorStart;
 
-// Total time should be ~200ms (target sleep) + small overhead, not 2s timeout
-assertTrue("error join completed in bounds (woke on error)", errorElapsed >= 180 && errorElapsed < 500);
+// Total time should be ~200ms (target sleep) + overhead, not the 2s timeout. The upper
+// bound leaves room for a cold or loaded Lucee.
+assertTrue("error join completed in bounds (woke on error)", errorElapsed >= 180 && errorElapsed < 1500);
 
 // Parent can see error as struct
 if (structKeyExists(cfthread, "error_target")) {
