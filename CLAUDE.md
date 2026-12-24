@@ -95,6 +95,9 @@ assertion passed and nothing is `ERRORED`. A missing `SUMMARY` line means the ru
 broke, not that it passed. Count from the `SUMMARY` totals, not from the FAIL
 lines you happened to match: an anchored `^FAIL` grep hid seven indented
 failures behind a 10281/10290 summary (2026-11-13).
+A missing `SUMMARY` on a freshly started server can also be the cold-JVM stop
+that `tests/runner.cfm` now warms up for: restart the server and run again before
+suspecting a test. Run one request at a time per server.
 
 **The Lucee version is pinned in `server.json`** (`cfengine`). Do not pass
 `cfengine=` to `box server start`, which overrides it. A floating `lucee@7`
