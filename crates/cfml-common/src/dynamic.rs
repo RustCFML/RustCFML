@@ -4226,7 +4226,12 @@ impl CfmlQuery {
         fn cell(v: &CfmlValue, depth: usize) -> String {
             match v {
                 CfmlValue::Null => String::new(),
-                CfmlValue::Query(q) if depth < 8 => q.to_lucee_table_string(),
+                // A query inside a cell is cut to 18 characters by `fit`, and its table
+                // opens with a 28-character header line, so only that line's first
+                // 18 characters can ever show. Render the header alone: recursing
+                // into the whole table restarted `depth` per query, so a query that
+                // holds itself (directly or via another query) never terminated.
+                CfmlValue::Query(q) => format!("| Query: query\tRecordCount: {}\n", q.row_count()),
                 CfmlValue::Binary(b) => format!("[B@{:x}", b.len()),
                 CfmlValue::Array(a) if depth < 8 => format!(
                     "[{}]",
