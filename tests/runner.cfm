@@ -353,6 +353,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_lucee_structfindvalue_paths.cfm" />
 <cf_runtest file="stdlib/test_nocase_scans_semantics.cfm" />
 <cf_runtest file="stdlib/test_file_io.cfm" />
+<cf_runtest file="stdlib/test_getfileinfo_access.cfm" />
 <cf_runtest file="stdlib/test_gettempfile.cfm" />
 <cf_runtest file="stdlib/test_contractpath.cfm" />
 <cf_runtest file="stdlib/test_fileinfo.cfm" />

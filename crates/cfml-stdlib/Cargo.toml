@@ -192,6 +192,6 @@ aws-credential-types = { version = "1", optional = true }
 [package.metadata.cargo-machete]
 ignored = ["md-5", "kamadak-exif"]
 
-# renameat2(RENAME_NOREPLACE) for directoryRename.
-[target.'cfg(target_os = "linux")'.dependencies]
+# renameat2(RENAME_NOREPLACE) for directoryRename; access(2) for getFileInfo.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
