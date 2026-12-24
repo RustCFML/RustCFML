@@ -1266,6 +1266,7 @@ include "harness.cfm";
 <cf_runtest file="tags/test_cfloop_list_literal.cfm" />
 <cf_runtest file="tags/test_cfloop_times.cfm" />
 <cf_runtest file="tags/test_cfoutput_encodefor.cfm" />
+<cf_runtest file="tags/test_cfoutput_grouped_encodefor.cfm" />
 <cf_runtest file="tags/test_script_loop.cfm" rustcfmlOnly="true" />
 <cf_runtest file="tags/test_cfloop_query_currentrow.cfm" />
 <cf_runtest file="tags/test_tags_cfloop_query_window_group.cfm" />
