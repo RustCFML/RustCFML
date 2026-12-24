@@ -38,6 +38,7 @@ cfml-common = { workspace = true }
 cfml-config = { workspace = true }
 cfml-compiler = { workspace = true }
 cfml-codegen = { workspace = true }
+cfml-coverage = { workspace = true, optional = true }
 cfml-qoq = { workspace = true }
 # Features listed explicitly rather than taking cfml-vm's defaults, so what the
 # CLI links is visible here.
@@ -137,7 +138,13 @@ rustls = { version = "0.23.46", optional = true, default-features = false, featu
 rustls-pki-types = { version = "1", optional = true, features = ["std"] }
 
 [features]
-default = ["memcached", "cluster", "mimalloc", "obs-otel"]
+default = ["memcached", "cluster", "mimalloc", "obs-otel", "coverage"]
+# Code and branch coverage (docs/coverage.md): `RUSTCFML_COVERAGE`, `coverage.enabled`, the report,
+# the lucee-coverage provider. On by default for the CLI binary. Off (`--no-default-features` plus
+# the other defaults) the binary has no recorder, no probes in its compiler and no provider, and a
+# request for coverage (the environment variable, or the configuration) stops it with an error
+# that names this feature. The wasm crates never ask for it.
+coverage = ["dep:cfml-coverage", "cfml-vm/coverage"]
 # OpenTelemetry distributed traces (OTLP push) + RED metrics (native Prometheus
 # scrape endpoint). On by default — every release binary carries it, and it stays
 # inert until `observability.otel` or `observability.metrics` is enabled in
