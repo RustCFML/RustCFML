@@ -10,7 +10,10 @@
 //
 // A static scope outlives the request (serve mode keeps it across requests), so
 // every run writes its fixtures into a fresh directory: a class that is brand new
-// is the only way to see "first load" twice.
+// is the only way to see "first load" twice. A fresh directory is not enough on
+// Lucee: it remembers a class whose static block failed by its SOURCE and skips
+// the block when it sees identical source again, so every fixture also starts
+// with a comment holding this run's marker, which makes its source unique.
 suiteBegin("static block that throws");
 
 stt_ns = "stthrow" & replace( createUUID(), "-", "", "all" );
@@ -19,7 +22,10 @@ stt_dot = "oop." & stt_ns & ".";
 directoryCreate( stt_dir );
 
 stt_write = function( required string name, required string body ) {
-    fileWrite( stt_dir & name, replace( replace( body, "@NS@", stt_ns, "all" ), "@DOT@", stt_dot, "all" ) );
+    var src = replace( replace( body, "@NS@", stt_ns, "all" ), "@DOT@", stt_dot, "all" );
+    // A CFC starts with a script comment, a template with a tag comment.
+    var marker = ( left( src, 1 ) == "<" ) ? "<!--- run " & stt_ns & " --->" & chr( 10 ) : "// run " & stt_ns & chr( 10 );
+    fileWrite( stt_dir & name, marker & src );
 };
 
 stt_write( "Boom.cfc", 'component {
