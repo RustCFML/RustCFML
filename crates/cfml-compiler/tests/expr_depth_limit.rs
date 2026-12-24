@@ -33,9 +33,13 @@ fn deeply_nested_expression_does_not_overflow_stack() {
 #[test]
 fn normal_expressions_still_parse() {
     // A realistic nested expression, well under the limit, must still parse.
-    let mut p = Parser::new("<cfset x = (1 + 2) * (3 - 4) / (5 + 6)>".to_string());
+    // (Tag source goes through the tag preprocessor first, as everywhere else:
+    // fed raw to the script parser it only "parsed" because a primary expression
+    // at end of input re-read the previous token.)
+    let script = |src: &str| cfml_compiler::tag_parser::tags_to_script_checked(src).expect("tags convert");
+    let mut p = Parser::new(script("<cfset x = (1 + 2) * (3 - 4) / (5 + 6)>"));
     assert!(p.parse().is_ok());
 
-    let mut p2 = Parser::new(format!("<cfset y = {}1{}>", "(".repeat(30), ")".repeat(30)));
+    let mut p2 = Parser::new(script(&format!("<cfset y = {}1{}>", "(".repeat(30), ")".repeat(30))));
     assert!(p2.parse().is_ok(), "30-deep nesting is under the limit");
 }

@@ -7855,6 +7855,12 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expression, ParseError> {
+        // At end of input `advance()` does not move and returns the token
+        // BEFORE it, so `x = {` re-read the `{` as a fresh primary forever and
+        // overflowed the stack. Nothing can start an expression at EOF.
+        if self.is_at_end() {
+            return Err(self.parse_error("Unexpected end of input, expected an expression"));
+        }
         let token = self.advance().token.clone();
 
         match token {
