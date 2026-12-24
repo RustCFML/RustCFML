@@ -18944,6 +18944,11 @@ impl CfmlVirtualMachine {
                 BytecodeOp::AbandonTagPairs(n) => { ops::effect::op_abandon_tag_pairs(self, *n); }
                 BytecodeOp::AbandonCapture(n) => { ops::effect::op_abandon_capture(self, *n); }
                 BytecodeOp::LineInfo(line, col) => { ops::locals::op_line_info(self, *line, *col); }
+                // Declared (and emitted by a compiler built with the `coverage` feature of cfml-codegen,
+                // which nothing enables yet): the VM serves them in the commit that adds its feature.
+                BytecodeOp::CoverageHit(..) | BytecodeOp::CoverageCond(..) | BytecodeOp::CoverageNotNull(..) => {
+                    unreachable!("a coverage op: no crate enables the coverage feature yet")
+                }
 
                 BytecodeOp::CallRustSuperCtor(arg_count) => { ops::locals::op_call_rust_super_ctor(self, &mut stack, &mut locals, *arg_count)?; }
 
@@ -50713,7 +50718,7 @@ fn stack_effect(op: &BytecodeOp) -> (usize, usize) {
         // Misc
         BytecodeOp::IsDefined(_) => (1, 0),
         BytecodeOp::DeclareLocal(_) | BytecodeOp::DeclareSlot(..) => (0, 0),
-        BytecodeOp::LineInfo(_, _) => (0, 0),
+        BytecodeOp::LineInfo(_, _) | BytecodeOp::CoverageHit(..) | BytecodeOp::CoverageCond(..) | BytecodeOp::CoverageNotNull(..) => (0, 0),
         // Stands in for the trailing `Pop` of the end call it follows.
         BytecodeOp::TagLoopBack(_) => (0, 1),
         BytecodeOp::AbandonTagPairs(_) => (0, 0),

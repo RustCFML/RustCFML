@@ -21,7 +21,13 @@ publish = false
 [dependencies]
 cfml-common = { workspace = true }
 cfml-compiler = { workspace = true }
+cfml-coverage = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 
 [features]
 serde = ["dep:serde"]
+# Coverage probes (`src/coverage.rs`): statement and decision-arm sites registered in
+# cfml-coverage and a `CoverageHit` / `CoverageCond` / `CoverageNotNull` emitted in front of
+# each. Off: `src/coverage_off.rs` stands in, every entry point empty and inlined away. The three
+# ops stay declared either way, so serialized bytecode indices do not depend on the feature.
+coverage = ["dep:cfml-coverage"]

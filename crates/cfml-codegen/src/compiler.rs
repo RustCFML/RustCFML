@@ -2,6 +2,16 @@
 
 use cfml_common::position::SourceLocation;
 use cfml_compiler::ast::*;
+
+// Coverage probes. The real module needs the `coverage` feature; without it a module with the
+// same methods stands in, each an empty `#[inline(always)]` function, so the call sites in this
+// file are identical in both builds and compile to nothing in the one without coverage.
+#[cfg(feature = "coverage")]
+#[path = "coverage.rs"]
+mod coverage;
+#[cfg(not(feature = "coverage"))]
+#[path = "coverage_off.rs"]
+mod coverage;
 pub use cfml_common::name::Name;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -183,6 +193,9 @@ pub struct CfmlCompiler {
     /// Counter for the function locals that hold an in-flight error while a
     /// finally body runs.
     finally_exc_counter: usize,
+    /// Coverage probe state (a zero-sized type, never read, without the `coverage` feature).
+    #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
+    cov: coverage::CovState,
     /// Names of the catch variables for the enclosing catch clauses currently
     /// being compiled (innermost last). GH #244: `rethrow` re-raises the
     /// exception caught by its enclosing catch clause; the runtime
@@ -1663,8 +1676,18 @@ pub enum BytecodeOp {
     /// out of a capture body, where the matching `__cfsavecontent_end()` will
     /// never run, so the buffer would stay open and swallow the rest of the
     /// page. The capture's `variable=` is left unassigned, as in Lucee.
-    /// Last in the enum so the variants before it keep their serialized index.
+    /// Appended to the enum so the variants before it keep their serialized index.
     AbandonCapture(usize),
+    /// Coverage (`cfml_coverage`): count one execution of a registered
+    /// statement or decision arm — (file, site). Only emitted when coverage is on.
+    CoverageHit(u32, u32),
+    /// Coverage: the top of the stack (left there) is the value of an operand of `&&` / `||`:
+    /// count (file, site if true, site if false). A value that cannot be coerced counts nothing;
+    /// the jump that follows raises the error. Only emitted when coverage is on.
+    CoverageCond(u32, u32, u32),
+    /// Coverage: the top of the stack (left there) is the left side of `?:` / `??`: count
+    /// (file, site) when it is not null. Only emitted when coverage is on.
+    CoverageNotNull(u32, u32),
 }
 
 impl BytecodeOp {
@@ -1872,11 +1895,14 @@ impl BytecodeOp {
             Self::ApplyParamDefault(..) => 135,
             Self::TakeProperty(..) => 136,
             Self::AbandonCapture(..) => 137,
+            Self::CoverageHit(..) => 138,
+            Self::CoverageCond(..) => 139,
+            Self::CoverageNotNull(..) => 140,
         }
     }
 
     /// Variant names, indexed by [`Self::census_index`].
-    pub const CENSUS_NAMES: [&'static str; 138] = [
+    pub const CENSUS_NAMES: [&'static str; 141] = [
         "Null",
         "True",
         "False",
@@ -2015,6 +2041,9 @@ impl BytecodeOp {
         "ApplyParamDefault",
         "TakeProperty",
         "AbandonCapture",
+        "CoverageHit",
+        "CoverageCond",
+        "CoverageNotNull",
     ];
 }
 
@@ -2126,6 +2155,7 @@ impl CfmlCompiler {
             open_tries: Vec::new(),
             catch_region_finally: Vec::new(),
             finally_exc_counter: 0,
+            cov: Default::default(),
             catch_var_stack: Vec::new(),
             function_depth: 0,
             local_scope_depth: 0,
@@ -3468,7 +3498,8 @@ impl CfmlCompiler {
         }
     }
 
-    fn compile_statement(&mut self, stmt: &Statement, instructions: &mut Vec<BytecodeOp>) {
+    fn compile_statement_inner(&mut self, stmt: &Statement, instructions: &mut Vec<BytecodeOp>) {
+        self.cov_before_statement(stmt, instructions);
         if let Some(line) = Self::stmt_line(stmt) {
             instructions.push(BytecodeOp::LineInfo(line, 0));
         }
@@ -3915,14 +3946,24 @@ impl CfmlCompiler {
                 self.compile_if(if_stmt, instructions);
             }
             Statement::For(for_stmt) => {
-                self.compile_for(for_stmt, instructions);
+                match self.loop_body_with_hit(&for_stmt.location, for_stmt.condition.as_ref(), &for_stmt.body) {
+                    Some(body) => self.compile_for(&For { body, ..(**for_stmt).clone() }, instructions),
+                    None => self.compile_for(for_stmt, instructions),
+                }
             }
             Statement::ForIn(for_in) => {
-                self.compile_for_in(for_in, instructions);
+                match self.loop_body_with_hit(&for_in.location, None, &for_in.body) {
+                    Some(body) => self.compile_for_in(&ForIn { body, ..(**for_in).clone() }, instructions),
+                    None => self.compile_for_in(for_in, instructions),
+                }
             }
             Statement::While(while_stmt) => {
-                self.compile_while(while_stmt, instructions);
+                match self.loop_body_with_hit(&while_stmt.location, Some(&while_stmt.condition), &while_stmt.body) {
+                    Some(body) => self.compile_while(&While { body, ..while_stmt.clone() }, instructions),
+                    None => self.compile_while(while_stmt, instructions),
+                }
             }
+            // A do/while body always runs once: not a decision.
             Statement::Do(do_stmt) => {
                 self.compile_do(do_stmt, instructions);
             }
@@ -4016,9 +4057,7 @@ impl CfmlCompiler {
                     // try/catch inside it that throws-and-swallows must not change
                     // which exception the following Rethrow re-raises.
                     instructions.push(BytecodeOp::SaveException);
-                    for s in &finally_body {
-                        self.compile_statement(s, instructions);
-                    }
+                    self.compile_stmts(&finally_body, instructions);
                     instructions.push(BytecodeOp::RestoreException);
                     if let Some(p) = popped {
                         self.finally_stack.push(p);
@@ -4062,9 +4101,7 @@ impl CfmlCompiler {
             }
             Statement::Output(output) => {
                 // Compile each statement in the output block body
-                for body_stmt in &output.body {
-                    self.compile_statement(body_stmt, instructions);
-                }
+                self.compile_stmts(&output.body, instructions);
             }
         }
     }
@@ -4073,11 +4110,10 @@ impl CfmlCompiler {
         let jump_false_idx = self.emit_cond_jump_false(&if_stmt.condition, instructions);
 
         // Then branch
-        for s in &if_stmt.then_branch {
-            self.compile_statement(s, instructions);
-        }
+        self.cov_arm(if_stmt.generated, if_stmt.then_branch.is_empty(), "if", &if_stmt.location, "then", 0, &if_stmt.location, Some(&if_stmt.condition), instructions);
+        self.compile_stmts(&if_stmt.then_branch, instructions);
 
-        if !if_stmt.else_if.is_empty() || if_stmt.else_branch.is_some() {
+        if !if_stmt.else_if.is_empty() || if_stmt.else_branch.is_some() || self.cov_on() {
             let jump_end_idx = instructions.len();
             instructions.push(BytecodeOp::Jump(0)); // placeholder
 
@@ -4095,11 +4131,13 @@ impl CfmlCompiler {
                 if !else_if.location.is_synthetic() {
                     instructions.push(BytecodeOp::LineInfo(else_if.location.start.line as usize, 0));
                 }
+                // An `else if` is a statement of its own: its expressions hang from its line.
+                let saved_cov_line = self.cov_line_enter(&else_if.if_location);
                 let jf_idx = self.emit_cond_jump_false(&else_if.condition, instructions);
+                self.cov_line_leave(saved_cov_line);
+                self.cov_arm(if_stmt.generated, else_if.body.is_empty(), "if", &if_stmt.location, "elseif", (_i + 1) as u16, &else_if.if_location, Some(&else_if.condition), instructions);
 
-                for s in &else_if.body {
-                    self.compile_statement(s, instructions);
-                }
+                self.compile_stmts(&else_if.body, instructions);
 
                 let je_idx = instructions.len();
                 instructions.push(BytecodeOp::Jump(0));
@@ -4109,11 +4147,15 @@ impl CfmlCompiler {
                 Self::patch_cond_jump_target(instructions, jf_idx, after_arm);
             }
 
-            // Else branch
+            // Else branch. With coverage on, an `if` without an `else` still has the
+            // arm "the condition was false", counted where the last test lands.
+            let else_arm = (if_stmt.else_if.len() + 1) as u16;
             if let Some(else_branch) = &if_stmt.else_branch {
-                for s in else_branch {
-                    self.compile_statement(s, instructions);
-                }
+                let loc = if_stmt.else_location.unwrap_or(cfml_common::position::SourceLocation::SYNTHETIC);
+                self.cov_arm(if_stmt.generated, else_branch.is_empty(), "if", &if_stmt.location, "else", else_arm, &loc, None, instructions);
+                self.compile_stmts(else_branch, instructions);
+            } else {
+                self.cov_arm(if_stmt.generated, false, "if", &if_stmt.location, "else", else_arm, &cfml_common::position::SourceLocation::SYNTHETIC, None, instructions);
             }
 
             // Patch all end jumps
@@ -4543,7 +4585,9 @@ impl CfmlCompiler {
     fn compile_for(&mut self, for_stmt: &For, instructions: &mut Vec<BytecodeOp>) {
         // Init
         if let Some(init) = &for_stmt.init {
+            self.cov_for_init_enter();
             self.compile_statement(init, instructions);
+            self.cov_for_init_leave();
         }
 
         // Counted-loop fusion: if both
@@ -4578,7 +4622,9 @@ impl CfmlCompiler {
                 instructions.push(BytecodeOp::JumpIfLocalCmpConstFalse(Name::from(name), c as i32, cmp, 0));
                 idx
             } else {
+                self.cov_header_enter();
                 self.compile_expression(condition, instructions);
+                self.cov_header_leave();
                 let idx = instructions.len();
                 instructions.push(BytecodeOp::JumpIfFalse(0));
                 idx
@@ -4594,16 +4640,16 @@ impl CfmlCompiler {
             for_stmt.label.clone(),
         ));
 
-            for s in &for_stmt.body {
-                self.compile_statement(s, instructions);
-            }
+            self.compile_stmts(&for_stmt.body, instructions);
 
             let continue_target = instructions.len();
 
             if let Some(increment) = &for_stmt.increment {
                 if !self.try_emit_inc_dec_statement(increment, instructions) {
                     self.discard_assign_value = Self::is_assignment(increment);
+                    self.cov_header_enter();
                     self.compile_expression(increment, instructions);
+                    self.cov_header_leave();
                     instructions.push(BytecodeOp::Pop);
                 }
             }
@@ -4657,9 +4703,7 @@ impl CfmlCompiler {
             label.clone(),
         ));
 
-        for s in body {
-            self.compile_statement(s, instructions);
-        }
+        self.compile_stmts(body, instructions);
 
         // continue target = the step — continue runs the step, then re-tests.
         let continue_target = instructions.len();
@@ -4814,8 +4858,7 @@ impl CfmlCompiler {
                 else_if: Vec::new(),
                 else_branch: None,
                 else_location: None,
-                generated: false,
-                location: loc,
+                location: loc, generated: true,
             })),
             // The loop variable is assigned exactly as the source spells it, so
             // `item="local.x"` / `item="ctx.item"` route through the ordinary
@@ -4843,8 +4886,7 @@ impl CfmlCompiler {
                     location: loc,
                 })]),
                 finally_location: Some(cfml_common::position::SourceLocation::SYNTHETIC),
-                generated: false,
-                location: loc,
+                location: loc, generated: true,
             }),
             instructions,
         );
@@ -5061,9 +5103,7 @@ impl CfmlCompiler {
             for_in.label.clone(),
         ));
 
-        for s in &for_in.body {
-            self.compile_statement(s, instructions);
-        }
+        self.compile_stmts(&for_in.body, instructions);
 
         let continue_target = instructions.len();
 
@@ -5100,6 +5140,9 @@ impl CfmlCompiler {
         // emit the same ForLoopStep-based shape used by compile_for_counted.
         // Skip when a top-level `continue` is present — the hoist would
         // change whether `continue` runs the stride.
+        // Not when measuring coverage: the hoisted stride would never be compiled as a
+        // statement, so its line would drop out of the executable lines.
+        if !self.cov_on() {
         if let Some((cond_name, c, cmp)) = Self::match_local_cmp_const(&while_stmt.condition) {
             if let Some(last) = while_stmt.body.last() {
                 if let Some((stride_name, step)) = Self::match_stride_statement(last) {
@@ -5116,6 +5159,7 @@ impl CfmlCompiler {
                 }
             }
         }
+        }
 
         let loop_start = instructions.len();
 
@@ -5131,9 +5175,7 @@ impl CfmlCompiler {
             while_stmt.label.clone(),
         ));
 
-        for s in &while_stmt.body {
-            self.compile_statement(s, instructions);
-        }
+        self.compile_stmts(&while_stmt.body, instructions);
 
         instructions.push(BytecodeOp::Jump(loop_start));
 
@@ -5152,6 +5194,8 @@ impl CfmlCompiler {
     fn compile_do(&mut self, do_stmt: &Do, instructions: &mut Vec<BytecodeOp>) {
         // Counted-do-while fusion: same shape as compile_while but no entry
         // check — do-while always runs the body at least once.
+        // (Not when measuring coverage, as in compile_while.)
+        if !self.cov_on() {
         if let Some((cond_name, c, cmp)) = Self::match_local_cmp_const(&do_stmt.condition) {
             if let Some(last) = do_stmt.body.last() {
                 if let Some((stride_name, step)) = Self::match_stride_statement(last) {
@@ -5167,6 +5211,7 @@ impl CfmlCompiler {
                 }
             }
         }
+        }
 
         let loop_start = instructions.len();
 
@@ -5180,13 +5225,14 @@ impl CfmlCompiler {
             do_stmt.label.clone(),
         ));
 
-        for s in &do_stmt.body {
-            self.compile_statement(s, instructions);
-        }
+        self.compile_stmts(&do_stmt.body, instructions);
 
         let continue_target = instructions.len();
 
+        // The condition of a `do { } while ( )` is a statement of its own as far as lines go.
+        let saved_cov_line = self.cov_line_enter(&do_stmt.condition.location());
         self.compile_expression(&do_stmt.condition, instructions);
+        self.cov_line_leave(saved_cov_line);
         instructions.push(BytecodeOp::JumpIfTrue(loop_start));
 
         let loop_end = instructions.len();
@@ -5224,9 +5270,7 @@ impl CfmlCompiler {
             label.clone(),
         ));
 
-        for s in body {
-            self.compile_statement(s, instructions);
-        }
+        self.compile_stmts(body, instructions);
 
         let continue_target = instructions.len();
         instructions.push(BytecodeOp::ForLoopStep(Name::intern(name), limit as i32, cmp, step as i32, body_start as u32,
@@ -5304,23 +5348,39 @@ impl CfmlCompiler {
         for (ci, case) in switch_stmt.cases.iter().enumerate() {
             let body_start = instructions.len();
             instructions[dispatch_jumps[ci]] = BytecodeOp::JumpIfTrue(body_start);
-            for s in &case.body {
-                self.compile_statement(s, instructions);
-            }
+            // A stacked `case 1: case 2: body` label has no body of its own to count.
+            self.cov_arm(false, case.body.is_empty(), "switch", &switch_stmt.location, "case", ci as u16, &case.location, Some(&switch_stmt.expression), instructions);
+            self.compile_stmts(&case.body, instructions);
             // No implicit jump-to-end: fall through into the next case body.
         }
 
         // Default body is emitted last; the textually-last case falls through
         // into it when it lacks a `break`, matching Lucee.
+        // With no `default`, the implicit "nothing matched" arm is only reached by
+        // the no-match jump: the last case falling out of its body must skip it.
+        let skip_implicit = switch_stmt.default_case.is_none() && self.cov_on();
+        let skip_jump = if skip_implicit {
+            instructions.push(BytecodeOp::Jump(0));
+            Some(instructions.len() - 1)
+        } else {
+            None
+        };
         let default_start = instructions.len();
         instructions[no_match_jump] = BytecodeOp::Jump(default_start);
+        let default_arm = switch_stmt.cases.len() as u16;
         if let Some(default) = &switch_stmt.default_case {
-            for s in default {
-                self.compile_statement(s, instructions);
-            }
+            let loc = switch_stmt.default_location.unwrap_or(cfml_common::position::SourceLocation::SYNTHETIC);
+            self.cov_arm(false, default.is_empty(), "switch", &switch_stmt.location, "default", default_arm, &loc, Some(&switch_stmt.expression), instructions);
+            self.compile_stmts(default, instructions);
+        } else {
+            // No `default`: the arm "nothing matched" still exists.
+            self.cov_arm(false, false, "switch", &switch_stmt.location, "default", default_arm, &cfml_common::position::SourceLocation::SYNTHETIC, Some(&switch_stmt.expression), instructions);
         }
 
         let end_pos = instructions.len();
+        if let Some(j) = skip_jump {
+            instructions[j] = BytecodeOp::Jump(end_pos);
+        }
 
         // Patch break statements
         let (break_indices, _, _, _, _, _, _) = self.loop_stack.pop().unwrap();
@@ -5336,14 +5396,13 @@ impl CfmlCompiler {
     /// (which swallows the error on Lucee), and neither the extra operand-stack
     /// value (debug panic: "operand-stack discipline broken") nor a save-stack
     /// entry could be cleaned up on that path. A local goes away with the frame.
-    fn emit_finally_then_rethrow(&mut self, finally_body: &[Statement], instructions: &mut Vec<BytecodeOp>) {
+    fn emit_finally_then_rethrow(&mut self, try_stmt: &Try, finally_body: &[Statement], instructions: &mut Vec<BytecodeOp>) {
         self.finally_exc_counter += 1;
         let tmp = Name::from(format!("__cf_finally_exc_{}", self.finally_exc_counter));
         instructions.push(BytecodeOp::DeclareLocal(tmp.clone()));
         instructions.push(BytecodeOp::StoreLocal(tmp.clone()));
-        for s in finally_body {
-            self.compile_statement(s, instructions);
-        }
+        self.cov_arm(try_stmt.generated, false, "try", &try_stmt.location, "finally", (try_stmt.catches.len() + 1) as u16, &try_stmt.finally_location.unwrap_or(cfml_common::position::SourceLocation::SYNTHETIC), None, instructions);
+        self.compile_stmts(finally_body, instructions);
         // The finally body may have thrown-and-swallowed an error of its own and
         // so clobbered the engine's last exception; re-arm the in-flight one.
         instructions.push(BytecodeOp::SetLastExceptionFromLocal(tmp));
@@ -5368,17 +5427,15 @@ impl CfmlCompiler {
                 // inline before exiting (the runtime Return op won't).
                 self.open_tries.push((self.finally_stack.len(), true));
                 self.finally_stack.push(finally_body.clone());
-                for s in &try_stmt.body {
-                    self.compile_statement(s, instructions);
-                }
+                self.cov_arm(try_stmt.generated, false, "try", &try_stmt.location, "try", 0, &try_stmt.location, None, instructions);
+                self.compile_stmts(&try_stmt.body, instructions);
                 self.finally_stack.pop();
                 self.open_tries.pop();
                 instructions.push(BytecodeOp::TryEnd);
 
                 // Normal-path finally, then jump over the exception handler.
-                for s in finally_body {
-                    self.compile_statement(s, instructions);
-                }
+                self.cov_arm(try_stmt.generated, false, "try", &try_stmt.location, "finally", (try_stmt.catches.len() + 1) as u16, &try_stmt.finally_location.unwrap_or(cfml_common::position::SourceLocation::SYNTHETIC), None, instructions);
+                self.compile_stmts(finally_body, instructions);
                 let jump_over_handler = instructions.len();
                 instructions.push(BytecodeOp::Jump(0)); // -> end
 
@@ -5386,7 +5443,7 @@ impl CfmlCompiler {
                 // (pushed by Throw/Rethrow). Run the finally, then re-raise.
                 let handler_start = instructions.len();
                 instructions[try_start_idx] = BytecodeOp::TryStart(handler_start);
-                self.emit_finally_then_rethrow(finally_body, instructions);
+                self.emit_finally_then_rethrow(try_stmt, finally_body, instructions);
 
                 let end_pos = instructions.len();
                 instructions[jump_over_handler] = BytecodeOp::Jump(end_pos);
@@ -5408,9 +5465,8 @@ impl CfmlCompiler {
         }
 
         // Try body
-        for s in &try_stmt.body {
-            self.compile_statement(s, instructions);
-        }
+        self.cov_arm(try_stmt.generated, false, "try", &try_stmt.location, "try", 0, &try_stmt.location, None, instructions);
+        self.compile_stmts(&try_stmt.body, instructions);
         // The handler is consumed past this point: a catch body is not "inside" it.
         self.open_tries.pop();
         instructions.push(BytecodeOp::TryEnd);
@@ -5432,7 +5488,7 @@ impl CfmlCompiler {
         // `TryStart` placeholders of the handlers wrapped around the catch
         // bodies (only when there is a finally), patched to the handler below.
         let mut catch_body_handlers = Vec::new();
-        for catch in &try_stmt.catches {
+        for (catch_index, catch) in try_stmt.catches.iter().enumerate() {
             // `catch (e)` with no declared type behaves like `catch (any e)`.
             let catch_type = catch.var_type.clone().unwrap_or_else(|| "any".to_string());
             // Peek the exception (leaves it on the stack), push the match bool.
@@ -5465,9 +5521,8 @@ impl CfmlCompiler {
             // body re-raises THIS clause's exception even if a nested try/catch
             // clobbered `last_exception`.
             self.catch_var_stack.push(catch.var_name.clone());
-            for s in &catch.body {
-                self.compile_statement(s, instructions);
-            }
+            self.cov_arm(try_stmt.generated, false, "try", &try_stmt.location, "catch", (catch_index + 1) as u16, &catch.location, None, instructions);
+            self.compile_stmts(&catch.body, instructions);
             self.catch_var_stack.pop();
             if has_finally {
                 self.catch_region_finally.pop();
@@ -5493,14 +5548,14 @@ impl CfmlCompiler {
         // (finally_stack already popped, so a return/rethrow in the finally
         // targets the ENCLOSING handler), then re-raise so an outer try sees it.
         if let Some(finally_body) = &try_stmt.finally_body {
-            self.emit_finally_then_rethrow(finally_body, instructions);
+            self.emit_finally_then_rethrow(try_stmt, finally_body, instructions);
             // The same, for an error thrown by a catch body.
             if !catch_body_handlers.is_empty() {
                 let handler = instructions.len();
                 for idx in catch_body_handlers {
                     instructions[idx] = BytecodeOp::TryStart(handler);
                 }
-                self.emit_finally_then_rethrow(finally_body, instructions);
+                self.emit_finally_then_rethrow(try_stmt, finally_body, instructions);
             }
         } else {
             instructions.push(BytecodeOp::Pop);
@@ -5515,9 +5570,8 @@ impl CfmlCompiler {
 
         // Finally (normal completion + caught path)
         if let Some(finally_body) = &try_stmt.finally_body {
-            for s in finally_body {
-                self.compile_statement(s, instructions);
-            }
+            self.cov_arm(try_stmt.generated, false, "try", &try_stmt.location, "finally", (try_stmt.catches.len() + 1) as u16, &try_stmt.finally_location.unwrap_or(cfml_common::position::SourceLocation::SYNTHETIC), None, instructions);
+            self.compile_stmts(finally_body, instructions);
         }
     }
 
@@ -5589,9 +5643,7 @@ impl CfmlCompiler {
             }
         }
 
-        for s in &func.body {
-            self.compile_statement(s, &mut func_instructions);
-        }
+        self.compile_stmts(&func.body, &mut func_instructions);
 
         // Ensure function returns null if no explicit return
         func_instructions.push(BytecodeOp::Null);
@@ -5922,7 +5974,10 @@ impl CfmlCompiler {
         // copying the first one instead of running the body again (see
         // `ctor_prototype_lookup`). Anything else — a statement, a default that
         // calls or reads something — keeps the marker off.
-        let declarative = body.iter().all(|st| is_literal_scope_assignment(st))
+        // (Under coverage a counted `property` hit runs in the body on every
+        // construction, so such a body is not declaration-only.)
+        let declarative = !self.cov_counts_properties(component)
+            && body.iter().all(|st| is_literal_scope_assignment(st))
             && component
                 .properties
                 .iter()
@@ -6188,15 +6243,23 @@ impl CfmlCompiler {
 
         // Compile component body statements (e.g., this.name = "xxx", this.mappings = {...})
         // These execute as init code that modifies the component struct via `this`
-        if !body.is_empty() {
+        // Coverage: a `property` declaration is a statement of the pseudo-constructor
+        // (Lucee logs it there, once per instance, in source order with the
+        // statements around it), though here it is metadata read when the class
+        // loads. Its hit is emitted in that pseudo-constructor, at its place among
+        // the body statements. Nothing when coverage is off.
+        let mut cov_props = self.cov_property_queue(component);
+        if !body.is_empty() || !cov_props.is_empty() {
             // Bind `this` to the component struct so `this.xxx = val` works
             instructions.push(BytecodeOp::LoadLocal(Name::from(&component.name)));
             instructions.push(BytecodeOp::StoreLocal(Name::intern("this")));
 
             let prev_in_body = std::mem::replace(&mut self.in_component_body, true);
             for stmt in &body {
+                self.cov_properties_before(&mut cov_props, stmt, instructions);
                 self.compile_statement(stmt, instructions);
             }
+            self.cov_properties_rest(cov_props, instructions);
             self.in_component_body = prev_in_body;
 
             // Copy modified `this` back to component name and global
@@ -6217,6 +6280,8 @@ impl CfmlCompiler {
             let mut static_instrs = Vec::new();
             let prev_depth = self.function_depth;
             self.function_depth += 1;
+            // Counted like any other statements (Lucee's agent logs a `static { }` block: one hit
+            // per class initialisation, which is when the VM runs this function).
             // The block runs inside a catch-all that parks a thrown error in the
             // reserved local `__static_error` and then returns NORMALLY. The VM
             // needs the frame's locals even when the block throws — Lucee keeps
@@ -6227,9 +6292,7 @@ impl CfmlCompiler {
             // node, so no statement-level hook (coverage line counting) sees it.
             let try_start = static_instrs.len();
             static_instrs.push(BytecodeOp::TryStart(0));
-            for stmt in &component.static_body {
-                self.compile_statement(stmt, &mut static_instrs);
-            }
+            self.compile_stmts(&component.static_body, &mut static_instrs);
             static_instrs.push(BytecodeOp::TryEnd);
             let jump_over = static_instrs.len();
             static_instrs.push(BytecodeOp::Jump(0));
@@ -6642,16 +6705,23 @@ impl CfmlCompiler {
                     // operator ends the spine and compiles as an operand.
                     let mut spine: Vec<&BinaryOp> = vec![binop];
                     let mut leftmost: &Expression = &binop.left;
+                    // With coverage on, each `&&` / `||` is compiled on its own (one probe per
+                    // operand outcome): `a && b && c` is the decisions of `(a && b) && c`.
                     while let Expression::BinaryOp(inner) = leftmost {
-                        if inner.operator != binop.operator {
+                        if self.cov_on() || inner.operator != binop.operator {
                             break;
                         }
                         spine.push(inner);
                         leftmost = &inner.left;
                     }
+                    let kind: &'static str = if jump_on_short_circuit { "or" } else { "and" };
+                    let (left_sites, right_sites) = self.cov_and_or_probes(kind, binop);
                     let mut short_jumps: Vec<usize> = Vec::with_capacity(spine.len() + 1);
-                    let mut emit_operand = |this: &mut Self, operand: &Expression, instructions: &mut Vec<BytecodeOp>| {
+                    let mut emit_operand = |this: &mut Self, operand: &Expression, instructions: &mut Vec<BytecodeOp>, probe: Option<(u32, u32, u32)>| {
                         this.compile_expression(operand, instructions);
+                        if let Some((file, t, f)) = probe {
+                            instructions.push(BytecodeOp::CoverageCond(file, t, f));
+                        }
                         short_jumps.push(instructions.len());
                         instructions.push(if jump_on_short_circuit {
                             BytecodeOp::JumpIfTrue(0)
@@ -6659,9 +6729,9 @@ impl CfmlCompiler {
                             BytecodeOp::JumpIfFalse(0)
                         });
                     };
-                    emit_operand(self, leftmost, instructions);
+                    emit_operand(self, leftmost, instructions, left_sites);
                     for node in spine.iter().rev() {
-                        emit_operand(self, &node.right, instructions);
+                        emit_operand(self, &node.right, instructions, right_sites);
                     }
                     // Fall-through path: no operand short-circuited — result is
                     // !jump_on_short_circuit for AND (true), and FALSE for OR
@@ -7348,15 +7418,23 @@ impl CfmlCompiler {
                 }
             }
             Expression::Ternary(tern) => {
+                // Coverage: a probe where each result starts (the `then` and the `else` arm).
+                let probes = self.cov_ternary_probes(tern);
                 self.compile_expression(&tern.condition, instructions);
                 let jump_false = instructions.len();
                 instructions.push(BytecodeOp::JumpIfFalse(0));
 
+                if let Some((file, then_site, _)) = probes {
+                    instructions.push(BytecodeOp::CoverageHit(file, then_site));
+                }
                 self.compile_expression(&tern.then_expr, instructions);
                 let jump_end = instructions.len();
                 instructions.push(BytecodeOp::Jump(0));
 
                 instructions[jump_false] = BytecodeOp::JumpIfFalse(instructions.len());
+                if let Some((file, _, else_site)) = probes {
+                    instructions.push(BytecodeOp::CoverageHit(file, else_site));
+                }
                 self.compile_expression(&tern.else_expr, instructions);
                 instructions[jump_end] = BytecodeOp::Jump(instructions.len());
             }
@@ -7448,9 +7526,7 @@ impl CfmlCompiler {
                             BytecodeOp::JumpIfArgPresent(Name::from(&param.name), func_instructions.len(), idx as u32);
                     }
                 }
-                for s in &closure.body {
-                    self.compile_statement(s, &mut func_instructions);
-                }
+                self.compile_stmts(&closure.body, &mut func_instructions);
                 func_instructions.push(BytecodeOp::Null);
                 func_instructions.push(BytecodeOp::Return);
                 self.finally_stack = saved_finally;
@@ -7553,7 +7629,10 @@ impl CfmlCompiler {
                             BytecodeOp::JumpIfArgPresent(Name::from(&param.name), func_instructions.len(), idx as u32);
                     }
                 }
+                // The body expression is the function's one statement.
+                let saved_cov_line = self.cov_arrow_body(&arrow.body_location, &mut func_instructions);
                 self.compile_expression(&arrow.body, &mut func_instructions);
+                self.cov_line_leave(saved_cov_line);
                 func_instructions.push(BytecodeOp::Return);
                 self.finally_stack = saved_finally;
         self.open_tries = saved_open_tries;
@@ -7650,6 +7729,9 @@ impl CfmlCompiler {
                 // GH #329. (The `?:`-less form still propagates — the guard
                 // covers the left operand only.)
                 let fallible = !Self::elvis_left_is_infallible(&elvis.left);
+                // Coverage: `left` counts a value that was there, `right` the default running
+                // (left null, or left raised).
+                let probes = self.cov_elvis_probes(elvis);
                 let try_start_idx = instructions.len();
                 if fallible {
                     instructions.push(BytecodeOp::TryStart(0)); // placeholder -> handler
@@ -7672,6 +7754,9 @@ impl CfmlCompiler {
                     instructions.push(BytecodeOp::TryEnd);
                 }
 
+                if let Some((file, left_site, _)) = probes {
+                    instructions.push(BytecodeOp::CoverageNotNull(file, left_site));
+                }
                 let jump_idx = instructions.len();
                 instructions.push(BytecodeOp::JumpIfNotNull(0)); // placeholder -> end
                 // Left is null: pop the null and fall through to the default.
@@ -7691,6 +7776,9 @@ impl CfmlCompiler {
                 };
                 if let Some(idx) = jump_to_default {
                     instructions[idx] = BytecodeOp::Jump(instructions.len());
+                }
+                if let Some((file, _, right_site)) = probes {
+                    instructions.push(BytecodeOp::CoverageHit(file, right_site));
                 }
                 self.compile_expression(&elvis.right, instructions);
                 instructions[jump_idx] = BytecodeOp::JumpIfNotNull(instructions.len());

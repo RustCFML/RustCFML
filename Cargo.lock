@@ -1558,6 +1558,7 @@ version = "0.772.1"
 dependencies = [
  "cfml-common",
  "cfml-compiler",
+ "cfml-coverage",
  "serde",
 ]
 
