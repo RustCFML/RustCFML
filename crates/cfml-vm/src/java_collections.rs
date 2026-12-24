@@ -86,7 +86,18 @@ struct State {
     /// TreeSet from `descendingSet()`: comparisons are reversed.
     reversed: bool,
     mods: u64,
+    /// Hash sets: hash → the newest position holding it, and for each position
+    /// the previous one with the same hash. Membership is then a walk down one
+    /// short chain instead of a scan of every element. Valid only while
+    /// `index_stamp` is `(mods, items.len())`: anything that changes the
+    /// elements bumps `mods`, so a stale index is detected and rebuilt (one
+    /// pass) rather than trusted. Appends keep it current.
+    head: rustc_hash::FxHashMap<i32, usize>,
+    chain: Vec<usize>,
+    index_stamp: (u64, usize),
 }
+
+const NO_POS: usize = usize::MAX;
 
 impl State {
     fn new(kind: Kind) -> State {
@@ -98,14 +109,35 @@ impl State {
             comparator: None,
             reversed: false,
             mods: 0,
+            head: Default::default(),
+            chain: Vec::new(),
+            index_stamp: (u64::MAX, 0),
         }
     }
 
-    fn find(&self, v: &CfmlValue, h: i32) -> Option<usize> {
-        for (i, (eh, e)) in self.hashes.iter().zip(self.items.iter()).enumerate() {
-            if *eh == h && java_equals(e, v).unwrap_or(false) {
-                return Some(i);
+    /// Make the hash index describe the current elements.
+    fn ensure_index(&mut self) {
+        if self.index_stamp == (self.mods, self.items.len()) && self.chain.len() == self.items.len() {
+            return;
+        }
+        self.head.clear();
+        self.chain.clear();
+        self.chain.reserve(self.items.len());
+        for (i, h) in self.hashes.iter().enumerate().take(self.items.len()) {
+            let prev = self.head.insert(*h, i).unwrap_or(NO_POS);
+            self.chain.push(prev);
+        }
+        self.index_stamp = (self.mods, self.items.len());
+    }
+
+    fn find(&mut self, v: &CfmlValue, h: i32) -> Option<usize> {
+        self.ensure_index();
+        let mut at = self.head.get(&h).copied().unwrap_or(NO_POS);
+        while at != NO_POS {
+            if java_equals(&self.items[at], v).unwrap_or(false) {
+                return Some(at);
             }
+            at = self.chain[at];
         }
         None
     }
@@ -123,9 +155,14 @@ impl State {
         if self.find(&v, h).is_some() {
             return false;
         }
+        // `find` left the index current for the old contents: extend it.
+        let at = self.items.len();
         self.items.push(v);
         self.hashes.push(h);
         self.mods += 1;
+        let prev = self.head.insert(h, at).unwrap_or(NO_POS);
+        self.chain.push(prev);
+        self.index_stamp = (self.mods, self.items.len());
         if kind == Kind::HashSet {
             let thr = (self.cap as f32 * self.load) as usize;
             if self.items.len() > thr {
@@ -215,6 +252,7 @@ impl CfmlNative for JavaColl {
             let mut st = c.lock();
             st.items = copied;
             st.hashes = hashes;
+            st.index_stamp = (u64::MAX, 0);
         });
     }
 }
@@ -471,6 +509,34 @@ fn tree_search(
     while lo < hi {
         let mid = (lo + hi) / 2;
         match cmp(key, &items[mid])? {
+            Ordering::Equal => return Ok(Ok(mid)),
+            Ordering::Less => hi = mid,
+            Ordering::Greater => lo = mid + 1,
+        }
+    }
+    Ok(Err(lo))
+}
+
+/// [`tree_search`] over the live elements of a TreeSet, one element read at a
+/// time: the search costs `log n` element clones, not a clone of the whole set.
+/// The state lock is not held across a comparison, because a comparator closure
+/// may call back into the collection.
+fn tree_search_live(
+    object: &CfmlValue,
+    key: &CfmlValue,
+    cmp: &mut Cmp<'_>,
+) -> Result<Result<usize, usize>, CfmlError> {
+    let len = st_of(object, |s| s.items.len());
+    if len == 0 {
+        cmp(key, key)?; // TreeMap.put's type/null check on an empty map
+        return Ok(Err(0));
+    }
+    let (mut lo, mut hi) = (0usize, len);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        // A comparator that shrank the set under us: stop at what is there.
+        let Some(at) = st_of(object, |s| s.items.get(mid).cloned()) else { break };
+        match cmp(key, &at)? {
             Ordering::Equal => return Ok(Ok(mid)),
             Ordering::Less => hi = mid,
             Ordering::Greater => lo = mid + 1,
@@ -1122,8 +1188,7 @@ fn call(
         }
         "containsall" => {
             let want = arg_items(a0)?;
-            let mine = items_of(object);
-            return boolean(want.iter().all(|w| contains_el(object, kind, &mine, w, vm, locals)));
+            return boolean(want.iter().all(|w| contains_el(object, kind, w, vm, locals)));
         }
         "stream" | "parallelstream" | "spliterator" => return Err(not_supported(class, m)),
         _ => {}
@@ -1136,17 +1201,17 @@ fn call(
 }
 
 /// Membership without a mutable borrow of the state (TreeSet may run a closure).
+/// Reads the elements in place; nothing is copied out of the collection.
 fn contains_el(
     object: &CfmlValue,
     kind: Kind,
-    mine: &[CfmlValue],
     w: &CfmlValue,
     vm: &mut CfmlVirtualMachine,
     locals: &ValueMap,
 ) -> bool {
     match kind {
         Kind::ArrayList | Kind::LinkedList => {
-            mine.iter().any(|e| java_equals(e, w).unwrap_or(false))
+            st_of(object, |s| s.items.iter().any(|e| java_equals(e, w).unwrap_or(false)))
         }
         Kind::HashSet | Kind::LinkedHashSet => {
             let h = java_hash_code(w);
@@ -1155,7 +1220,7 @@ fn contains_el(
         Kind::TreeSet => {
             let (cmpf, rev) = st_of(object, |s| (s.comparator.clone(), s.reversed));
             let mut f = tree_cmp_fn(vm, cmpf, rev, locals);
-            matches!(tree_search(mine, w, &mut f), Ok(Ok(_)))
+            matches!(tree_search_live(object, w, &mut f), Ok(Ok(_)))
         }
     }
 }
@@ -1530,17 +1595,14 @@ fn set_call(
     match m {
         "add" if args.len() == 1 => {
             if tree {
-                let mut items = items_of(object);
-                let before = items.len();
                 let mut f = tree_cmp_fn(vm, cmpf, rev, locals);
                 let key = args[0].clone();
-                match tree_search(&items, &key, &mut f)? {
+                match tree_search_live(object, &key, &mut f)? {
                     Ok(_) => boolean(false),
                     Err(p) => {
-                        items.insert(p, key);
-                        debug_assert_eq!(items.len(), before + 1);
                         st_of(object, |s| {
-                            s.items = items;
+                            let at = p.min(s.items.len());
+                            s.items.insert(at, key);
                             s.mods += 1;
                         });
                         boolean(true)
@@ -1551,17 +1613,17 @@ fn set_call(
                 boolean(st_of(object, |s| s.hash_add_with(args[0].clone(), h, kind)))
             }
         }
-        "contains" if args.len() == 1 => {
-            let mine = items_of(object);
-            boolean(contains_el(object, kind, &mine, &args[0], vm, locals))
-        }
+        "contains" if args.len() == 1 => boolean(contains_el(object, kind, &args[0], vm, locals)),
         "remove" if args.len() == 1 => {
             if tree {
-                let items = items_of(object);
                 let mut f = tree_cmp_fn(vm, cmpf, rev, locals);
-                match tree_search(&items, &args[0], &mut f)? {
+                match tree_search_live(object, &args[0], &mut f)? {
                     Ok(i) => {
-                        st_of(object, |s| s.remove_at(i));
+                        st_of(object, |s| {
+                            if i < s.items.len() {
+                                s.remove_at(i)
+                            }
+                        });
                         boolean(true)
                     }
                     Err(_) => boolean(false),
