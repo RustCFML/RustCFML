@@ -46327,6 +46327,15 @@ impl CfmlVirtualMachine {
             cfml_common::datetime::set_precision(p);
         }
 
+        // `nullSupport` applies from here to the end of the request, as
+        // `this.nullSupport` does (both true and false: an update can also turn
+        // it off for a server that runs with `runtime.nullSupport` on).
+        if let Some(v) = get("nullsupport") {
+            let on = truthy(&v);
+            self.null_support = on;
+            cfml_common::null_support::set(on);
+        }
+
         // 2. Bind the named application scope. Skipped when this request is
         //    already on that application (an Application.cfc bound it, or the
         //    tag ran twice) so a live scope handle is never swapped out from
