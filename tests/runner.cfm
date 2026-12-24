@@ -1196,6 +1196,7 @@ include "harness.cfm";
 <!--- possible since structs are reference types) must terminate rather than --->
 <!--- overflow the native stack. --->
 <cf_runtest file="core/test_as_string_cycle_safety.cfm" />
+<cf_runtest file="core/test_deep_value_stringify.cfm" rustcfmlOnly="true" why="Lucee's stack limits differ" />
 <!--- - lock_finally_semantics: try/finally + lock { } must run the finally on a --->
 <!--- `return` (release the lock) and re-propagate exceptions thrown inside. --->
 <cf_runtest file="core/test_lock_finally_semantics.cfm" />
