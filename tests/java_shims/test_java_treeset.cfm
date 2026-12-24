@@ -95,10 +95,23 @@ assert("clone() is independent", c.size() & "," & cl.size(), "3,4");
 assert("clone() class", cl.getClass().getName(), "java.util.TreeSet");
 
 // ---- ordering errors are the JVM's ----
-assert("mixed Long and String", tsThrown(function() { tsMk([1, "a"]); }),
-    "java.lang.ClassCastException | class java.lang.Long cannot be cast to class java.lang.String (java.lang.Long and java.lang.String are in module java.base of loader 'bootstrap')");
-assert("mixed String and Long", tsThrown(function() { tsMk(["a", 1]); }),
-    "java.lang.ClassCastException | class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')");
+// The class is the JVM's; the message is too, but on Lucee the JVM may have thrown this
+// exception so often that HotSpot's fast-throw path reuses a preallocated one WITHOUT a
+// message. So the class is always required, and the message is compared whenever there
+// is one (RustCFML always has one, so it is checked strictly there).
+function tsMixed(f, expectedMessage) {
+    var r = tsThrown(f);
+    var cls = listFirst(r, " ");
+    if (cls != "java.lang.ClassCastException") return r;
+    var msg = trim(mid(r, len(cls) + 4, len(r)));
+    if (len(msg) && msg != expectedMessage) return r;
+    if (!len(msg) && isRustCFML()) return r;
+    return "ok";
+}
+assert("mixed Long and String", tsMixed(function() { tsMk([1, "a"]); },
+    "class java.lang.Long cannot be cast to class java.lang.String (java.lang.Long and java.lang.String are in module java.base of loader 'bootstrap')"), "ok");
+assert("mixed String and Long", tsMixed(function() { tsMk(["a", 1]); },
+    "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')"), "ok");
 assert("a struct is not Comparable", listFirst(tsThrown(function() { tsMk([{ a = 1 }]); }), " "),
     "java.lang.ClassCastException");
 nl = tsMk([]);
