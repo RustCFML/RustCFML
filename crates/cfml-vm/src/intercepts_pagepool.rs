@@ -19,6 +19,9 @@
 //! * the cross-request class tables (`class_caches`) and this request's copies
 //!   of them, the component metadata memos and the freshness memo
 //!   (`request_validated_files`) that lets a request skip the mtime stat.
+//!
+//! Independent of this module, `coverage`'s `recompile(path)` drops ONE file's
+//! entries; this is the whole-pool counterpart.
 
 use super::*;
 

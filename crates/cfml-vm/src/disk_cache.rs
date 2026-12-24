@@ -229,6 +229,19 @@ fn deserialize_function(
 ) -> Result<BytecodeFunction, Box<dyn std::error::Error>> {
     let mut instructions: Vec<BytecodeOp> = bincode::serde::decode_from_slice(&ser.instructions_blob, bincode::config::standard())?.0;
     
+    // A build without the `coverage` feature has no coverage ops to run: it never emits one (a
+    // program compiled for coverage is not written to the cache either) and would reach an
+    // `unreachable!` if it loaded one. A cache entry that holds one is not ours: a miss.
+    #[cfg(not(feature = "coverage"))]
+    if instructions.iter().any(|op| {
+        matches!(
+            op,
+            BytecodeOp::CoverageHit(..) | BytecodeOp::CoverageCond(..) | BytecodeOp::CoverageNotNull(..)
+        )
+    }) {
+        return Err("coverage op in a build without the `coverage` feature".into());
+    }
+
     // Remap all function IDs in instructions
     for instruction in &mut instructions {
         remap_instruction_ids(instruction, id_remap);

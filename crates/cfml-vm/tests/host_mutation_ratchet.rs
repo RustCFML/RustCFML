@@ -20,7 +20,7 @@ use std::path::Path;
 /// (path under `crates/`, number of mutation / exec call sites).
 const BASELINE: &[(&str, usize)] = &[
     ("cfml-vm/src/code_print.rs", 4), // all in one unit test: it writes and removes its own temp file
-    ("cfml-vm/src/coverage_provider.rs", 3), // the embedded component is written to the temp dir; refused in sandbox by `available()`
+    ("cfml-vm/src/coverage_provider.rs", 5), // the embedded component is written to a private temp dir (refused in sandbox by `available()`); +2: the unit test that plants a hostile copy and cleans up
     ("cfml-vm/src/disk_cache.rs", 7),
     ("cfml-vm/src/ehcache_shim.rs", 7),
     ("cfml-vm/src/intercepts_output.rs", 1),

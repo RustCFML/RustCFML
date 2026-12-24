@@ -33,6 +33,13 @@ mod cluster_shims;
 mod ehcache_shim;
 mod s3storageprovider_shim;
 mod lucee_config_shim;
+#[cfg(feature = "coverage")]
+mod coverage_provider;
+
+/// What the lucee-coverage provider class says in a build without the `coverage` feature: it is
+/// not "an unknown Java class", it is a feature this binary was built without.
+#[cfg(not(feature = "coverage"))]
+const COVERAGE_NOT_BUILT: &str = "the lucee-coverage provider is not available: this RustCFML binary was built without the `coverage` cargo feature";
 mod intercepts_common;
 mod class_rules;
 mod intercepts_extensions;
@@ -1047,6 +1054,31 @@ impl BytecodeCache {
         }
     }
 
+    #[cfg(feature = "coverage")]
+    /// Drop every cached program of the file whose canonical path is `canon`, whatever
+    /// spelling keyed it (a mapping alias, a `..`, a symlinked webroot). Candidates are the
+    /// entries with the same file name, so only those are canonicalised. Returns how many
+    /// entries were dropped. (The coverage provider's `recompile`.)
+    pub fn invalidate_file(&self, canon: &str, vfs: &dyn Vfs) -> usize {
+        let name = canon.rsplit(['/', '\\']).next().unwrap_or(canon);
+        let keys: Vec<String> = self
+            .entries
+            .read()
+            .keys()
+            .filter(|k| k.rsplit(['/', '\\']).next().unwrap_or(k).eq_ignore_ascii_case(name))
+            .cloned()
+            .collect();
+        let mut n = 0;
+        let mut entries = self.entries.write();
+        for k in keys {
+            if k == canon || vfs.canonicalize(&k).map(|c| c == canon).unwrap_or(false) {
+                entries.remove(&k);
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Drop every cached program (`pagePoolClear()`). Returns how many were held.
     pub fn clear(&self) -> usize {
         let mut entries = self.entries.write();
@@ -1579,6 +1611,10 @@ fn load_or_compile(
         .map_err(|e| CfmlError::runtime(format!("Cannot read '{}': {}", path, e)))?;
     
     // Check disk cache before compiling (if enabled)
+    // A program compiled for coverage carries process-local site ids: it is
+    // neither read from nor written to the disk cache.
+    #[cfg(feature = "coverage")]
+    let disk_cache_dir = disk_cache_dir.filter(|_| !cfml_coverage::enabled());
     if let Some(disk_dir) = disk_cache_dir {
         if let Ok(Some(program)) = disk_cache::read_from_disk_cache(disk_dir, source_code.as_bytes(), Some(path)) {
             return Ok((program, false));
@@ -1635,8 +1671,17 @@ fn load_or_compile(
 
     // Compile. Stamp the source path onto every function so app-scope-reachable
     // functions carry a stable `(source_file, name, ordinal)` identity.
+    // With coverage on, the compile registers its sites together with the CRC of
+    // the bytes it read (the analysis API's staleness check).
+    #[cfg(feature = "coverage")]
+    if cfml_coverage::enabled() {
+        cfml_coverage::set_compile_crc_if_unset(|| vfs.read(path).ok().map(|b| cfml_coverage::crc32(&b)));
+    }
     let compiler =
-        cfml_codegen::compiler::CfmlCompiler::new().with_source_file(Some(path.to_string()));
+        cfml_codegen::compiler::CfmlCompiler::new()
+            .with_source_file(Some(path.to_string()));
+    #[cfg(feature = "coverage")]
+    let compiler = compiler.with_coverage_path(Some(path));
     let program = compiler.compile(ast);
 
     // Write to disk cache (best effort - failures are silent)
@@ -4578,6 +4623,10 @@ pub struct ThreadSeed {
     /// schedule clones one seed per tick, so the fresh scope is made in
     /// `apply_thread_seed`, once per run.
     pub own_request_scope: bool,
+    /// The coverage request open on the spawning thread (per-request coverage): what the
+    /// thread runs is counted for it. `None` for a task that outlives its request.
+    #[cfg(feature = "coverage")]
+    pub cov_request: Option<cfml_coverage::RequestHandle>,
     /// Shared live with the parent (handle clone) — see VM `session_scope`.
     pub session_scope: Option<CfmlStruct>,
     pub session_id: Option<String>,
@@ -7537,6 +7586,8 @@ impl CfmlVirtualMachine {
             request_scope: self.request_scope.clone(),
             request_thread_registry: self.request_thread_registry.clone(),
             own_request_scope: false,
+            #[cfg(feature = "coverage")]
+            cov_request: cfml_coverage::request_handle(),
             session_scope: self.session_scope.clone(),
             session_id: self.session_id.clone(),
             current_application_name: self.current_application_name.clone(),
@@ -18944,10 +18995,40 @@ impl CfmlVirtualMachine {
                 BytecodeOp::AbandonTagPairs(n) => { ops::effect::op_abandon_tag_pairs(self, *n); }
                 BytecodeOp::AbandonCapture(n) => { ops::effect::op_abandon_capture(self, *n); }
                 BytecodeOp::LineInfo(line, col) => { ops::locals::op_line_info(self, *line, *col); }
-                // Declared (and emitted by a compiler built with the `coverage` feature of cfml-codegen,
-                // which nothing enables yet): the VM serves them in the commit that adds its feature.
+                // The three coverage ops exist in every build (their serialized indices must not depend
+                // on the feature) but only a compiler built with `coverage` emits them.
+                #[cfg(feature = "coverage")]
+                BytecodeOp::CoverageHit(file, site) => { cfml_coverage::hit(*file, *site); }
+                #[cfg(feature = "coverage")]
+                BytecodeOp::CoverageCond(file, if_true, if_false) => {
+                    // The value stays on the stack for the jump that follows. One that cannot be
+                    // coerced counts nothing: that jump raises the error.
+                    let truth = match stack.last() {
+                        Some(CfmlValue::Bool(b)) => Some(*b),
+                        Some(other) => other.to_condition().ok(),
+                        None => None,
+                    };
+                    if let Some(b) = truth {
+                        cfml_coverage::hit(*file, if b { *if_true } else { *if_false });
+                    }
+                }
+                #[cfg(feature = "coverage")]
+                BytecodeOp::CoverageNotNull(file, site) => {
+                    // Same notion of null as `JumpIfNotNull`.
+                    let present = match stack.last() {
+                        Some(CfmlValue::Null) | None => false,
+                        Some(v @ CfmlValue::QueryColumn(..)) => !matches!(v.query_column_scalar(), CfmlValue::Null),
+                        Some(_) => true,
+                    };
+                    if present {
+                        cfml_coverage::hit(*file, *site);
+                    }
+                }
+                // Never emitted without the feature, and never loaded: the disk cache refuses a
+                // program that holds one (`disk_cache::deserialize_function`).
+                #[cfg(not(feature = "coverage"))]
                 BytecodeOp::CoverageHit(..) | BytecodeOp::CoverageCond(..) | BytecodeOp::CoverageNotNull(..) => {
-                    unreachable!("a coverage op: no crate enables the coverage feature yet")
+                    unreachable!("a coverage op in a build without the `coverage` feature")
                 }
 
                 BytecodeOp::CallRustSuperCtor(arg_count) => { ops::locals::op_call_rust_super_ctor(self, &mut stack, &mut locals, *arg_count)?; }
@@ -19574,6 +19655,11 @@ impl CfmlVirtualMachine {
     /// application declaring its own mapping set. Server-level
     /// (`from_application: false`) for the same reason.
     pub fn apply_extension_mappings(&mut self) {
+        // The engine's own CFML (the coverage provider's analysis component).
+        #[cfg(feature = "coverage")]
+        if coverage_provider::available(self.sandbox) {
+            foreign::register_extension_mapping("/luceecoverage/".to_string(), coverage_provider::builtin_mapping_dir());
+        }
         let extras = foreign::extension_mappings();
         if extras.is_empty() {
             return;
@@ -23879,6 +23965,14 @@ impl CfmlVirtualMachine {
                                 "org.apache.commons.imaging.imaging" => {
                                     Ok(java_shims::make_commons_imaging_static())
                                 }
+                                // lucee-coverage's recorder (start/stop and the
+                                // analysis the /luceecoverage component asks).
+                                #[cfg(feature = "coverage")]
+                                coverage_provider::COVERAGE_CLASS if coverage_provider::available(self.sandbox) => {
+                                    Ok(coverage_provider::make_static())
+                                }
+                                #[cfg(not(feature = "coverage"))]
+                                "io.github.xdecock.luceecoverage.coverage" => Err(CfmlError::runtime(COVERAGE_NOT_BUILT.to_string())),
                                 // java.util.Optional — value container for
                                 // ColdBox's cbproxies Optional.cfc. Instance
                                 // methods dispatched via handle_java_optional_method.
@@ -31796,6 +31890,11 @@ impl CfmlVirtualMachine {
         // A task outlives the request that submitted it (a schedule runs for
         // days): it must not claim that request's trace.
         seed.otel_trace = None;
+        // Nor is what it runs counted for that request's coverage.
+        #[cfg(feature = "coverage")]
+        {
+            seed.cov_request = None;
+        }
         if own_request_scope {
             seed.own_request_scope = true;
             // Don't keep the submitting request's scope alive for the life of
@@ -33554,6 +33653,10 @@ impl CfmlVirtualMachine {
                     }
                     c if s3storageprovider_shim::handles(c) => {
                         return self.dispatch_s3storageprovider_shim(&m, all_args, object);
+                    }
+                    #[cfg(feature = "coverage")]
+                    c if coverage_provider::handles(c) && coverage_provider::available(self.sandbox) => {
+                        return self.dispatch_coverage_provider(&m, all_args);
                     }
                     c if lucee_config_shim::handles(c) => {
                         return self.dispatch_lucee_config(c, &m, all_args, object);
@@ -41491,6 +41594,19 @@ impl CfmlVirtualMachine {
         } else {
             class_name
         };
+        // The coverage provider's analysis component is embedded: written on first use.
+        #[cfg(feature = "coverage")]
+        if class_name.len() > 14
+            && class_name.as_bytes()[..14].eq_ignore_ascii_case(b"luceecoverage.")
+            && coverage_provider::available(self.sandbox)
+        {
+            coverage_provider::ensure_files();
+            // A script run with no Application.cfc never went through the code that
+            // mounts extension mappings: mount `/luceecoverage` now (idempotent).
+            if !self.mappings.iter().any(|m| m.name == "/luceecoverage/") {
+                self.apply_extension_mappings();
+            }
+        }
         // 1. Try locals
         if let Some(val) = locals.get(class_name) {
             if matches!(val, CfmlValue::Struct(_)) {
