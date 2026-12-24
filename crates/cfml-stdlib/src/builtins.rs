@@ -12109,7 +12109,7 @@ impl r2d2::ManageConnection for MysqlConnectionManager {
 /// plaintext behaviour so local, non-TLS databases keep working with zero
 /// config. The `mysql` crate can't do libpq-style "try TLS then fall back", so
 /// any non-disabled mode requires a successful TLS handshake. Verification uses
-/// the platform trust store (native-tls) unless a root cert path is supplied.
+/// the bundled Mozilla roots, plus the root cert if a path is supplied.
 /// URL parameters `mysql::Opts::from_url` accepts (mysql 28).
 #[cfg(feature = "mysql_db")]
 const MYSQL_CRATE_URL_PARAMS: &[&str] = &[
@@ -12223,6 +12223,11 @@ fn get_mysql_pool(url: &str) -> Result<r2d2::Pool<MysqlConnectionManager>, CfmlE
     let (sanitized, ssl) = mysql_extract_ssl(&sanitized);
     let opts = mysql::Opts::from_url(&sanitized)
         .map_err(|e| CfmlError::database(format!("queryExecute: invalid MySQL connection string: {}", e)))?;
+    // Both ring and aws-lc-rs are compiled in, so rustls can't pick a crypto
+    // provider by itself and would panic on the first TLS connection.
+    if ssl.is_some() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
     // Connection-per-request model (matching Lucee/ACF, which pool by request):
     //   * A request HOLDS one connection per datasource for its whole duration (see
     //     REQUEST_MYSQL_CONNS / checkout_request_mysql_conn); it is only returned to

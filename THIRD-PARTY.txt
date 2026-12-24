@@ -18,11 +18,11 @@ making the corresponding source available to recipients at those locations.
 
 Summary
 -------
-  MIT License (MIT) — 594 crate(s)
+  MIT License (MIT) — 595 crate(s)
   Apache License 2.0 (Apache-2.0) — 47 crate(s)
   Unicode License v3 (Unicode-3.0) — 20 crate(s)
-  BSD 3-Clause "New" or "Revised" License (BSD-3-Clause) — 13 crate(s)
-  ISC License (ISC) — 8 crate(s)
+  BSD 3-Clause "New" or "Revised" License (BSD-3-Clause) — 14 crate(s)
+  ISC License (ISC) — 9 crate(s)
   Mozilla Public License 2.0 (MPL-2.0) — 8 crate(s)
   BSD 2-Clause "Simplified" License (BSD-2-Clause) — 7 crate(s)
   zlib License (Zlib) — 3 crate(s)
@@ -109,6 +109,8 @@ Dependencies
 [BSD-2-Clause]
   comrak 0.56.0 — https://github.com/kivikakk/comrak
 [BSD-3-Clause]
+  webpki 0.22.4 — https://github.com/briansmith/webpki
+[BSD-3-Clause]
   matchit 0.8.4 — https://github.com/ibraheemdev/matchit
 [BSD-3-Clause]
   avif-serialize 0.8.9 — https://github.com/kornelski/avif-serialize
@@ -145,6 +147,7 @@ Dependencies
   ego-tree 0.11.1 — https://github.com/rust-scraper/ego-tree
 [ISC]
   rustls-webpki 0.103.16 — https://github.com/rustls/webpki
+  webpki 0.22.4 — https://github.com/briansmith/webpki
 [ISC]
   aws-lc-rs 1.18.2 — https://github.com/aws/aws-lc-rs
   aws-lc-sys 0.46.0 — https://github.com/aws/aws-lc-rs
@@ -302,6 +305,7 @@ Dependencies
 [MIT]
   hyper-rustls 0.27.10 — https://github.com/rustls/hyper-rustls
   rustls-native-certs 0.8.5 — https://github.com/rustls/rustls-native-certs
+  rustls-pemfile 2.2.0 — https://github.com/rustls/pemfile
   rustls 0.23.46 — https://github.com/rustls/rustls
 [MIT]
   httpdate 1.0.3 — https://github.com/pyfisch/httpdate
@@ -3730,6 +3734,41 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 
 Applies to:
+  - webpki 0.22.4
+================================================================================
+
+// Copyright 2015 The Chromium Authors. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
+
+Applies to:
   - matchit 0.8.4
 ================================================================================
 
@@ -4205,6 +4244,7 @@ ISC License (ISC)
 
 Applies to:
   - rustls-webpki 0.103.16
+  - webpki 0.22.4
 ================================================================================
 
 Except as otherwise noted, this project is licensed under the following
@@ -5628,6 +5668,7 @@ MIT License (MIT)
 Applies to:
   - hyper-rustls 0.27.10
   - rustls-native-certs 0.8.5
+  - rustls-pemfile 2.2.0
   - rustls 0.23.46
 ================================================================================
 

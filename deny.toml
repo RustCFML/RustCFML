@@ -54,6 +54,13 @@ name = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
+# Pulled in by `mysql`'s rustls-tls feature. Declares no license expression;
+# its LICENSE is ISC, plus BSD-3-Clause for third-party/chromium.
+[[licenses.clarify]]
+name = "webpki"
+expression = "ISC AND BSD-3-Clause"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
 [bans]
 multiple-versions = "allow"
 
@@ -69,6 +76,7 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; build-time macro only" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; no vulnerability" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained; no vulnerability" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained; only reads the ssl_ca file, via mysql's rustls-tls feature (blackbeam/rust-mysql-simple#422)" },
     # chronotope/chrono#1768 (2026-11): chrono and its satellites declared
     # unmaintained, "no safe upgrade". No vulnerability. chrono underpins the
     # date value type (stdlib/dates.rs, vendor/chrono-tz), so replacing it is a
