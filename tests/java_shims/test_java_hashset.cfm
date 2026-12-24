@@ -126,7 +126,13 @@ assert("after removeIf", x.toString(), "[banana, cherry]");
 o = "";
 hsL().forEach(function(e) { o &= e; });
 assert("forEach", o, "bac");
-assert("addAll(null)", hsThrown(function() { hsH().addAll(javacast("null", "")); }),
+// The NPE text is the JVM's "helpful NullPointerException". The name it gives the null
+// parameter depends on how the JDK was built: "c" on one build, "<parameter1>" (no local
+// variable table) on another, e.g. Java 21. RustCFML always says "c" and is checked
+// strictly; any other engine accepts either name.
+hsAddAllNull = hsThrown(function() { hsH().addAll(javacast("null", "")); });
+if (!isRustCFML()) hsAddAllNull = reReplace(hsAddAllNull, 'because "(c|<parameter1>)" is null', 'because "c" is null');
+assert("addAll(null)", hsAddAllNull,
     'java.lang.NullPointerException | Cannot invoke "java.util.Collection.iterator()" because "c" is null');
 
 // ---- iterators ----

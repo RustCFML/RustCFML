@@ -104,6 +104,8 @@ function tsMixed(f, expectedMessage) {
     var cls = listFirst(r, " ");
     if (cls != "java.lang.ClassCastException") return r;
     var msg = trim(mid(r, len(cls) + 4, len(r)));
+    // With no message Lucee reports the class name in its place.
+    if (msg == cls && !isRustCFML()) msg = "";
     if (len(msg) && msg != expectedMessage) return r;
     if (!len(msg) && isRustCFML()) return r;
     return "ok";
