@@ -286,3 +286,23 @@ fn repl_allows_system_exit() {
     assert_eq!(o.status.code(), Some(13), "{o:?}");
     assert!(!stdout(&o).contains("NOT-REACHED"), "{o:?}");
 }
+
+#[test]
+fn the_status_is_converted_as_lucee_converts_it() {
+    // Measured on Lucee 7.1.2 (Java 21): booleans are 1/0, numbers and numeric strings truncate.
+    for (arg, code) in [("true", 1), ("false", 0), ("\"7\"", 7), ("\" 7 \"", 7), ("3.9", 3), ("\"3.9\"", 3), ("-1", 255)] {
+        let o = run_script("status", &[("a.cfm", format!("<cfscript>{EXIT}({arg});</cfscript>"))], "a.cfm");
+        assert_eq!(o.status.code(), Some(code), "exit({arg}): {o:?}");
+    }
+}
+
+#[test]
+fn a_status_that_is_not_a_number_is_an_error_not_exit_zero() {
+    // Lucee finds no exit(...) overload for these and raises; the script can catch it and goes on.
+    for arg in ["\"abc\"", "\"\"", "", "{}", "[1]", "argumentCollection={status=5}"] {
+        let page = format!("<cfscript>try {{ {EXIT}({arg}); writeOutput(\"EXITED\"); }} catch (any e) {{ writeOutput(\"error:\" & e.message); }}</cfscript>");
+        let o = run_script("badstatus", &[("a.cfm", page)], "a.cfm");
+        assert_eq!(o.status.code(), Some(0), "exit({arg}): {o:?}");
+        assert!(stdout(&o).starts_with("error:No matching method for java.lang.System.exit("), "exit({arg}): {}", stdout(&o));
+    }
+}
