@@ -1423,6 +1423,8 @@ fn configure_cfml_logging(cfconfig: &mut RustCfmlConfig, webroot: Option<&std::p
 /// What `System.exit` finishes before it ends the process: the same things a normal CLI run does
 /// right after the script returns (buffered `<cflog>` lines, upload temp files).
 fn cli_exit_finalizer() {
+    // The coverage report of a run that ends in System.exit is the one people read (as for `exit(n)`).
+    coverage::write_pending();
     logging::flush_all();
     cfml_vm::upload_temp::remove_outstanding_upload_temp_files();
 }
