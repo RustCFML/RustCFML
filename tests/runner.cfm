@@ -4,6 +4,23 @@ writeOutput("RustCFML Test Suite" & chr(10));
 writeOutput("============================================================" & chr(10) & chr(10));
 
 include "harness.cfm";
+
+// Lucee only. On a freshly started Lucee JVM the first exceptions of each kind are the
+// expensive ones: the runtime resolves its exception classes lazily (including
+// InvocationTargetException, which a reflective call unwraps). A run that meets them
+// for the first time deep in the suite can stop PERMANENTLY partway, at
+// core/test_recursion_and_depth_limits.cfm, and then prints no SUMMARY. Throwing and
+// catching a few ordinary exceptions before the first test gets that out of the way.
+if ( !isRustCFML() ) {
+    try { createObject( "java", "java.lang.Integer" ).parseInt( "x" ); } catch ( any e ) {}
+    try { throw( type = "warmup.custom", message = "warmup" ); } catch ( any e ) {}
+    try { warmupDivision = 1 / 0; } catch ( any e ) {}
+    // A reflective Method.invoke whose target throws: InvocationTargetException.
+    try {
+        warmupMethod = createObject( "java", "java.lang.Integer" ).getClass().getMethod( "parseInt", [ "".getClass() ] );
+        warmupMethod.invoke( javacast( "null", "" ), [ "x" ] );
+    } catch ( any e ) {}
+}
 </cfscript>
 
 
