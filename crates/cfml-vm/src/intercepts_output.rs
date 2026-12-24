@@ -232,7 +232,7 @@ impl CfmlVirtualMachine {
             .first()
             .map(|a| a.as_string().trim().parse::<f64>().unwrap_or(0.0) as i64)
             .unwrap_or(0);
-        let root: &String = self.saved_output_buffers.first().unwrap_or(&self.output_buffer);
+        let root: String = std::mem::take(self.root_output_buffer());
         {
             use std::io::Write;
             let mut out = std::io::stdout().lock();

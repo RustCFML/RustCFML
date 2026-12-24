@@ -3137,6 +3137,10 @@ pub struct CfmlVirtualMachine {
     pub upload_registry: crate::web::UploadRegistry,
     /// Stack of saved output buffers for cfsavecontent
     pub saved_output_buffers: Vec<String>,
+    /// Output a custom tag's END phase has set aside while the phase writes into a fresh buffer.
+    /// Not a capture (nothing here is ever discarded), so it is not in `saved_output_buffers`; it is
+    /// listed (with the capture depth at that moment) so the root buffer can still be found: `cfflush` and `System.exit` need it.
+    pub(crate) parked_outer_output: Vec<(usize, String)>,
     /// Sink that carries `<cfflush>` output to the client while the request is
     /// still running. Installed by the server; `None` in CLI mode, where a
     /// flush goes straight to stdout. See [`crate::flush`].
@@ -6062,6 +6066,7 @@ impl CfmlVirtualMachine {
             http_request_data: None,
             upload_registry: crate::web::UploadRegistry::new(),
             saved_output_buffers: Vec::new(),
+            parked_outer_output: Vec::new(),
             flush_sink: None,
             response_flushed: false,
             flush_interval: None,
@@ -9256,6 +9261,15 @@ impl CfmlVirtualMachine {
         event_name: &str,
     ) -> CfmlResult {
         let exc = self.resolve_catch_error_val(&e);
+        // An exception that unwound out of an open capture (`cfsilent`, `cfsavecontent`, an
+        // `output=false` function, a custom tag body) leaves that capture's buffer on the stack, and
+        // the handler would write into it, where `System.exit` (and anything else that looks at the
+        // page's own output) cannot see it. onError runs at the top of the request, so every capture
+        // still open belongs to the failed code: close them, dropping their text as an abandoned
+        // capture's text is dropped.
+        while let Some(outer) = self.saved_output_buffers.pop() {
+            self.output_buffer = outer;
+        }
         match self.call_lifecycle_method(
             template,
             "onError",
@@ -26812,7 +26826,7 @@ impl CfmlVirtualMachine {
                         }
                         Self::refresh_this_tag(&tag_vars, "end", true, String::new());
 
-                        let outer_output = std::mem::take(&mut self.output_buffer);
+                        self.park_outer_output();
                         self.tag_phase_stack.push(true);
                         let end_result = self.execute_custom_tag_template(&resolved, &frame);
                         self.tag_phase_stack.pop();
@@ -26821,12 +26835,12 @@ impl CfmlVirtualMachine {
                         // clear the signal so it can't leak into a later tag.
                         self.last_exit_method = None;
                         if let Err(e) = end_result {
-                            self.output_buffer = outer_output;
+                            self.output_buffer = self.unpark_outer_output();
                             self.base_tag_stack.truncate(base_depth);
                             return Err(e);
                         }
                         let end_output = std::mem::take(&mut self.output_buffer);
-                        self.output_buffer = outer_output;
+                        self.output_buffer = self.unpark_outer_output();
 
                         if let Some(CfmlValue::Struct(tag_info)) = tag_vars.get("thistag") {
                             if let Some(CfmlValue::String(content)) =
@@ -26987,7 +27001,7 @@ impl CfmlVirtualMachine {
                     );
                     let frame = Self::custom_tag_frame(parent_locals, &state.tag_vars);
 
-                    let outer_output = std::mem::take(&mut self.output_buffer);
+                    self.park_outer_output();
                     self.tag_phase_stack.push(true);
                     let end_result = self.execute_custom_tag_template(&state.template_path, &frame);
                     self.tag_phase_stack.pop();
@@ -26995,7 +27009,7 @@ impl CfmlVirtualMachine {
                         // Put the page's output back before propagating, or
                         // everything rendered before this tag is lost when an
                         // enclosing try/catch resumes.
-                        self.output_buffer = outer_output;
+                        self.output_buffer = self.unpark_outer_output();
                         self.base_tag_stack.truncate(state.base_tag_depth);
                         return Err(e);
                     }
@@ -27004,7 +27018,7 @@ impl CfmlVirtualMachine {
                     // an unrelated tag later in the request.
                     let loop_again = matches!(self.last_exit_method.take().as_deref(), Some("loop"));
                     let end_output = std::mem::take(&mut self.output_buffer);
-                    self.output_buffer = outer_output;
+                    self.output_buffer = self.unpark_outer_output();
 
                     // Emission order, per iteration: generatedContent (as the end
                     // phase may have rewritten it) and then the end phase's own
