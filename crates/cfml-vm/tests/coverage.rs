@@ -332,3 +332,59 @@ fn file_hits_and_forget_file() {
     let _ = CfmlCompiler::new().with_coverage_path(Some(empty)).compile(program);
     assert!(coverage::unmeasured_files().iter().any(|p| p == empty), "{:?}", coverage::unmeasured_files());
 }
+
+/// `a && b && c && ...` parses left-deep. With coverage on, each operator is its own
+/// decision, which used to compile by recursion (one native frame per operand: an abort
+/// past ~3,900 terms on a debug build). The probes are now emitted bottom-up over the
+/// spine; the sites, their numbering and the counts are those of the nested emission.
+#[test]
+fn a_long_and_or_chain_compiles_for_coverage_without_recursion() {
+    coverage::enable();
+    // Counts: `a && b && c` with b false is `(a && b) && c`: the inner `&&` runs both
+    // operands once, the outer one sees only its left (false) and never runs `c`.
+    let path = "and_chain_counts.cfm";
+    let src = "<cfscript>a = true; b = false; c = true; r = a && b && c; s = b || a || c;</cfscript>";
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || run_template(path, src))
+        .unwrap()
+        .join()
+        .unwrap();
+    let report = coverage::snapshot();
+    let file = report.iter().find(|f| f.path == path).expect("file reported");
+    let arms: Vec<(String, String, u64)> = file
+        .branches
+        .iter()
+        .flat_map(|b| b.arms.iter().map(move |a| (b.decision.to_string(), a.label.to_string(), a.hits)))
+        .collect();
+    let arms: Vec<(&str, &str, u64)> = arms.iter().map(|(d, l, h)| (d.as_str(), l.as_str(), *h)).collect();
+    assert_eq!(arms, EXPECTED_ARMS, "{arms:?}");
+
+    // Depth: far past what the recursive emission survived.
+    for op in ["&&", "||"] {
+        let n = 8_000;
+        let deep = format!("<cfscript>a = true; r = {};</cfscript>", vec!["a"; n].join(&format!(" {op} ")));
+        let path: &'static str = if op == "&&" { "deep_and.cfm" } else { "deep_or.cfm" };
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let program = tag_ast::parse_template(&deep, path).expect("front-end handles it");
+                let _ = CfmlCompiler::new().with_coverage_path(Some(path)).compile(program);
+            })
+            .unwrap()
+            .join()
+            .expect("compiling a long chain for coverage must not overflow the stack");
+        let report = coverage::snapshot();
+        let file = report.iter().find(|f| f.path == path).expect("file reported");
+        let decisions = file.branches.iter().filter(|b| b.decision == if op == "&&" { "and" } else { "or" }).count();
+        assert_eq!(decisions, 2 * (n - 1), "two decisions (left, right operand) per operator");
+    }
+}
+
+/// Recorded from the nested (recursive) emission this replaces.
+const EXPECTED_ARMS: &[(&str, &str, u64)] = &[
+    ("and", "left true", 1), ("and", "left false", 0), ("and", "left true", 0), ("and", "left false", 1),
+    ("and", "right true", 0), ("and", "right false", 1), ("and", "right true", 0), ("and", "right false", 0),
+    ("or", "left true", 0), ("or", "left false", 1), ("or", "left true", 1), ("or", "left false", 0),
+    ("or", "right true", 1), ("or", "right false", 0), ("or", "right true", 0), ("or", "right false", 0),
+];

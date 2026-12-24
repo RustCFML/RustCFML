@@ -6708,13 +6708,63 @@ impl CfmlCompiler {
                     // With coverage on, each `&&` / `||` is compiled on its own (one probe per
                     // operand outcome): `a && b && c` is the decisions of `(a && b) && c`.
                     while let Expression::BinaryOp(inner) = leftmost {
-                        if self.cov_on() || inner.operator != binop.operator {
+                        if inner.operator != binop.operator {
                             break;
                         }
                         spine.push(inner);
                         leftmost = &inner.left;
                     }
                     let kind: &'static str = if jump_on_short_circuit { "or" } else { "and" };
+                    if self.cov_on() {
+                        // Coverage: each `&&` / `||` is its own decision (`a && b && c` is
+                        // `(a && b) && c`), so every node materialises its boolean and
+                        // carries its own probes and landing pad. Emit them bottom-up over
+                        // the spine — the bytecode of the nested emission, without a native
+                        // frame per operand. The left operand of the innermost node is
+                        // compiled here; each outer node's left operand is the code
+                        // already emitted for the node below it.
+                        //
+                        // Sites are registered outermost-first, as the nested emission does,
+                        // so the report's site numbering does not change.
+                        let all_probes: Vec<_> = spine.iter().map(|n| self.cov_and_or_probes(kind, n)).collect();
+                        self.compile_expression(leftmost, instructions);
+                        for (node, (left_sites, right_sites)) in spine.iter().zip(all_probes).rev() {
+                            let mut short_jumps: Vec<usize> = Vec::with_capacity(2);
+                            let jump = |instructions: &mut Vec<BytecodeOp>, short_jumps: &mut Vec<usize>| {
+                                short_jumps.push(instructions.len());
+                                instructions.push(if jump_on_short_circuit {
+                                    BytecodeOp::JumpIfTrue(0)
+                                } else {
+                                    BytecodeOp::JumpIfFalse(0)
+                                });
+                            };
+                            if let Some((file, t, f)) = left_sites {
+                                instructions.push(BytecodeOp::CoverageCond(file, t, f));
+                            }
+                            jump(instructions, &mut short_jumps);
+                            self.compile_expression(&node.right, instructions);
+                            if let Some((file, t, f)) = right_sites {
+                                instructions.push(BytecodeOp::CoverageCond(file, t, f));
+                            }
+                            jump(instructions, &mut short_jumps);
+                            instructions.push(if jump_on_short_circuit { BytecodeOp::False } else { BytecodeOp::True });
+                            let done_jump_idx = instructions.len();
+                            instructions.push(BytecodeOp::Jump(0));
+                            let short_target = instructions.len();
+                            instructions.push(if jump_on_short_circuit { BytecodeOp::True } else { BytecodeOp::False });
+                            let end_target = instructions.len();
+                            for idx in short_jumps {
+                                match &mut instructions[idx] {
+                                    BytecodeOp::JumpIfTrue(off) | BytecodeOp::JumpIfFalse(off) => *off = short_target,
+                                    _ => unreachable!(),
+                                }
+                            }
+                            if let BytecodeOp::Jump(off) = &mut instructions[done_jump_idx] {
+                                *off = end_target;
+                            }
+                        }
+                        return;
+                    }
                     let (left_sites, right_sites) = self.cov_and_or_probes(kind, binop);
                     let mut short_jumps: Vec<usize> = Vec::with_capacity(spine.len() + 1);
                     let mut emit_operand = |this: &mut Self, operand: &Expression, instructions: &mut Vec<BytecodeOp>, probe: Option<(u32, u32, u32)>| {
