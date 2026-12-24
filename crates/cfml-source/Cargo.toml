@@ -16,3 +16,6 @@ publish = false
 
 [dependencies]
 
+[features]
+# Build options for a coverage recorder (`FrontendOptions::coverage`). No dependency.
+coverage = []

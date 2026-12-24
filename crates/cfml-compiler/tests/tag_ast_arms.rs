@@ -164,6 +164,16 @@ fn delegated_tags_report_exact_offsets_and_columns() {
 }
 
 #[test]
+fn ast_functions_refuse_taglib_imports_and_huge_sources() {
+    use cfml_compiler::ast_value::{ast_from_source, MAX_AST_SOURCE};
+    let e = ast_from_source("<cfimport taglib=\"/etc\" prefix=\"x\"><cfset a=1>", "s.cfm", true).unwrap_err();
+    assert!(e.contains("cfimport"), "{e}");
+    let big = " ".repeat(MAX_AST_SOURCE + 1);
+    assert!(ast_from_source(&big, "s.cfm", true).is_err());
+    assert!(ast_from_source("<cfset a=1>", "s.cfm", true).is_ok());
+}
+
+#[test]
 fn offsets_count_chars_across_crlf_and_non_bmp_text() {
     // 😀 is one char (two UTF-16 units); CRLF is two chars and one line break.
     let src = "😀<cfset a=1>\r\n<cfif a>x</cfif>";
@@ -185,20 +195,40 @@ fn offsets_count_chars_across_crlf_and_non_bmp_text() {
 }
 
 #[test]
-fn ast_functions_refuse_taglib_imports_and_huge_sources() {
-    use cfml_compiler::ast_value::{ast_from_source, MAX_AST_SOURCE};
-    let e = ast_from_source("<cfimport taglib=\"/etc\" prefix=\"x\"><cfset a=1>", "s.cfm", true).unwrap_err();
-    assert!(e.contains("cfimport"), "{e}");
-    let big = " ".repeat(MAX_AST_SOURCE + 1);
-    assert!(ast_from_source(&big, "s.cfm", true).is_err());
-    assert!(ast_from_source("<cfset a=1>", "s.cfm", true).is_ok());
-}
-
-#[test]
 fn tag_mode_yields_cfmltag_nodes() {
     use cfml_compiler::ast_value::ast_from_source;
     let v = ast_from_source("<cfif a>b<cfelse>c</cfif>", "t.cfm", true).unwrap();
     let dump = format!("{v:?}");
     assert!(dump.contains("CFMLTag") && dump.contains("cfelse") && !dump.contains("IfStatement"), "{dump}");
     assert!(ast_from_source("<cfif a>", "t.cfm", true).is_err(), "an unclosed cfif is an error");
+}
+
+fn text(src: &str, e: &Expression) -> String {
+    let l = e.location();
+    src.chars().skip(l.start.offset as usize).take((l.end.offset - l.start.offset) as usize).collect()
+}
+
+/// The expression a tag tests has its true extent in the template (not the tag's): the
+/// text of `<cfif>` / `<cfelseif>` without the grouping parentheses, a quoted attribute's
+/// text for `<cfloop condition=>`; where it cannot be found verbatim in the tag (hashes),
+/// it keeps the extent of the tag.
+#[test]
+fn a_tested_expression_has_its_own_extent() {
+    let src = "<cfif a gt 1 and ( b lt 2 )>x<cfelseif ( c )>y<cfelseif (d) and (e)>z</cfif>\n<cfloop condition=\"j lt 2\">w</cfloop>\n<cfif #f# gt 1>v</cfif>\n";
+    let program = parse_template(src, "t.cfm").expect("front-end handles it");
+    let mut ifs = Vec::new();
+    let mut loops = Vec::new();
+    for n in program.statements {
+        match n {
+            CfmlNode::Statement(Statement::If(i)) => ifs.push(*i),
+            CfmlNode::Statement(Statement::While(w)) => loops.push(w),
+            _ => {}
+        }
+    }
+    let first = &ifs[0];
+    assert_eq!(text(src, &first.condition), "a gt 1 and ( b lt 2 )");
+    assert_eq!(first.else_if.iter().map(|e| text(src, &e.condition)).collect::<Vec<_>>(), vec!["c", "(d) and (e)"]);
+    assert_eq!(text(src, &loops[0].condition), "j lt 2");
+    // `#f# gt 1` is not in the tag verbatim once its hashes are gone: the tag's own extent.
+    assert!(text(src, &ifs[1].condition).starts_with("<cfif #f#"));
 }

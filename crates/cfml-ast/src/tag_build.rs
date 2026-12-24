@@ -32,14 +32,17 @@ pub fn call_statement(name: &str, arguments: Vec<Expression>, location: SourceLo
 /// transaction in the request (GH #308). The `try` is scaffolding, not a decision
 /// of the source.
 pub fn transaction_block(isolation: Expression, datasource: Expression, mut body: Vec<Statement>, loc: SourceLocation) -> Vec<Statement> {
+    // The start call is the construct (one counted statement, at its position); the
+    // try, the commit, the rollback and the rethrow are what it stands for.
+    let g = loc.generated();
     let start = call_statement(
         "__cftransaction_start",
         vec![string("begin", loc), isolation, datasource, string("block", loc)],
         loc,
     );
-    body.push(call_statement("__cftransaction_commit", vec![], loc));
-    let rollback = call_statement("__cftransaction_rollback", vec![], loc);
-    let rethrow = Statement::Throw(Throw { message: Some(ident("__txn_e", loc)), type_: None, location: loc });
+    body.push(call_statement("__cftransaction_commit", vec![], g));
+    let rollback = call_statement("__cftransaction_rollback", vec![], g);
+    let rethrow = Statement::Throw(Throw { message: Some(ident("__txn_e", loc)), type_: None, location: g });
     let try_stmt = Statement::Try(Try {
         body,
         catches: vec![Catch {
@@ -48,9 +51,9 @@ pub fn transaction_block(isolation: Expression, datasource: Expression, mut body
             body: vec![rollback, rethrow],
             location: SourceLocation::SYNTHETIC,
         }],
-        finally_body: Some(vec![call_statement("__cftransaction_end", vec![], loc)]),
+        finally_body: Some(vec![call_statement("__cftransaction_end", vec![], g)]),
         finally_location: Some(SourceLocation::SYNTHETIC),
-        location: loc,
+        location: g,
         generated: true,
     });
     vec![start, try_stmt]
@@ -171,7 +174,8 @@ pub fn index_loop(counter: Counter, from: Expression, to: Expression, step: Expr
         location: loc,
     }));
     let advance = assign_expr(i.clone(), bin(i, BinaryOpType::Add, ident(&step_var, loc), loc), loc);
-    vec![var(&step_var, step, loc), counted(counter.start(from, loc), direction, advance, body, loc)]
+    let g = loc.generated();
+    vec![var(&step_var, step, g), counted(counter.start(from, g), direction, advance, body, loc)]
 }
 
 /// `<cfloop times=N>`: the bound is evaluated once.
@@ -179,16 +183,18 @@ pub fn times_loop(times: Expression, uniq: usize, body: Vec<Statement>, loc: Sou
     let limit = format!("__cfloop_timesmax_{uniq}");
     let counter = format!("__cfloop_times_{uniq}");
     let test = bin(ident(&counter, loc), BinaryOpType::LessEqual, ident(&limit, loc), loc);
-    vec![var(&limit, times, loc), counted(var(&counter, int(1, loc), loc), test, bump(&counter, loc), body, loc)]
+    let g = loc.generated();
+    vec![var(&limit, times, g), counted(var(&counter, int(1, loc), g), test, bump(&counter, loc), body, loc)]
 }
 
 /// A positional loop over `items` (an array held in `holder`): `index = n;
 /// item = holder[n];` at the top of each pass, `n` running from 1 while `bound`
 /// holds. Shared by the array and list forms.
 fn positional(holder: &str, n: &str, bound: Expression, index: Expression, item: Expression, mut body: Vec<Statement>, loc: SourceLocation) -> Statement {
-    body.insert(0, assign(item, at(ident(holder, loc), ident(n, loc), loc), loc));
-    body.insert(0, assign(index, ident(n, loc), loc));
-    counted(var(n, int(1, loc), loc), bound, bump(n, loc), body, loc)
+    let g = loc.generated();
+    body.insert(0, assign(item, at(ident(holder, loc), ident(n, loc), loc), g));
+    body.insert(0, assign(index, ident(n, loc), g));
+    counted(var(n, int(1, loc), g), bound, bump(n, loc), body, loc)
 }
 
 /// `<cfloop array= item= index=>`: element in `item`, 1-based position in `index`.
@@ -206,8 +212,8 @@ pub fn array_loop(array: Expression, item: Expression, index: Expression, uniq: 
         loc,
     );
     vec![
-        var(&held, array, loc),
-        var(&cap, length(&held), loc),
+        var(&held, array, loc.generated()),
+        var(&cap, length(&held), loc.generated()),
         positional(&held, &n, bound, index, item, body, loc),
     ]
 }
@@ -224,7 +230,7 @@ pub fn list_loop(list: Expression, delimiters: Expression, item: Expression, ind
     let n = format!("__cfloop_listidx_{uniq}");
     let bound = bin(ident(&n, loc), BinaryOpType::LessEqual, call("arrayLen", vec![ident(&held, loc)], loc), loc);
     vec![
-        var(&held, call("listToArray", vec![list, delimiters], loc), loc),
+        var(&held, call("listToArray", vec![list, delimiters], loc), loc.generated()),
         positional(&held, &n, bound, index, item, body, loc),
     ]
 }
@@ -236,7 +242,7 @@ pub fn list_items(list: Expression, delimiters: Expression, item: &str, body: Ve
 
 /// `<cfloop collection= item= key=>`: `item` is the value, `key` the key.
 pub fn collection_loop(collection: Expression, item: &str, key: &str, body: Vec<Statement>, loc: SourceLocation) -> Statement {
-    let mut inner = vec![var(item, at(collection.clone(), ident(key, loc), loc), loc)];
+    let mut inner = vec![var(item, at(collection.clone(), ident(key, loc), loc), loc.generated())];
     inner.extend(body);
     for_in(key, call("structKeyArray", vec![collection], loc), inner, loc)
 }
@@ -270,7 +276,9 @@ impl QueryNames {
 /// 1-based window `sr..er` to visit, clamped to the recordset. `endrow` is absent
 /// for `<cfoutput>`, which has none.
 pub fn row_window(n: &QueryNames, query: Expression, startrow: Expression, endrow: Option<Expression>, maxrows: Expression, loc: SourceLocation) -> Vec<Statement> {
-    let id = |s: &str| ident(s, loc);
+    // All of it is scaffolding of the tag that walks the window (its loop is the statement).
+    let (expr_loc, loc) = (loc, loc.generated());
+    let id = |s: &str| ident(s, expr_loc);
     let mut out = vec![
         var(&n.q, query, loc),
         var(&n.rc, member(id(&n.q), "recordcount", loc), loc),
@@ -330,6 +338,8 @@ pub fn finish_group(n: &QueryNames, q: &str, column: Expression, compare: &str, 
 /// then put the stack and the query's own cursor back, however control leaves
 /// (`return`, `break`, an error).
 pub fn query_scope(q: &str, cur: &str, depth: &str, inner: Vec<Statement>, loc: SourceLocation) -> Vec<Statement> {
+    // Scaffolding throughout: the statements inside `inner` are the tag's own.
+    let loc = loc.generated();
     let set_row = |row: Expression| call_statement("__querySetRow", vec![ident(q, loc), row], loc);
     vec![
         var(cur, member(ident(q, loc), "currentrow", loc), loc),
@@ -350,10 +360,10 @@ pub fn query_scope(q: &str, cur: &str, depth: &str, inner: Vec<Statement>, loc: 
 
 /// `for (var i = sr; i <= er; i = i + 1) { __querySetRow(q, i); body }`
 fn cursor_loop(n: &QueryNames, body: Vec<Statement>, loc: SourceLocation) -> Statement {
-    let mut inner = vec![call_statement("__querySetRow", vec![ident(&n.q, loc), ident(&n.i, loc)], loc)];
+    let mut inner = vec![call_statement("__querySetRow", vec![ident(&n.q, loc), ident(&n.i, loc)], loc.generated())];
     inner.extend(body);
     counted(
-        var(&n.i, ident(&n.sr, loc), loc),
+        var(&n.i, ident(&n.sr, loc), loc.generated()),
         bin(ident(&n.i, loc), BinaryOpType::LessEqual, ident(&n.er, loc), loc),
         bump(&n.i, loc),
         inner,
@@ -373,14 +383,16 @@ pub fn query_loop(n: &QueryNames, window: Vec<Statement>, body: Vec<Statement>, 
 /// collects the row numbers a control break runs over. `between` holds what the
 /// bound `to` needs declared first.
 pub fn collect_rows(rows: &str, i: &str, from: Expression, to: Expression, between: Vec<Statement>, loc: SourceLocation) -> Vec<Statement> {
-    let mut out = vec![var(rows, Expression::Array(Array { elements: vec![], location: loc }), loc)];
+    // Collecting the rows is the tag's scaffolding: its loop is not the tag's loop.
+    let g = loc.generated();
+    let mut out = vec![var(rows, Expression::Array(Array { elements: vec![], location: loc }), g)];
     out.extend(between);
     out.push(counted(
-        var(i, from, loc),
+        var(i, from, g),
         bin(ident(i, loc), BinaryOpType::LessEqual, to, loc),
         bump(i, loc),
-        vec![call_statement("arrayAppend", vec![ident(rows, loc), ident(i, loc)], loc)],
-        loc,
+        vec![call_statement("arrayAppend", vec![ident(rows, loc), ident(i, loc)], g)],
+        g,
     ));
     out
 }
@@ -412,6 +424,7 @@ impl ControlBreak<'_> {
     }
 
     pub fn build(&self, pre: Vec<Statement>, detail: Vec<Statement>, post: Vec<Statement>, loc: SourceLocation) -> Vec<Statement> {
+        let g = loc.generated();
         let id = |s: &str| ident(s, loc);
         let (i, gval, gstart, sub) = (
             format!("__cfg_i_{}", self.sfx),
@@ -430,20 +443,20 @@ impl ControlBreak<'_> {
         );
         let skip = Statement::While(While { label: None,
             condition: bin(within.clone(), BinaryOpType::And, same, loc),
-            body: vec![assign(id(&i), bin(id(&i), BinaryOpType::Add, int(1, loc), loc), loc)],
-            location: loc,
+            body: vec![assign(id(&i), bin(id(&i), BinaryOpType::Add, int(1, loc), loc), g)],
+            location: g,
         });
         let mut body = vec![
-            var(&gval, value_at(id(&i)), loc),
-            var(&gstart, id(&i), loc),
+            var(&gval, value_at(id(&i)), g),
+            var(&gstart, id(&i), g),
             skip,
-            var(&sub, call("arraySlice", vec![id(self.rows), id(&gstart), bin(id(&i), BinaryOpType::Sub, id(&gstart), loc)], loc), loc),
-            call_statement("__querySetRow", vec![id(self.q), at(id(&sub), int(1, loc), loc)], loc),
+            var(&sub, call("arraySlice", vec![id(self.rows), id(&gstart), bin(id(&i), BinaryOpType::Sub, id(&gstart), loc)], loc), g),
+            call_statement("__querySetRow", vec![id(self.q), at(id(&sub), int(1, loc), loc)], g),
         ];
         body.extend(pre);
         body.extend(detail);
         body.extend(post);
-        vec![var(&i, int(1, loc), loc), Statement::While(While { label: None, condition: within, body, location: loc })]
+        vec![var(&i, int(1, loc), g), Statement::While(While { label: None, condition: within, body, location: loc })]
     }
 
     /// The innermost detail block: every row of the current group, the cursor on each.

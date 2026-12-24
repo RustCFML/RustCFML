@@ -7,6 +7,7 @@
 pub mod ext_tags;
 pub mod lowering;
 pub mod marks;
+pub mod options;
 pub mod position;
 pub mod query_options;
 pub mod scan;

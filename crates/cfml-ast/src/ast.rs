@@ -113,6 +113,10 @@ pub struct Property {
     /// The attributes as written, with their locations (see [`SourceAttribute`]).
     pub source_attributes: Vec<SourceAttribute>,
     pub location: SourceLocation,
+    /// Script form: where the first attribute / type token after `property` starts.
+    /// Coverage keys the statement there, as lucee-coverage's agent reports it
+    /// (`None` for `<cfproperty>`: the tag's own `<`).
+    pub cov_start: Option<cfml_source::position::Position>,
 }
 
 #[derive(Debug, Clone)]
@@ -766,6 +770,37 @@ impl Expression {
             Expression::Empty => SourceLocation::SYNTHETIC,
         }
     }
+
+    /// Replace the expression's extent. Only the node's own location changes: nested nodes keep theirs.
+    /// (`Empty` has none, and `Spread` takes its operand's.)
+    pub fn set_location(&mut self, loc: SourceLocation) {
+        match self {
+            Expression::Literal(e) => e.location = loc,
+            Expression::Identifier(e) => e.location = loc,
+            Expression::Array(e) => e.location = loc,
+            Expression::Struct(e) => e.location = loc,
+            Expression::FunctionCall(e) => e.location = loc,
+            Expression::MethodCall(e) => e.location = loc,
+            Expression::StaticCall(e) => e.location = loc,
+            Expression::StaticMember(e) => e.location = loc,
+            Expression::MemberAccess(e) => e.location = loc,
+            Expression::ArrayAccess(e) => e.location = loc,
+            Expression::UnaryOp(e) => e.location = loc,
+            Expression::BinaryOp(e) => e.location = loc,
+            Expression::Ternary(e) => e.location = loc,
+            Expression::New(e) => e.location = loc,
+            Expression::Closure(e) => e.location = loc,
+            Expression::ArrowFunction(e) => e.location = loc,
+            Expression::This(e) => e.location = loc,
+            Expression::Super(e) => e.location = loc,
+            Expression::PostfixOp(e) => e.location = loc,
+            Expression::StringInterpolation(e) => e.location = loc,
+            Expression::Elvis(e) => e.location = loc,
+            Expression::Spread(e) => e.set_location(loc),
+            Expression::NamedArgument(e) => e.location = loc,
+            Expression::Empty => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -996,7 +1031,7 @@ pub struct ArrowFunction {
     pub body: Box<Expression>,
     pub location: SourceLocation,
     /// Where the body expression is: it is the function's one statement (an implicit
-    /// `return`).
+    /// `return`), which coverage counts.
     pub body_location: SourceLocation,
 }
 

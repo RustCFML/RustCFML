@@ -18,3 +18,7 @@ publish = false
 cfml-ast = { workspace = true }
 cfml-script = { workspace = true }
 cfml-source = { workspace = true }
+
+[features]
+# The tag front end builds the extra nodes and exact extents a coverage recorder reads.
+coverage = ["cfml-source/coverage"]

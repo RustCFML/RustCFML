@@ -1584,6 +1584,7 @@ version = "0.772.1"
 dependencies = [
  "cfml-ast",
  "cfml-common",
+ "cfml-coverage",
  "cfml-script",
  "cfml-source",
  "cfml-tags",

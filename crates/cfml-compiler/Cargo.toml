@@ -24,3 +24,8 @@ cfml-ast = { workspace = true }
 cfml-script = { workspace = true }
 cfml-source = { workspace = true }
 cfml-tags = { workspace = true }
+cfml-coverage = { workspace = true, optional = true }
+
+[features]
+# `process_options()` asks the recorder whether this process measures coverage.
+coverage = ["dep:cfml-coverage", "cfml-source/coverage", "cfml-tags/coverage"]

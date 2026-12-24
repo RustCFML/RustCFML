@@ -4,12 +4,15 @@
 //! string `type` and `start` / `end` positions of `{ line, column, offset }`),
 //! with these deliberate differences:
 //!
-//! * `column` is 0-based and `line` 1-based, as in Lucee; `offset` counts CODE POINTS
-//!   (Unicode scalar values) from the start of the source, the unit of RustCFML's
-//!   own `mid()` and `len()`, so `mid(src, start.offset + 1, end.offset - start.offset)`
-//!   is the node's text. (Lucee counts UTF-16 code units: the two differ only past
-//!   the Basic Multilingual Plane, an emoji say.) A leading BOM is not part of the
-//!   source and is not counted.
+//! * `column` is 0-based and `line` 1-based, as in Lucee; `offset` and `column` count CODE
+//!   POINTS (Unicode scalar values) from the start of the source / the line. Since
+//!   strings count UTF-16 units (`len()`, `mid()`: known-issues section 124) this is NOT
+//!   `mid()`'s unit: the two differ only past the Basic Multilingual Plane (an emoji is one
+//!   code point, two units), and Lucee reports UTF-16 units, so offsets after such a
+//!   character differ from Lucee's. The coverage provider says so in
+//!   `capabilities().offsetUnit` (`"codepoint"`); to slice a source by an offset, convert
+//!   it to a unit index first (skip a surrogate pair per code point). A leading BOM is
+//!   not part of the source and is not counted.
 //! * `end` is exclusive and every node is its construct's real extent: an expression
 //!   statement ends before its trailing `;` (as Lucee's expression does), a keyword
 //!   statement (`return`, `throw`, ...) includes it, a block ends at its `}`, and `#...#` delimiters and
