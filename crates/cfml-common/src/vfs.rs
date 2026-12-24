@@ -217,6 +217,41 @@ pub trait Vfs: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct RealFs;
 
+/// `java.io.File.getCanonicalPath`, which Lucee uses: the path need not exist.
+/// Symlinks are resolved in the longest leading part that does exist, and `.`
+/// and `..` in the remainder are then applied lexically (a `..` above the root
+/// is dropped). A relative path is taken from the current directory. No
+/// trailing separator.
+pub fn canonical_path(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let mut abs = PathBuf::from(path);
+    if abs.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            abs = cwd.join(path);
+        }
+    }
+    let parts: Vec<Component> = abs.components().collect();
+    let (mut out, resolved) = (1..=parts.len())
+        .rev()
+        .find_map(|n| {
+            let head: PathBuf = parts[..n].iter().collect();
+            std::fs::canonicalize(head).ok().map(|p| (p, n))
+        })
+        .unwrap_or_else(|| (PathBuf::new(), 0));
+    for part in &parts[resolved..] {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(Path::new(other.as_os_str())),
+        }
+    }
+    // Windows: `canonicalize` returns the `\\?\` form, which the file BIFs
+    // cannot take back (GH #422).
+    strip_verbatim_prefix(&out.to_string_lossy())
+}
+
 /// Refuse to slurp anything that is not a regular file (following symlinks).
 ///
 /// `std::fs::read` on a character device such as `/dev/zero` or `/dev/random`

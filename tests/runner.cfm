@@ -257,6 +257,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_java_bytebuffer_baos.cfm" />
 <cf_runtest file="stdlib/test_path_sanitization.cfm" />
 <cf_runtest file="stdlib/test_getcanonicalpath.cfm" />
+<cf_runtest file="stdlib/test_canonical_path_missing.cfm" />
 <cf_runtest file="stdlib/test_structdelete_return_and_gettime.cfm" />
 <cf_runtest file="stdlib/test_numberformat_mask_padding.cfm" />
 <cf_runtest file="stdlib/test_jwt.cfm" />
