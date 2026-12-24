@@ -10273,6 +10273,24 @@ fn fn_get_temp_file(args: Vec<CfmlValue>) -> CfmlResult {
     )))
 }
 
+/// `(canRead, canWrite)` as `java.io.File` answers them, which Lucee reports:
+/// what this process may do, by `access(2)`. The read-only flag only says that
+/// no write bit is set, and nothing about reading.
+#[cfg(unix)]
+fn access_rights(path: &str, _meta: &std::fs::Metadata) -> (bool, bool) {
+    let Ok(path) = std::ffi::CString::new(path) else {
+        return (false, false);
+    };
+    // SAFETY: `path` is NUL-terminated and outlives both calls.
+    let may = |mode| unsafe { libc::access(path.as_ptr(), mode) == 0 };
+    (may(libc::R_OK), may(libc::W_OK))
+}
+
+#[cfg(not(unix))]
+fn access_rights(_path: &str, meta: &std::fs::Metadata) -> (bool, bool) {
+    (true, !meta.permissions().readonly())
+}
+
 fn fn_get_file_info(args: Vec<CfmlValue>) -> CfmlResult {
     let path_str = get_str(&args, 0);
     let path = std::path::Path::new(&path_str);
@@ -10294,8 +10312,9 @@ fn fn_get_file_info(args: Vec<CfmlValue>) -> CfmlResult {
     info.insert("type".to_string(), CfmlValue::string(
         if meta.is_dir() { "dir".to_string() } else { "file".to_string() }
     ));
-    info.insert("canRead".to_string(), CfmlValue::Bool(!meta.permissions().readonly()));
-    info.insert("canWrite".to_string(), CfmlValue::Bool(!meta.permissions().readonly()));
+    let (can_read, can_write) = access_rights(&path_str, &meta);
+    info.insert("canRead".to_string(), CfmlValue::Bool(can_read));
+    info.insert("canWrite".to_string(), CfmlValue::Bool(can_write));
     if let Ok(modified) = meta.modified() {
         // A date, as Lucee's getFileInfo().lastmodified is (Preside's
         // getObjectInfo asserts IsDate() on it).
