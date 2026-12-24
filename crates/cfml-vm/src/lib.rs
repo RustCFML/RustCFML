@@ -35,6 +35,7 @@ mod lucee_config_shim;
 mod intercepts_common;
 mod class_rules;
 mod intercepts_extensions;
+mod intercepts_javacoll;
 mod intercepts_tags;
 mod intercepts_deferred;
 mod intercepts_querydir;
@@ -8470,18 +8471,9 @@ impl CfmlVirtualMachine {
             args.push(stack.pop().unwrap_or(CfmlValue::Null));
         }
         args.reverse();
-        // A java.util collection argument is rewritten by the seam in
-        // `call_function_slow` (Lucee reads it as an array in the array BIFs).
-        if java_collections::has_coll_arg(&args) {
-            let callee = self
-                .globals
-                .get(name.as_str())
-                .cloned()
-                .unwrap_or_else(|| Self::builtin_fn_value(name.as_str()));
-            let out = self.call_function(&callee, args, &ValueMap::default())?;
-            stack.push(out);
-            return Ok(());
-        }
+        // No java.util collection check here: every builtin that reads or changes
+        // one is declared in `VM_INTERCEPTED` (see `intercepts_javacoll`), so
+        // codegen never binds it to this op.
         // Sandbox / disallowedFunctions: take the generic path, which applies
         // both (and serves sandboxed reads from the virtual filesystem).
         // Codegen binds a call at compile time without knowing either policy,
@@ -14563,6 +14555,14 @@ impl CfmlVirtualMachine {
                         }
                     }
                     named_values.reverse();
+                    // `argumentCollection=aJavaList` spreads like an array.
+                    for (i, n) in names.iter().enumerate() {
+                        if n.eq_ignore_ascii_case("argumentcollection") {
+                            if let Some(v) = named_values.get_mut(i) {
+                                java_collections::arrayify_lists(v, 0);
+                            }
+                        }
+                    }
 
                     if let Some(func_ref) = stack.pop() {
                         // The parenthesized `cfinvoke(...)` CALL form (Lucee
@@ -16789,6 +16789,15 @@ impl CfmlVirtualMachine {
                     let mut extra_args: Vec<CfmlValue> =
                         (0..*arg_count).filter_map(|_| stack.pop()).collect();
                     extra_args.reverse();
+                    if let Some(names) = method_arg_names {
+                        for (i, n) in names.iter().enumerate() {
+                            if n.eq_ignore_ascii_case("argumentcollection") {
+                                if let Some(v) = extra_args.get_mut(i) {
+                                    java_collections::arrayify_lists(v, 0);
+                                }
+                            }
+                        }
+                    }
                     // Pop the object (receiver)
                     let object = stack.pop().unwrap_or(CfmlValue::Null);
 
@@ -19853,15 +19862,6 @@ impl CfmlVirtualMachine {
                     return Err(e);
                 }
             }
-            // A java.util collection (ArrayList, HashSet, ...) passed to a BIF:
-            // Lucee reads it as an array in the array BIFs and mutates a List in
-            // place. Handled/rewritten here, before any BIF route is chosen.
-            if java_collections::has_coll_arg(&args) {
-                let bif = func.name.to_ascii_lowercase();
-                if let Some(r) = java_collections::bif_seam(self, &bif, &mut args, parent_locals) {
-                    return r;
-                }
-            }
             // Fast path: if the function carries a stored global_id, dispatch
             // directly (skips all builtin matching for user-defined functions).
             // Resolution is an O(1) registry index — no hashing — and independent
@@ -19872,6 +19872,22 @@ impl CfmlVirtualMachine {
                     if let Some(user_func) = self.resolve_fn(*idx) {
                         return self.call_resolved_user_function(func, user_func, args, parent_locals);
                     }
+                }
+            }
+
+            // A java.util collection (ArrayList, HashSet, ...) passed to a BIF:
+            // Lucee reads it as an array in the array BIFs and mutates a List in
+            // place. Handled/rewritten here, before any BIF route is chosen — and
+            // AFTER the user-function resolution above, so that a component method
+            // that happens to be called `isEmpty` or `arrayLen` receives the
+            // collection instead of having the built-in answer for it (reachable
+            // when `security.disallowedFunctions` sends every call this way).
+            if java_collections::has_coll_arg(&args)
+                || java_collections::query_rows_hold_list(&func.name, &args)
+            {
+                let name_lower = func.name.to_ascii_lowercase();
+                if let Some(r) = self.dispatch_javacoll(&name_lower, &mut args, parent_locals) {
+                    return r;
                 }
             }
 
@@ -24021,6 +24037,42 @@ impl CfmlVirtualMachine {
                     let comp_val = args.get(0).cloned().unwrap_or(CfmlValue::Null);
                     let method_name = args.get(1).map(|v| v.as_string()).unwrap_or_default();
                     let invoke_args = args.get(2).cloned().unwrap_or(CfmlValue::Null);
+
+                    // invoke(aJavaCollection, "method", [args]): the method runs on
+                    // the collection, the arguments positional (Lucee rejects a
+                    // struct of named arguments for a Java method).
+                    if java_collections::handles(&comp_val) && !method_name.is_empty() {
+                        let mut values = match invoke_args {
+                            // No argument array at all is an error on Lucee, even for
+                            // a method that takes none.
+                            CfmlValue::Null => {
+                                return Err(CfmlError::runtime(
+                                    "No matching Method/Function for call with named arguments found"
+                                        .into(),
+                                ));
+                            }
+                            CfmlValue::Struct(_) => {
+                                return Err(CfmlError::runtime(
+                                    "No matching Method/Function for call with named arguments found"
+                                        .into(),
+                                ));
+                            }
+                            mut other => {
+                                java_collections::arrayify_lists(&mut other, 0);
+                                match other {
+                                    CfmlValue::Array(items) => items.snapshot(),
+                                    single => vec![single],
+                                }
+                            }
+                        };
+                        return self.call_member_function(
+                            &comp_val,
+                            &method_name,
+                            &mut values,
+                            None,
+                            parent_locals,
+                        );
+                    }
 
                     // Phase C.3 — Slice 3: flyweight instance receiver.
                     #[cfg(feature = "component-instance")]
@@ -34992,7 +35044,15 @@ impl CfmlVirtualMachine {
             if let Some((_, builtin)) = self.builtin_lookup_ci(name, name_lower) {
                 #[cfg(feature = "bif-census")]
                 cfml_common::perf_counters::bif_census::record(&name_lower, &args);
-                let result = builtin(args)?;
+                // A java.util collection among the arguments (`arr.merge(list)`,
+                // `arr.contains(list)`) goes through the same rewrite the
+                // standalone call gets; the table pointer would skip it.
+                let result = if java_collections::has_coll_arg(&args) {
+                    let callee = Self::builtin_fn_value(name);
+                    self.call_function(&callee, args, caller_locals)?
+                } else {
+                    builtin(args)?
+                };
                 // GH #430: the MEMBER form of a mutating array BIF returns the
                 // array (Lucee makes it chainable — `a.append(3).append(4)`),
                 // while the STANDALONE form returns a status value (`true`, or

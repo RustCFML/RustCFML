@@ -2173,6 +2173,28 @@ pub trait CfmlNative: Send + Sync + fmt::Debug {
     /// keep `self`'s own locks while calling `copy`.
     fn duplicate_fill(&self, _shell: &CfmlValue, _copy: &mut dyn FnMut(&CfmlValue) -> CfmlValue) {}
 
+    /// Does this native read as a sequence (a `java.util` List or Set)? Cheap:
+    /// engine code asks it where it only needs the yes/no (a type check) before
+    /// paying for [`sequence_items`](Self::sequence_items).
+    fn is_sequence(&self) -> bool {
+        false
+    }
+
+    /// For a sequence: does it count as a CFML ARRAY? A List does (`isArray`
+    /// is true) and a Set does not, as on Lucee. Only read when
+    /// [`is_sequence`](Self::is_sequence) is true.
+    fn sequence_is_array(&self) -> bool {
+        false
+    }
+
+    /// The elements of a sequence, in iteration order. Lets code that cannot
+    /// depend on the VM (the JSON writer, query-parameter expansion, the type
+    /// checker) read a collection as the array Lucee reads it as. `None` (the
+    /// default) for every native that is not a collection.
+    fn sequence_items(&self) -> Option<Vec<CfmlValue>> {
+        None
+    }
+
     /// Optional property read. Used when a CFC declares
     /// `extends="rust:Name"` and host code reads `this.X` (or `inst.X`)
     /// for a key the CFC struct doesn't define. Default returns `None` —
@@ -4887,6 +4909,38 @@ mod component_backing_render {
     }
 }
 
+/// The elements of `value` when it is a native collection that counts as a
+/// CFML array (a `java.util.List`); `None` for everything else, a Set included.
+pub fn native_array_items(value: &CfmlValue) -> Option<Vec<CfmlValue>> {
+    let CfmlValue::NativeObject(o) = value else { return None };
+    let g = o.read().ok()?;
+    if g.is_sequence() && g.sequence_is_array() {
+        g.sequence_items()
+    } else {
+        None
+    }
+}
+
+/// The elements of `value` when it is any native collection (List or Set), in
+/// iteration order; `None` otherwise.
+pub fn native_sequence_items(value: &CfmlValue) -> Option<Vec<CfmlValue>> {
+    let CfmlValue::NativeObject(o) = value else { return None };
+    let g = o.read().ok()?;
+    if g.is_sequence() {
+        g.sequence_items()
+    } else {
+        None
+    }
+}
+
+/// Is `value` a native collection (List or Set)?
+pub fn is_native_sequence(value: &CfmlValue) -> bool {
+    match value {
+        CfmlValue::NativeObject(o) => o.read().map(|g| g.is_sequence()).unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// Expand a `cfqueryparam list="true"` value into one bind value per element.
 ///
 /// Lucee accepts an **array** here as readily as a delimited string —
@@ -4903,6 +4957,12 @@ mod component_backing_render {
 /// leading/trailing empties must not become `""` binds (PostgreSQL rejects
 /// `""` as `int4`). A wholly empty value still binds one `""`, as Lucee does.
 pub fn expand_list_param(value: &CfmlValue, separator: &str) -> Vec<CfmlValue> {
+    // A `java.util.List` binds one parameter per element, like an array. A Set
+    // does not: Lucee turns it into its string form, so it falls to the text
+    // branch below.
+    if let Some(items) = native_array_items(value) {
+        return items;
+    }
     match value {
         CfmlValue::Array(a) => a.snapshot(),
         other => {
