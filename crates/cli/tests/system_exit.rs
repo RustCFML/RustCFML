@@ -209,3 +209,42 @@ fn serve_refuses_system_exit_and_keeps_serving() {
     assert!(second.contains("refused:"), "{second}");
     assert!(alive, "server stopped");
 }
+
+#[test]
+fn exit_from_a_custom_tag_end_phase_keeps_the_pages_earlier_output() {
+    // The end phase writes into a fresh buffer and sets the page's output aside; System.exit must
+    // still find that output (both the body form and the self-closing form).
+    let tag = format!("<cfscript>if (thistag.executionMode eq \"end\") {{ writeOutput(\"[end]\"); {EXIT}(9); }}</cfscript>");
+    for (label, page) in [
+        ("body", "<cfscript>writeOutput(\"before\");</cfscript><cf_t>inner</cf_t><cfscript>writeOutput(\"after\");</cfscript>"),
+        ("selfclosing", "<cfscript>writeOutput(\"before\");</cfscript><cf_t /><cfscript>writeOutput(\"after\");</cfscript>"),
+    ] {
+        let o = run_script(
+            &format!("tagend-{label}"),
+            &[("t.cfm", tag.clone()), ("a.cfm", page.to_string())],
+            "a.cfm",
+        );
+        assert_eq!(o.status.code(), Some(9), "{label}: {o:?}");
+        // The end phase's own text is the innermost buffer and is dropped, as an open capture's is.
+        assert_eq!(stdout(&o), "before", "{label}");
+    }
+}
+
+#[test]
+fn exit_after_an_exception_left_an_output_capture_open_still_prints_the_handlers_message() {
+    // An exception unwinds out of an open capture (cfsilent / savecontent / an output=false function)
+    // and reaches onError, which writes a message and exits. The message must come out.
+    for (label, body) in [
+        ("silent", "<cfsilent><cfthrow message=\"boom\"></cfsilent>"),
+        ("savecontent", "<cfsavecontent variable=\"v\"><cfthrow message=\"boom\"></cfsavecontent>"),
+        ("function", "<cfscript>function f() output=\"false\" { throw \"boom\"; } f();</cfscript>"),
+    ] {
+        let app = format!(
+            "component {{ function onError(e) {{ writeOutput(\"handler:\" & e.message); {EXIT}(6); }} }}"
+        );
+        let page = format!("<cfscript>writeOutput(\"root\");</cfscript>{body}");
+        let o = run_script(&format!("capture-{label}"), &[("Application.cfc", app), ("a.cfm", page)], "a.cfm");
+        assert_eq!(o.status.code(), Some(6), "{label}: {o:?}");
+        assert_eq!(stdout(&o), "roothandler:boom", "{label}");
+    }
+}

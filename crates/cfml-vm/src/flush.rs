@@ -70,12 +70,27 @@ impl CfmlVirtualMachine {
     /// The buffer a flush drains: the **base** of the capture stack, never the
     /// innermost one. Mirrors Lucee's `getRootOut()`; see the module docs for
     /// why BoxLang differs.
-    fn root_output_buffer(&mut self) -> &mut String {
-        if self.saved_output_buffers.is_empty() {
-            &mut self.output_buffer
-        } else {
-            &mut self.saved_output_buffers[0]
+    pub(crate) fn root_output_buffer(&mut self) -> &mut String {
+        // A capture that was already open when the first end phase started holds the root. Otherwise
+        // the root is what that phase parked (the buffer being written is then the phase's own).
+        let first_park_depth = self.parked_outer_output.first().map(|(depth, _)| *depth);
+        match first_park_depth {
+            Some(0) => &mut self.parked_outer_output[0].1,
+            _ if !self.saved_output_buffers.is_empty() => &mut self.saved_output_buffers[0],
+            _ => &mut self.output_buffer,
         }
+    }
+
+    /// A custom tag's END phase writes into a fresh buffer; set the page's output aside until it ends.
+    pub(crate) fn park_outer_output(&mut self) {
+        let outer = std::mem::take(&mut self.output_buffer);
+        let depth = self.saved_output_buffers.len();
+        self.parked_outer_output.push((depth, outer));
+    }
+
+    /// The output set aside by the matching [`park_outer_output`](Self::park_outer_output).
+    pub(crate) fn unpark_outer_output(&mut self) -> String {
+        self.parked_outer_output.pop().map(|(_, s)| s).unwrap_or_default()
     }
 
     /// Snapshot the response metadata that has to precede the first body byte.
