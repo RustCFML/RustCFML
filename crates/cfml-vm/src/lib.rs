@@ -8358,9 +8358,24 @@ impl CfmlVirtualMachine {
             args.push(stack.pop().unwrap_or(CfmlValue::Null));
         }
         args.reverse();
-        // No java.util collection check here: every builtin that reads or changes
-        // one is declared in `VM_INTERCEPTED` (see `intercepts_javacoll`), so
-        // codegen never binds it to this op.
+        // A java.util collection argument is rewritten by the seam in
+        // `call_function_slow` (Lucee reads it as an array in the array BIFs).
+        // The names that reach this op and the seam can claim are the
+        // `COLLECTION_SEAM_BOUND` set; this pre-check (a cheap scan of the args)
+        // sends such a call down the generic path. `queryNew` also needs the
+        // rows-of-lists check.
+        if java_collections::has_coll_arg(&args)
+            || java_collections::query_rows_hold_list(name.as_str(), &args)
+        {
+            let callee = self
+                .globals
+                .get(name.as_str())
+                .cloned()
+                .unwrap_or_else(|| Self::builtin_fn_value(name.as_str()));
+            let out = self.call_function(&callee, args, &ValueMap::default())?;
+            stack.push(out);
+            return Ok(());
+        }
         // Sandbox / disallowedFunctions: take the generic path, which applies
         // both (and serves sandboxed reads from the virtual filesystem).
         // Codegen binds a call at compile time without knowing either policy,

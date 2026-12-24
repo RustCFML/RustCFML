@@ -4672,9 +4672,12 @@ Tests: `tests/oop/test_static_block_throws.cfm` (also green on Lucee 7.1.2.191),
   `queryExecute` parameters, `argumentCollection=aList`, `invoke(aList, "m", [...])`,
   `array` argument / return / `cfparam` types, `serializeJSON` at any depth and
   list query parameters. A `Set` is *not* spread by `argumentCollection`, bound as
-  a list parameter or accepted by `queryNew` (Lucee does not either). Because those
-  names are declared VM-intercepted, `len`, `isArray`, `isEmpty` and the `array*`
-  BIFs are no longer compile-time bound: each call takes the generic dispatch.
+  a list parameter or accepted by `queryNew` (Lucee does not either). Those
+  names are declared VM-intercepted, but the hot ones (`len`, `isArray`, `isEmpty`,
+  `arrayLen`, `arrayAppend` and the rest of `COLLECTION_SEAM_BOUND` in
+  `builtins_meta.rs`) stay compile-time bound: `op_call_builtin` scans the arguments
+  and sends only a call that carries a collection down the generic dispatch. (Dropping
+  the binding cost ~2x per call, measured.)
   `f(aList...)` spread does not parse here or on Lucee.
 - **`Collections.unmodifiableList/Set(aCollectionShim)`** is a live read-only
   view; of a plain CFML array it is still that array (a CFML array has no
