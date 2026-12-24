@@ -418,6 +418,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_cache_functions.cfm" />
 <cf_runtest file="stdlib/test_cache_properties.cfm" rustcfmlOnly="true" />
 <cf_runtest file="stdlib/test_higher_order_functions.cfm" />
+<cf_runtest file="stdlib/test_comparator_sorts.cfm" />
 <cf_runtest file="stdlib/test_bitmask_functions.cfm" />
 <!--- Out-of-range arguments that used to panic, abort or hang the engine now --->
 <!--- throw (or take Lucee's defined result). RustCFML-only assertions (growth --->
