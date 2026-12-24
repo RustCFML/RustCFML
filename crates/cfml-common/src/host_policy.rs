@@ -30,9 +30,23 @@ use crate::vm::{CfmlError, CfmlErrorType};
 static SANDBOX: AtomicBool = AtomicBool::new(false);
 static HOST_READS_CONFINED: AtomicBool = AtomicBool::new(false);
 static CLI_SCRIPT: AtomicBool = AtomicBool::new(false);
+static EXIT_FINALIZER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// Mark this process as a one-shot CLI script run (`rustcfml file.cfs`, `-c`), as opposed to
-/// `--serve`. Only then may `System.exit(code)` end the process.
+/// Register what the host must finish before the process ends abruptly (`System.exit`): the CLI
+/// flushes its buffered logs, removes upload temp files, and so on. The first registration wins.
+pub fn set_exit_finalizer(f: fn()) {
+    let _ = EXIT_FINALIZER.set(f);
+}
+
+/// Run the host's exit finalizer, if one was registered.
+pub fn run_exit_finalizer() {
+    if let Some(f) = EXIT_FINALIZER.get() {
+        f();
+    }
+}
+
+/// Mark this process as a one-shot CLI script run (`rustcfml file.cfs`, `-c`, a bundled CLI app,
+/// `--repl`), as opposed to `--serve` or an MCP stdio server. Only then may `System.exit(code)` end the process.
 pub fn enter_cli_script_mode() {
     CLI_SCRIPT.store(true, Ordering::Release);
 }

@@ -206,6 +206,7 @@ fn serve_refuses_system_exit_and_keeps_serving() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&root);
     assert!(first.contains("refused:") && !first.contains("EXITED"), "{first}");
+    assert!(!first.contains("--serve"), "the refusal must not name only --serve: {first}");
     assert!(second.contains("refused:"), "{second}");
     assert!(alive, "server stopped");
 }
@@ -247,4 +248,41 @@ fn exit_after_an_exception_left_an_output_capture_open_still_prints_the_handlers
         assert_eq!(o.status.code(), Some(6), "{label}: {o:?}");
         assert_eq!(stdout(&o), "roothandler:boom", "{label}");
     }
+}
+
+#[test]
+fn exit_flushes_buffered_log_lines() {
+    // logging.flushEachLine=false batches lines until the run ends; System.exit must still write them.
+    let dir = scratch("log");
+    std::fs::write(dir.join(".cfconfig.json"), r#"{"logging":{"flushEachLine":false,"logsDirectory":"logs"}}"#).unwrap();
+    std::fs::write(
+        dir.join("a.cfm"),
+        format!("<cfscript>writeLog(text=\"before-exit-line\", file=\"exitlog\");{EXIT}(5);</cfscript>"),
+    )
+    .unwrap();
+    let o = Command::new(exe()).arg(dir.join("a.cfm")).current_dir(&dir).output().expect("run");
+    let logged = std::fs::read_to_string(dir.join("logs").join("exitlog.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status.code(), Some(5), "{o:?}");
+    assert!(logged.contains("before-exit-line"), "log lost on exit: {logged:?}");
+}
+
+#[test]
+fn repl_allows_system_exit() {
+    let mut child = Command::new(exe())
+        .arg("--repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --repl");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("writeOutput(\"hi\");\n{EXIT}(13);\nwriteOutput(\"NOT-REACHED\");\n").as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(13), "{o:?}");
+    assert!(!stdout(&o).contains("NOT-REACHED"), "{o:?}");
 }

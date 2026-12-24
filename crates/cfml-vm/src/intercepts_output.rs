@@ -224,7 +224,7 @@ impl CfmlVirtualMachine {
     pub(crate) fn java_system_exit(&mut self, args: Vec<CfmlValue>) -> CfmlResult {
         if !cfml_common::host_policy::is_cli_script_mode() {
             return Err(CfmlError::new(
-                "System.exit is only available when running a script from the CLI, not under --serve".to_string(),
+                "System.exit is only available in a one-shot CLI run (a script file, -c, a bundled CLI app or --repl), not in a server or an MCP stdio process".to_string(),
                 CfmlErrorType::Custom("security".to_string()),
             ));
         }
@@ -239,6 +239,8 @@ impl CfmlVirtualMachine {
             let _ = out.write_all(root.as_bytes());
             let _ = out.flush();
         }
+        // What the normal end of a CLI run finishes (buffered logs, upload temp files): the host's job.
+        cfml_common::host_policy::run_exit_finalizer();
         // Keep the low 8 bits, as a POSIX exit status does, so every platform reports the same value.
         std::process::exit((code & 0xff) as i32)
     }
