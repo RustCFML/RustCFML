@@ -787,6 +787,7 @@ include "harness.cfm";
 <cf_runtest file="tags/test_cfheader_validation.cfm" rustcfmlOnly="true" why="Lucee hands statusCode/header values straight to the servlet container and does not throw at the tag for statusCode=1000 or a CR/LF value" />
 <cf_runtest file="tags/test_tags_cfhttp_interpolation.cfm" />
 <cf_runtest file="tags/test_cfhttp_attribute_collection.cfm" />
+<cf_runtest file="stdlib/test_fileread_url.cfm" />
 <cf_runtest file="tags/test_tags_cfhttp_name_file.cfm" />
 <cf_runtest file="tags/test_tags_cfdump_output_abort.cfm" />
 <cf_runtest file="tags/test_tags_cffile_nameconflict.cfm" />

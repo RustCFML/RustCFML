@@ -356,6 +356,7 @@ In sandbox mode:
 - **All writes are blocked** — `fileWrite()`, `fileAppend()`, `fileDelete()`, `directoryCreate()`, and other write operations throw *"filesystem writes are disabled in sandbox mode"*. This covers every route to the host, not only the `file*` functions: `cfhttp file=`, `writeDump(output=path)`, `spreadsheetWrite`/`spreadsheetWriteToCsv`, `imageWrite`, `cfzip`, uploads, and the Java shims (`java.io.File` mutators, `java.nio.file.Files`, `java.io.FileOutputStream`, the `FileWriter` family).
 - **No processes** — `cfexecute`, `java.lang.ProcessBuilder` and the stdio transport of `mcpConnect()` throw *"process execution is disabled in sandbox mode"*.
 - **Reads that bypass the virtual filesystem are refused** — functions that open a path directly (`imageRead`, `spreadsheetRead`, `java.io.FileInputStream`, …) cannot read host files. Bundled images and spreadsheets should be read with `fileReadBinary()` and passed in as binary.
+- **The network is not confined** — `cfhttp` works, and so do `fileRead()` and `fileReadBinary()` on an `http://` or `https://` URL, which fetch it. The sandbox restricts the host filesystem and processes, not outbound requests.
 
 The sandbox is decided before any CFML runs, from `--sandbox` or from `"security": { "sandbox": true }` in the binary's configuration, and cannot be turned off from application code.
 

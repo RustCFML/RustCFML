@@ -9703,6 +9703,62 @@ fn with_optional_newline(args: &[CfmlValue], data_index: usize, flag_index: usiz
     }
 }
 
+/// Is `path` an `http://` or `https://` URL? `fileRead`, `fileReadBinary` and
+/// `<cffile action="read|readBinary">` fetch such a path instead of opening a
+/// file, as Lucee and BoxLang do. The scheme is matched in full and ignoring
+/// case, so a relative file such as `httpd.conf` still reads as a file.
+///
+/// Code that passes user input to these functions must check the scheme as well
+/// as traversal: a URL makes the server send a request. The sandbox does not
+/// stop this (it confines the host filesystem and processes, and `cfhttp` is
+/// open in it too); the fetch never touches the filesystem path logic.
+fn is_http_url(path: &str) -> bool {
+    let b = path.as_bytes();
+    let has = |prefix: &str| b.len() > prefix.len() && b[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
+    has("http://") || has("https://")
+}
+
+/// Why a URL read failed: the server answered with an error status, or no
+/// answer came (bad host, refused, timeout, body too large).
+#[cfg_attr(not(feature = "http"), allow(dead_code))]
+enum UrlReadError {
+    Status(u16),
+    Transport(String),
+}
+
+/// GET `url` and return the body bytes. Redirects are followed; the body is
+/// capped as cfhttp's is.
+#[cfg(feature = "http")]
+fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, UrlReadError> {
+    let resp = match HTTP_AGENT.get(url).timeout(std::time::Duration::from_secs(60)).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => return Err(UrlReadError::Status(code)),
+        Err(e) => return Err(UrlReadError::Transport(e.to_string())),
+    };
+    let mut reader = std::io::Read::take(resp.into_reader(), CFHTTP_MAX_RESPONSE_BYTES + 1);
+    let mut body = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut body)
+        .map_err(|e| UrlReadError::Transport(e.to_string()))?;
+    if body.len() as u64 > CFHTTP_MAX_RESPONSE_BYTES {
+        return Err(UrlReadError::Transport(format!(
+            "the response is larger than {} bytes",
+            CFHTTP_MAX_RESPONSE_BYTES
+        )));
+    }
+    Ok(body)
+}
+
+#[cfg(not(feature = "http"))]
+fn fetch_url_bytes(_url: &str) -> Result<Vec<u8>, UrlReadError> {
+    Err(UrlReadError::Transport("this build has no HTTP support".to_string()))
+}
+
+/// Lucee's refusal for a write to a URL (`fileAppend` gives it as is,
+/// `fileWrite` wraps it in "Failed to write to file").
+fn url_write_refused(path: &str) -> String {
+    format!("this is a read-only resource, can't write to it [{}]", path)
+}
+
 fn fn_file_read(args: Vec<CfmlValue>) -> CfmlResult {
     // `fileRead( handle [, charsOrBytes] )` reads from an open handle.
     if crate::file_handles::handle_id(args.first()).is_some() {
@@ -9713,6 +9769,16 @@ fn fn_file_read(args: Vec<CfmlValue>) -> CfmlResult {
     // charset)` / `<cffile action="read" charset=…>`). It used to be ignored, so
     // a UTF-16 file came back as mojibake.
     let cs = charset_arg(&args, 1, "read", &path)?;
+    if is_http_url(&path) {
+        // Lucee 7.1 (probed): a 404 or an unknown host is the same expression
+        // error as a missing file.
+        return match fetch_url_bytes(&path) {
+            Ok(bytes) => Ok(CfmlValue::string(cfml_common::charset::decode_vec(bytes, cs))),
+            Err(UrlReadError::Status(_)) | Err(UrlReadError::Transport(_)) => Err(
+                CfmlError::expression(format!("file or directory [{}] does not exist", path)),
+            ),
+        };
+    }
     // Regular files only: `fileRead("/dev/zero")` read until the process died.
     match cfml_common::vfs::read_regular_file(&path) {
         Ok(bytes) => Ok(CfmlValue::string(cfml_common::charset::decode_vec(bytes, cs))),
@@ -9734,6 +9800,12 @@ fn fn_file_write(args: Vec<CfmlValue>) -> CfmlResult {
         return crate::file_handles::write("fileWrite", args, false);
     }
     let path = get_str(&args, 0);
+    if is_http_url(&path) {
+        return Err(CfmlError::new(
+            format!("Failed to write to file [{}], caused by [{}]", path, url_write_refused(&path)),
+            cfml_common::vm::CfmlErrorType::Application,
+        ));
+    }
     // Binary data must be written as raw bytes; only stringify simple values.
     // Otherwise a CfmlValue::Binary would serialize to the placeholder
     // "<Binary>" (as_string), corrupting every file written from a binary
@@ -9759,6 +9831,9 @@ fn fn_file_append(args: Vec<CfmlValue>) -> CfmlResult {
         return Err(CfmlError::runtime("fileAppend requires path and data".to_string()));
     }
     let path = get_str(&args, 0);
+    if is_http_url(&path) {
+        return Err(CfmlError::runtime(url_write_refused(&path)));
+    }
     // Optional third argument: the charset. Lucee appends the full encoding,
     // BOM included — it does not suppress a second BOM (probed on 7.0.4), and
     // neither does this.
@@ -21449,6 +21524,20 @@ fn fn_file_read_binary(args: Vec<CfmlValue>) -> CfmlResult {
         return crate::file_handles::read_binary(args);
     }
     let path = get_str(&args, 0);
+    if is_http_url(&path) {
+        // Lucee 7.1 (probed): "HTTP request [url] returned [404]".
+        return match fetch_url_bytes(&path) {
+            Ok(bytes) => Ok(CfmlValue::binary(bytes)),
+            Err(UrlReadError::Status(code)) => Err(CfmlError::runtime(format!(
+                "HTTP request [{}] returned [{}]",
+                path, code
+            ))),
+            Err(UrlReadError::Transport(e)) => Err(CfmlError::runtime(format!(
+                "fileReadBinary(): could not read [{}]: {}",
+                path, e
+            ))),
+        };
+    }
     // Regular files only: `fileReadBinary("/dev/zero")` read until the process died.
     match cfml_common::vfs::read_regular_file(&path) {
         Ok(bytes) => Ok(CfmlValue::binary(bytes)),
@@ -24670,5 +24759,27 @@ mod proc_outputs_tests {
         assert_eq!(proc_call_name("{call dbo.p(?)}").as_deref(), Some("dbo.p"));
         assert_eq!(proc_call_name("  CALL p").as_deref(), Some("p"));
         assert_eq!(proc_call_name("SELECT 1"), None);
+    }
+}
+
+#[cfg(test)]
+mod url_path_tests {
+    use super::*;
+
+    /// Only a full `http://` or `https://` scheme makes a file path a URL: a
+    /// relative file whose name starts with "http" must still read as a file.
+    #[test]
+    fn only_a_full_http_scheme_is_a_url() {
+        assert!(is_http_url("http://example.com/x"));
+        assert!(is_http_url("https://example.com/x"));
+        assert!(is_http_url("HTTPS://example.com/x"));
+        assert!(is_http_url("Http://example.com"));
+        assert!(!is_http_url("httpd.conf"));
+        assert!(!is_http_url("http_notes.txt"));
+        assert!(!is_http_url("https.txt"));
+        assert!(!is_http_url("http://"));
+        assert!(!is_http_url("ftp://example.com/x"));
+        assert!(!is_http_url("/var/www/http://x"));
+        assert!(!is_http_url(""));
     }
 }
