@@ -221,6 +221,37 @@ impl CfmlVirtualMachine {
     /// is discarded, as that text was never going to reach the response. In a `cfthread` run on a child
     /// VM the parent VM's unflushed root output is not reachable from here and is lost, as is the
     /// thread's own captured body output.
+    /// The `int` status Lucee 7.1.2 would pass to `System.exit(int)`, measured on a real server:
+    /// a boolean is 1/0, a number (or a numeric string, surrounding blanks allowed) is truncated
+    /// toward zero, and anything else has no `exit(...)` overload to call, which is an error
+    /// ("No matching method for java.lang.System.exit(string) found"), as is a call with no
+    /// argument. A null raises `IllegalArgumentException`. The status is then masked to its low 8
+    /// bits by the caller.
+    fn system_exit_status(arg: Option<&CfmlValue>) -> Result<i32, CfmlError> {
+        let no_match = |ty: &str| {
+            CfmlError::new(
+                format!("No matching method for java.lang.System.exit({ty}) found"),
+                CfmlErrorType::Expression,
+            )
+        };
+        match arg {
+            None => Err(no_match("")),
+            Some(CfmlValue::Bool(b)) => Ok(*b as i32),
+            // `as i32` saturates, as a Java double-to-int cast does.
+            Some(CfmlValue::Int(i)) => Ok((*i).clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+            Some(CfmlValue::Double(d)) => Ok(*d as i32),
+            Some(CfmlValue::String(s)) => match s.trim().parse::<f64>() {
+                Ok(d) if d.is_finite() => Ok(d as i32),
+                _ => Err(no_match("string")),
+            },
+            Some(CfmlValue::Null) => Err(CfmlError::new(
+                "java.lang.IllegalArgumentException".to_string(),
+                CfmlErrorType::Custom("java.lang.IllegalArgumentException".to_string()),
+            )),
+            Some(other) => Err(no_match(&other.type_name().to_lowercase())),
+        }
+    }
+
     pub(crate) fn java_system_exit(&mut self, args: Vec<CfmlValue>) -> CfmlResult {
         if !cfml_common::host_policy::is_cli_script_mode() {
             return Err(CfmlError::new(
@@ -228,10 +259,7 @@ impl CfmlVirtualMachine {
                 CfmlErrorType::Custom("security".to_string()),
             ));
         }
-        let code = args
-            .first()
-            .map(|a| a.as_string().trim().parse::<f64>().unwrap_or(0.0) as i64)
-            .unwrap_or(0);
+        let code = Self::system_exit_status(args.first())?;
         let root: String = std::mem::take(self.root_output_buffer());
         {
             use std::io::Write;
@@ -242,6 +270,6 @@ impl CfmlVirtualMachine {
         // What the normal end of a CLI run finishes (buffered logs, upload temp files): the host's job.
         cfml_common::host_policy::run_exit_finalizer();
         // Keep the low 8 bits, as a POSIX exit status does, so every platform reports the same value.
-        std::process::exit((code & 0xff) as i32)
+        std::process::exit(code & 0xff)
     }
 }
