@@ -4941,7 +4941,16 @@ pub fn handle_java_collections(
         "emptylist" | "emptyset" => Ok(CfmlValue::array(Vec::new())),
         "emptymap" => Ok(CfmlValue::strukt(ValueMap::default())),
         "unmodifiablelist" | "unmodifiableset" | "synchronizedlist" | "synchronizedset" => {
-            // No true immutability in CFML; behave as identity like Lucee.
+            // A java.util collection from the collection shims gets a real
+            // read-only view of its elements.
+            if method.starts_with("unmodifiable") {
+                if let Some(view) = args.first().and_then(|v| {
+                    crate::java_collections::unmodifiable_view(v, method == "unmodifiableset")
+                }) {
+                    return Ok(view);
+                }
+            }
+            // No true immutability in a CFML array; behave as identity.
             match args.into_iter().next() {
                 Some(v) => Ok(v),
                 None => Ok(CfmlValue::array(Vec::new())),

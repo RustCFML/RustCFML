@@ -862,7 +862,7 @@ pub(crate) fn op_array_append_local(
             // refuses the call outright; leaving the value alone is at least one
             // answer rather than two.
             // A java.util collection: a List grows, a Set is left alone (Lucee).
-            Some(v) if crate::java_collections::append_in_place(v, &value) => return Ok(()),
+            Some(v) if crate::java_collections::append_in_place(v, &value)? => return Ok(()),
             Some(_) => return Ok(()),
             None => {}
         }
@@ -874,7 +874,7 @@ pub(crate) fn op_array_append_local(
         return Ok(());
     }
     if let Some(v @ CfmlValue::NativeObject(_)) = locals.get(name) {
-        if crate::java_collections::append_in_place(v, &value) {
+        if crate::java_collections::append_in_place(v, &value)? {
             return Ok(());
         }
     }
@@ -902,7 +902,7 @@ pub(crate) fn op_array_append_local(
         }
         // GH #430: the name resolves to something that is not a container —
         // leave it alone rather than replacing it (see the slot arm above).
-        Some(v) if crate::java_collections::append_in_place(&v, &value) => return Ok(()),
+        Some(v) if crate::java_collections::append_in_place(&v, &value)? => return Ok(()),
         Some(_) => return Ok(()),
         None => {}
     }

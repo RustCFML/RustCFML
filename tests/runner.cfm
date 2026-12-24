@@ -888,6 +888,7 @@ include "harness.cfm";
 <cf_runtest file="java_shims/test_java_treeset.cfm" />
 <cf_runtest file="java_shims/test_java_collection_interop.cfm" />
 <cf_runtest file="java_shims/test_java_collection_user_methods.cfm" />
+<cf_runtest file="java_shims/test_java_collection_unmodifiable.cfm" />
 <cf_runtest file="java_shims/test_java_collection_scaling.cfm" />
 <cf_runtest file="java_shims/test_java_executor_request_scope.cfm" />
 <cf_runtest file="java_shims/test_java_regex_quote_and_replacement.cfm" />

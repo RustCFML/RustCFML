@@ -4676,3 +4676,6 @@ Tests: `tests/oop/test_static_block_throws.cfm` (also green on Lucee 7.1.2.191),
   names are declared VM-intercepted, `len`, `isArray`, `isEmpty` and the `array*`
   BIFs are no longer compile-time bound: each call takes the generic dispatch.
   `f(aList...)` spread does not parse here or on Lucee.
+- **`Collections.unmodifiableList/Set(aCollectionShim)`** is a live read-only
+  view; of a plain CFML array it is still that array (a CFML array has no
+  read-only form), so `add` on it succeeds where Lucee throws.
