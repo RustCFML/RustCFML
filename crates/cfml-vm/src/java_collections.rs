@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use cfml_common::dynamic::{CfmlNative, CfmlValue, ValueMap};
 use cfml_common::vm::{CfmlError, CfmlErrorType, CfmlResult};
 
-use crate::java_shims::{java_equals, java_hash_code};
+use crate::java_shims::{java_equals, java_hash_code, java_hash_code_checked};
 use crate::CfmlVirtualMachine;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,6 +113,13 @@ impl State {
     /// `Set.add` for the hash sets.
     fn hash_add(&mut self, v: CfmlValue, kind: Kind) -> bool {
         let h = java_hash_code(&v);
+        self.hash_add_with(v, h, kind)
+    }
+
+    /// [`hash_add`](Self::hash_add) with the element's hash already computed (so
+    /// it is computed outside the state lock, and a cyclic element can be
+    /// reported by the caller).
+    fn hash_add_with(&mut self, v: CfmlValue, h: i32, kind: Kind) -> bool {
         if self.find(&v, h).is_some() {
             return false;
         }
@@ -181,17 +188,34 @@ impl CfmlNative for JavaColl {
         false
     }
     fn visit_values(&self, f: &mut dyn FnMut(&CfmlValue)) {
-        for v in self.lock().items.iter() {
+        // Copy out and release the lock BEFORE visiting: the visitor may walk
+        // back into this very collection (one that contains itself), and a
+        // `std` Mutex is not re-entrant.
+        let items = self.lock().items.clone();
+        for v in items.iter() {
             f(v);
         }
     }
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }
-    fn duplicate(&self) -> Option<CfmlValue> {
+    fn duplicate_shell(&self) -> Option<CfmlValue> {
         let mut st = self.lock().clone();
-        st.items = st.items.iter().map(|v| v.deep_copy()).collect();
+        st.items = Vec::new();
+        st.hashes = Vec::new();
         Some(wrap(JavaColl { kind: self.kind, st: Mutex::new(st) }))
+    }
+    fn duplicate_fill(&self, shell: &CfmlValue, copy: &mut dyn FnMut(&CfmlValue) -> CfmlValue) {
+        let (items, hashes) = {
+            let st = self.lock();
+            (st.items.clone(), st.hashes.clone())
+        };
+        let copied: Vec<CfmlValue> = items.iter().map(|v| copy(v)).collect();
+        with_coll(shell, |c| {
+            let mut st = c.lock();
+            st.items = copied;
+            st.hashes = hashes;
+        });
     }
 }
 
@@ -442,9 +466,27 @@ fn tree_add(st: &mut State, v: CfmlValue, cmp: &mut Cmp<'_>) -> Result<bool, Cfm
 
 // ---------------------------------------------------------------- formatting
 
+/// `StackOverflowError`: what the JVM throws when `toString()` walks a graph that
+/// reaches itself through another container (catchable, like on Lucee).
+fn so_error() -> CfmlError {
+    jerr_bare("java.lang.StackOverflowError")
+}
+
+/// Containers entered by the `toString` walk in progress; meeting one again is
+/// a cycle.
+type Path = Vec<usize>;
+
+fn enter(path: &mut Path, ptr: usize) -> Result<(), CfmlError> {
+    if path.contains(&ptr) || !cfml_common::stack_guard::has_headroom(cfml_common::stack_guard::WALK_RED_ZONE) {
+        return Err(so_error());
+    }
+    path.push(ptr);
+    Ok(())
+}
+
 /// `String.valueOf(element)` as `AbstractCollection.toString` prints it.
-fn jstr(v: &CfmlValue, outer: Option<*const ()>) -> String {
-    match v {
+fn jstr(v: &CfmlValue, outer: Option<*const ()>, path: &mut Path) -> Result<String, CfmlError> {
+    Ok(match v {
         CfmlValue::Null => "null".into(),
         CfmlValue::String(s) => s.to_string(),
         CfmlValue::Int(i) => i.to_string(),
@@ -457,39 +499,60 @@ fn jstr(v: &CfmlValue, outer: Option<*const ()>) -> String {
         }
         CfmlValue::Bool(b) => b.to_string(),
         CfmlValue::Array(a) => {
-            let parts: Vec<String> = a.snapshot().iter().map(|e| jstr(e, outer)).collect();
+            enter(path, a.backing_ptr())?;
+            let parts = a
+                .snapshot()
+                .iter()
+                .map(|e| jstr(e, outer, path))
+                .collect::<Result<Vec<String>, CfmlError>>()?;
+            path.pop();
             format!("[{}]", parts.join(", "))
         }
         CfmlValue::Struct(s) => {
-            let parts: Vec<String> = s
+            enter(path, s.backing_ptr())?;
+            let parts = s
                 .snapshot()
                 .iter()
-                .map(|(k, val)| format!("{}={{{}}}", k.to_uppercase(), jstr(val, outer)))
-                .collect();
+                .map(|(k, val)| Ok(format!("{}={{{}}}", k.to_uppercase(), jstr(val, outer, path)?)))
+                .collect::<Result<Vec<String>, CfmlError>>()?;
+            path.pop();
             format!("{{{}}}", parts.join(", "))
         }
         CfmlValue::NativeObject(o) => {
             if outer == Some(Arc::as_ptr(o) as *const ()) {
-                return "(this Collection)".into();
+                return Ok("(this Collection)".into());
             }
             if with_coll(v, |_| ()).is_some() {
-                coll_to_string(v)
+                coll_to_string_in(v, path)?
             } else {
                 v.as_string()
             }
         }
         other => other.as_string(),
-    }
+    })
 }
 
-fn coll_to_string(v: &CfmlValue) -> String {
+fn coll_to_string_in(v: &CfmlValue, path: &mut Path) -> Result<String, CfmlError> {
     let me = match v {
         CfmlValue::NativeObject(o) => Some(Arc::as_ptr(o) as *const ()),
         _ => None,
     };
+    if let Some(p) = me {
+        enter(path, p as usize)?;
+    }
     let items = collection_items(v).unwrap_or_default();
-    let parts: Vec<String> = items.iter().map(|e| jstr(e, me)).collect();
-    format!("[{}]", parts.join(", "))
+    let parts = items
+        .iter()
+        .map(|e| jstr(e, me, path))
+        .collect::<Result<Vec<String>, CfmlError>>()?;
+    if me.is_some() {
+        path.pop();
+    }
+    Ok(format!("[{}]", parts.join(", ")))
+}
+
+fn coll_to_string(v: &CfmlValue) -> Result<String, CfmlError> {
+    coll_to_string_in(v, &mut Vec::new())
 }
 
 /// Case-insensitive CFML truthiness of a callback result (`removeIf`).
@@ -946,7 +1009,7 @@ fn call(
         "init" => return init(vm, object, kind, &args, locals),
         "size" => return Ok(int(st_of(object, |s| s.items.len()))),
         "isempty" => return boolean(st_of(object, |s| s.items.is_empty())),
-        "tostring" if args.is_empty() => return Ok(CfmlValue::string(coll_to_string(object))),
+        "tostring" if args.is_empty() => return Ok(CfmlValue::string(coll_to_string(object)?)),
         "hashcode" if args.is_empty() => {
             let items = items_of(object);
             let h = if is_list {
@@ -1260,8 +1323,8 @@ fn list_call(
             s.mods += 1;
             s.items.pop().unwrap_or(CfmlValue::Null)
         })),
-        "removefirstoccurrence" if linked => list_call(vm, object, kind, "remove", args, locals),
-        "removelastoccurrence" if linked => st_of(object, |s| {
+        "removefirstoccurrence" if linked && args.len() == 1 => list_call(vm, object, kind, "remove", args, locals),
+        "removelastoccurrence" if linked && args.len() == 1 => st_of(object, |s| {
             match s.items.iter().rposition(|e| java_equals(e, &args[0]).unwrap_or(false)) {
                 Some(i) => {
                     s.remove_at(i);
@@ -1316,7 +1379,7 @@ fn list_call(
             }
             Ok(CfmlValue::Null)
         }
-        "sort" => {
+        "sort" if args.len() == 1 => {
             // sort(Comparator): a CFML closure with (a, b) → number.
             let arr = CfmlValue::array(items_of(object));
             call_bif(vm, "arraySort", vec![arr.clone(), args[0].clone()], locals)?;
@@ -1335,7 +1398,7 @@ fn list_call(
             });
             Ok(object.clone())
         }
-        "sublist" => {
+        "sublist" if args.len() == 2 => {
             let (from, to) = (to_index(&args[0])?, to_index(&args[1])?);
             let items = items_of(object);
             if from < 0 {
@@ -1449,7 +1512,8 @@ fn set_call(
                     }
                 }
             } else {
-                boolean(st_of(object, |s| s.hash_add(args[0].clone(), kind)))
+                let h = java_hash_code_checked(&args[0])?;
+                boolean(st_of(object, |s| s.hash_add_with(args[0].clone(), h, kind)))
             }
         }
         "contains" if args.len() == 1 => {

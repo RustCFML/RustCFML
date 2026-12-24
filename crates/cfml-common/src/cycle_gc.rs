@@ -1294,6 +1294,45 @@ fn classify_function(f: &CfmlFunction, in_set: &PtrSet, emit: &mut impl FnMut(us
     classify_body(&f.body, in_set, emit);
 }
 
+thread_local! {
+    /// Natives already descended into by the outermost `classify` call in
+    /// progress on this thread (and how many are nested inside it).
+    static NATIVE_SEEN: std::cell::RefCell<(usize, std::collections::HashSet<usize>)> =
+        std::cell::RefCell::new((0, std::collections::HashSet::new()));
+}
+
+/// RAII scope for one native descent in [`classify`]. The visited set lives for
+/// the outermost native only, so a native reached from two different holders is
+/// still walked once per holder (the over-count the comment on the
+/// `NativeObject` arm accounts for) but never twice within one walk.
+struct NativeDescent;
+
+impl NativeDescent {
+    /// `None` when `ptr` was already entered by this walk.
+    fn enter(ptr: usize) -> Option<NativeDescent> {
+        NATIVE_SEEN.with(|c| {
+            let mut c = c.borrow_mut();
+            if !c.1.insert(ptr) {
+                return None;
+            }
+            c.0 += 1;
+            Some(NativeDescent)
+        })
+    }
+}
+
+impl Drop for NativeDescent {
+    fn drop(&mut self) {
+        NATIVE_SEEN.with(|c| {
+            let mut c = c.borrow_mut();
+            c.0 -= 1;
+            if c.0 == 0 {
+                c.1.clear();
+            }
+        });
+    }
+}
+
 fn classify(v: &CfmlValue, in_set: &PtrSet, emit: &mut impl FnMut(usize)) {
     match v {
         CfmlValue::Struct(s) => {
@@ -1343,6 +1382,11 @@ fn classify(v: &CfmlValue, in_set: &PtrSet, emit: &mut impl FnMut(usize)) {
         // child reachable from any LIVE holder is marked live through this same
         // descent), so it can only under-collect, never over-collect.
         CfmlValue::NativeObject(n) => {
+            // A native may hold itself (a java.util list that contains itself) or
+            // a cycle of natives with no tracked node on it, so the descent needs
+            // its own visited set: `classify` only stops at tracked nodes.
+            let p = Arc::as_ptr(n) as *const () as usize;
+            let Some(_scope) = NativeDescent::enter(p) else { return };
             if let Ok(g) = n.read() {
                 g.visit_values(&mut |v| classify(v, in_set, emit));
             }

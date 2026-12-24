@@ -7740,6 +7740,58 @@ pub fn java_string_hash(s: &str) -> i32 {
 /// because that is the casing Lucee's case-insensitive `Struct` stores them in
 /// — `{a:1}.hashCode()` is 64 (`"A"`=65 ^ 1), not 96 (`"a"`=97 ^ 1).
 pub fn java_hash_code(v: &CfmlValue) -> i32 {
+    // A cyclic value has no JVM hash (it overflows the stack there). Callers that
+    // can report it use `java_hash_code_checked`; this one must not abort the
+    // process, and a hash only has to be consistent, so a cycle hashes as 0.
+    java_hash_code_checked(v).unwrap_or(0)
+}
+
+/// [`java_hash_code`] that fails, catchably, on a value that contains itself
+/// (the JVM's `StackOverflowError`) or nests too deep for the native stack.
+pub fn java_hash_code_checked(v: &CfmlValue) -> Result<i32, CfmlError> {
+    hash_walk(v, &mut Vec::new())
+}
+
+fn hash_overflow() -> CfmlError {
+    CfmlError::new(
+        "java.lang.StackOverflowError".to_string(),
+        CfmlErrorType::Custom("java.lang.StackOverflowError".to_string()),
+    )
+}
+
+fn hash_walk(v: &CfmlValue, path: &mut Vec<usize>) -> Result<i32, CfmlError> {
+    match v {
+        CfmlValue::Array(a) => {
+            let p = a.backing_ptr();
+            if path.contains(&p) || !cfml_common::stack_guard::has_headroom(cfml_common::stack_guard::WALK_RED_ZONE) {
+                return Err(hash_overflow());
+            }
+            path.push(p);
+            let mut h: i32 = 1;
+            for e in a.snapshot().iter() {
+                h = h.wrapping_mul(31).wrapping_add(hash_walk(e, path)?);
+            }
+            path.pop();
+            Ok(h)
+        }
+        CfmlValue::Struct(s) => {
+            let p = s.backing_ptr();
+            if path.contains(&p) || !cfml_common::stack_guard::has_headroom(cfml_common::stack_guard::WALK_RED_ZONE) {
+                return Err(hash_overflow());
+            }
+            path.push(p);
+            let mut h: i32 = 0;
+            for (k, val) in s.snapshot().iter() {
+                h = h.wrapping_add(java_string_hash(&k.to_uppercase()) ^ hash_walk(val, path)?);
+            }
+            path.pop();
+            Ok(h)
+        }
+        scalar => Ok(hash_scalar(scalar)),
+    }
+}
+
+fn hash_scalar(v: &CfmlValue) -> i32 {
     match v {
         CfmlValue::Int(i) => {
             // java.lang.Long.hashCode: (int)(value ^ (value >>> 32))
@@ -7766,20 +7818,6 @@ pub fn java_hash_code(v: &CfmlValue) -> i32 {
             }
         }
         CfmlValue::String(s) => java_string_hash(s),
-        CfmlValue::Array(a) => {
-            let mut h: i32 = 1;
-            for e in a.snapshot().iter() {
-                h = h.wrapping_mul(31).wrapping_add(java_hash_code(e));
-            }
-            h
-        }
-        CfmlValue::Struct(s) => {
-            let mut h: i32 = 0;
-            for (k, val) in s.snapshot().iter() {
-                h = h.wrapping_add(java_string_hash(&k.to_uppercase()) ^ java_hash_code(val));
-            }
-            h
-        }
         CfmlValue::Binary(b) => {
             // java.util.Arrays.hashCode(byte[]) — Java's byte[] is an Object, so
             // `.hashCode()` is really identity; this stable value-based hash is
