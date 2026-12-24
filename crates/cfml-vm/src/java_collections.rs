@@ -305,6 +305,22 @@ pub fn collection_items(v: &CfmlValue) -> Option<Vec<CfmlValue>> {
     with_coll(v, |c| c.lock().ordered(c.kind))
 }
 
+/// [`collection_items`] plus the kind, for a walk that may already hold this
+/// collection's lock further up the stack (equality or hashing reached through
+/// the collection's own `find`): `None` if `v` is not one of these or its lock is
+/// held right now, so the caller falls back to identity instead of deadlocking.
+pub fn collection_items_try(v: &CfmlValue) -> Option<(Kind, Vec<CfmlValue>)> {
+    with_coll(v, |c| {
+        let st = match c.st.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some((c.kind, st.ordered(c.kind)))
+    })
+    .flatten()
+}
+
 /// Which collection `v` is, if it is one.
 pub fn collection_kind(v: &CfmlValue) -> Option<Kind> {
     with_coll(v, |c| c.kind)
@@ -381,6 +397,11 @@ fn java_type(v: &CfmlValue) -> &'static str {
         CfmlValue::Bool(_) => "java.lang.Boolean",
         CfmlValue::Struct(_) => "lucee.runtime.type.StructImpl",
         CfmlValue::Array(_) => "lucee.runtime.type.ArrayImpl",
+        CfmlValue::DateTime(_) => "lucee.runtime.type.dt.DateTimeImpl",
+        CfmlValue::TimeSpan(_) => "lucee.runtime.type.dt.TimeSpanImpl",
+        CfmlValue::Query(_) => "lucee.runtime.type.QueryImpl",
+        #[cfg(feature = "component-instance")]
+        CfmlValue::Instance(_) => "lucee.runtime.ComponentImpl",
         _ => "java.lang.Object",
     }
 }
@@ -388,7 +409,11 @@ fn java_type(v: &CfmlValue) -> &'static str {
 fn comparable(v: &CfmlValue) -> bool {
     matches!(
         v,
-        CfmlValue::String(_) | CfmlValue::Int(_) | CfmlValue::Double(_) | CfmlValue::Bool(_)
+        CfmlValue::String(_)
+            | CfmlValue::Int(_)
+            | CfmlValue::Double(_)
+            | CfmlValue::Bool(_)
+            | CfmlValue::DateTime(_)
     )
 }
 
@@ -416,6 +441,7 @@ fn natural_cmp(a: &CfmlValue, b: &CfmlValue) -> Result<Ordering, CfmlError> {
         (CfmlValue::Int(x), CfmlValue::Int(y)) => x.cmp(y),
         (CfmlValue::Double(x), CfmlValue::Double(y)) => x.total_cmp(y),
         (CfmlValue::Bool(x), CfmlValue::Bool(y)) => x.cmp(y),
+        (CfmlValue::DateTime(x), CfmlValue::DateTime(y)) => x.epoch_millis().cmp(&y.epoch_millis()),
         _ => {
             let (ta, tb) = (java_type(a), java_type(b));
             return Err(jerr(
@@ -904,7 +930,16 @@ pub(crate) fn dispatch(
         return dispatch_iter(vm, object, m, args, locals);
     }
     let kind = kind_of(object)?;
+    // A query column proxy reaches Java as its current-row value.
+    let args = args.into_iter().map(unproxy).collect();
     Some(call(vm, object, kind, m, args, locals))
+}
+
+fn unproxy(v: CfmlValue) -> CfmlValue {
+    match v {
+        CfmlValue::QueryColumn(col, row) => col.get(row).cloned().unwrap_or(CfmlValue::Null),
+        other => other,
+    }
 }
 
 fn st_of<R>(object: &CfmlValue, f: impl FnOnce(&mut State) -> R) -> R {

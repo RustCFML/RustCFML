@@ -883,6 +883,7 @@ include "harness.cfm";
 <cf_runtest file="java_shims/test_java_arraylist.cfm" />
 <cf_runtest file="java_shims/test_java_list_grow_cap.cfm" />
 <cf_runtest file="java_shims/test_java_collection_cycles.cfm" />
+<cf_runtest file="java_shims/test_java_collection_equality.cfm" />
 <cf_runtest file="java_shims/test_java_hashset.cfm" />
 <cf_runtest file="java_shims/test_java_treeset.cfm" />
 <cf_runtest file="java_shims/test_java_executor_request_scope.cfm" />

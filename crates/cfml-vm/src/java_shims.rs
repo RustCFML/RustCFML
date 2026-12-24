@@ -3,6 +3,7 @@
 use cfml_common::dynamic::{CfmlValue, ValueMap};
 use cfml_common::vm::{CfmlError, CfmlErrorType, CfmlResult};
 use chrono::{Datelike, NaiveDateTime, Timelike};
+use std::sync::Arc;
 use crate::shim_util::shim as java_shim_map;
 
 /// Process-global system-properties map, shared by every `java.lang.System`
@@ -7787,6 +7788,30 @@ fn hash_walk(v: &CfmlValue, path: &mut Vec<usize>) -> Result<i32, CfmlError> {
             path.pop();
             Ok(h)
         }
+        CfmlValue::QueryColumn(col, row) => match col.get(*row) {
+            Some(cell) => hash_walk(cell, path),
+            None => Ok(0),
+        },
+        CfmlValue::NativeObject(o) => {
+            let ptr = Arc::as_ptr(o) as *const () as usize;
+            let Some((kind, items)) = crate::java_collections::collection_items_try(v) else {
+                // Not one of ours, or its lock is held by this very walk:
+                // identity, as `Object.hashCode` does.
+                return Ok(ptr as u32 as i32);
+            };
+            if path.contains(&ptr) || !cfml_common::stack_guard::has_headroom(cfml_common::stack_guard::WALK_RED_ZONE) {
+                return Err(hash_overflow());
+            }
+            path.push(ptr);
+            // List.hashCode is the 31-chain, Set.hashCode the sum of the elements'.
+            let mut h: i32 = if kind.is_list() { 1 } else { 0 };
+            for e in items.iter() {
+                let eh = hash_walk(e, path)?;
+                h = if kind.is_list() { h.wrapping_mul(31).wrapping_add(eh) } else { h.wrapping_add(eh) };
+            }
+            path.pop();
+            Ok(h)
+        }
         scalar => Ok(hash_scalar(scalar)),
     }
 }
@@ -7818,6 +7843,15 @@ fn hash_scalar(v: &CfmlValue) -> i32 {
             }
         }
         CfmlValue::String(s) => java_string_hash(s),
+        // java.util.Date.hashCode: (int)(ms ^ (ms >>> 32)).
+        CfmlValue::DateTime(d) => {
+            let u = d.epoch_millis() as u64;
+            (u ^ (u >> 32)) as i32
+        }
+        // Instances and functions are identity objects on the JVM.
+        #[cfg(feature = "component-instance")]
+        CfmlValue::Instance(i) => Arc::as_ptr(i) as *const () as usize as u32 as i32,
+        CfmlValue::Function(f) => Arc::as_ptr(f) as *const () as usize as u32 as i32,
         CfmlValue::Binary(b) => {
             // java.util.Arrays.hashCode(byte[]) — Java's byte[] is an Object, so
             // `.hashCode()` is really identity; this stable value-based hash is
@@ -7911,6 +7945,63 @@ fn java_equals_with(
             true
         }
         (CfmlValue::Null, CfmlValue::Null) => true,
+        // A query column proxy stands for its current-row value (Lucee hands
+        // that value to Java, not the proxy).
+        (CfmlValue::QueryColumn(col, row), other) => match col.get(*row) {
+            Some(cell) => java_equals_with(cell, other, guard)?,
+            None => matches!(other, CfmlValue::Null),
+        },
+        (other, CfmlValue::QueryColumn(col, row)) => match col.get(*row) {
+            Some(cell) => java_equals_with(other, cell, guard)?,
+            None => matches!(other, CfmlValue::Null),
+        },
+        // java.util.Date.equals: the same millisecond.
+        (CfmlValue::DateTime(x), CfmlValue::DateTime(y)) => x.epoch_millis() == y.epoch_millis(),
+        // Components and functions are identity objects. (A timespan has no
+        // equals() on Lucee either, so two of them are two elements.)
+        #[cfg(feature = "component-instance")]
+        (CfmlValue::Instance(x), CfmlValue::Instance(y)) => Arc::ptr_eq(x, y),
+        (CfmlValue::Function(x), CfmlValue::Function(y)) => Arc::ptr_eq(x, y),
+        (CfmlValue::NativeObject(x), CfmlValue::NativeObject(y)) => {
+            if Arc::ptr_eq(x, y) {
+                return Ok(true);
+            }
+            let (Some((ka, ia)), Some((kb, ib))) = (
+                crate::java_collections::collection_items_try(a),
+                crate::java_collections::collection_items_try(b),
+            ) else {
+                return Ok(false);
+            };
+            if ka.is_list() != kb.is_list() || ia.len() != ib.len() {
+                return Ok(false);
+            }
+            if guard.enter(Arc::as_ptr(x) as *const () as usize, Arc::as_ptr(y) as *const () as usize)? {
+                return Ok(true);
+            }
+            if ka.is_list() {
+                for (ex, ey) in ia.iter().zip(ib.iter()) {
+                    if !java_equals_with(ex, ey, guard)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            } else {
+                // Set.equals: same size and every element of one is in the other.
+                for ex in ia.iter() {
+                    let mut found = false;
+                    for ey in ib.iter() {
+                        if java_equals_with(ex, ey, guard)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+        }
         _ => false,
     })
 }
