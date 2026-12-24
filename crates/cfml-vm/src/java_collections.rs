@@ -122,7 +122,7 @@ impl State {
         if kind == Kind::HashSet {
             let thr = (self.cap as f32 * self.load) as usize;
             if self.items.len() > thr {
-                self.cap *= 2;
+                self.cap = (self.cap * 2).min(HASH_MAX_CAPACITY);
             }
         }
         true
@@ -292,8 +292,12 @@ pub fn construct(class_lower: &str) -> Option<CfmlValue> {
     Kind::from_class_lower(class_lower).map(empty)
 }
 
+const HASH_MAX_CAPACITY: usize = 1 << 30;
+
 fn table_size_for(n: usize) -> usize {
-    n.max(1).next_power_of_two()
+    // Java's HashMap.MAXIMUM_CAPACITY: `new HashSet(1L << 62)` is a 2^30 table there
+    // too, and a larger cap overflows the `cap *= 2` growth step.
+    n.clamp(1, HASH_MAX_CAPACITY).next_power_of_two()
 }
 
 // -------------------------------------------------------------------- errors
@@ -1757,14 +1761,30 @@ pub(crate) fn list_get_1based(v: &CfmlValue, n: i64) -> Option<CfmlValue> {
 }
 
 /// `list[n] = value`, 1-based; past the end pads with null holes (Lucee).
-pub(crate) fn list_set_1based(v: &CfmlValue, n: i64, value: CfmlValue) {
+///
+/// Growth is capped at `MAX_GROW_PER_CALL` slots, as for a CFML array: the index
+/// is caller-controlled (`l[url.i] = 1`), and an unchecked `resize` to
+/// `1e15` aborts the process on allocation failure, which no `try` can catch.
+pub(crate) fn list_set_1based(v: &CfmlValue, n: i64, value: CfmlValue) -> Result<(), CfmlError> {
     with_coll(v, |c| {
         let mut s = c.lock();
-        let i = n as usize - 1;
+        let i = usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX);
         if i >= s.items.len() {
+            let grow = (i - s.items.len()).saturating_add(1);
+            if grow > cfml_common::container_size::MAX_GROW_PER_CALL {
+                return Err(CfmlError::expression(format!(
+                    "can not set Element at position [{}]: growing the list by [{}] elements \
+                     exceeds the maximum of [{}] in one write",
+                    n,
+                    grow,
+                    cfml_common::container_size::MAX_GROW_PER_CALL
+                )));
+            }
             s.items.resize(i + 1, CfmlValue::Null);
         }
         s.items[i] = value;
         s.mods += 1;
-    });
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
 }

@@ -233,7 +233,7 @@ pub(crate) fn op_set_index(
             if one_based < 1 {
                 return Err(err_cannot_set_position(one_based));
             }
-            crate::java_collections::list_set_1based(coll, one_based, value);
+            crate::java_collections::list_set_1based(coll, one_based, value)?;
         }
         CfmlValue::Array(arr) => {
             // 1-based position, cast the way Lucee casts it (GH #428).
