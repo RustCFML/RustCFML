@@ -6190,6 +6190,9 @@ fn fn_cfparam_validate(args: Vec<CfmlValue>) -> CfmlResult {
         return Ok(CfmlValue::Null);
     }
     let result = match type_name.as_str() {
+        // A java.util List or Set is accepted as an array (Lucee casts any
+        // Collection), though `isValid("array", aSet)` is false.
+        "array" if cfml_common::dynamic::is_native_sequence(&value) => CfmlValue::Bool(true),
         "range" => {
             // isValid("range", value, min, max)
             let mut a = vec![CfmlValue::string("range"), value.clone()];
@@ -7650,6 +7653,32 @@ fn write_json_value(val: &CfmlValue, out: &mut String, visited: &mut Vec<usize>,
                     out.push_str("]}");
                 }
             })
+        }
+        // A java.util collection is a JSON array, wherever it sits in the value
+        // (a struct member, an array element, a query cell) and not only when it
+        // is the argument itself.
+        CfmlValue::NativeObject(obj) if cfml_common::dynamic::is_native_sequence(val) => {
+            let ptr = Arc::as_ptr(obj) as *const () as usize;
+            if visited.contains(&ptr) {
+                out.push_str("null");
+                return;
+            }
+            if !json_walk_can_descend(out, visited.len()) {
+                return;
+            }
+            let items = cfml_common::dynamic::native_sequence_items(val).unwrap_or_default();
+            visited.push(ptr);
+            out.push('[');
+            let mut first = true;
+            for v in &items {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                write_json_value(v, out, visited, qfmt);
+            }
+            out.push(']');
+            visited.pop();
         }
         CfmlValue::NativeObject(obj) => {
             // Native Rust-backed objects don't have a JSON representation by

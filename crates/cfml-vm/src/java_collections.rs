@@ -236,6 +236,15 @@ impl CfmlNative for JavaColl {
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }
+    fn is_sequence(&self) -> bool {
+        true
+    }
+    fn sequence_is_array(&self) -> bool {
+        self.kind.is_list()
+    }
+    fn sequence_items(&self) -> Option<Vec<CfmlValue>> {
+        Some(self.lock().ordered(self.kind))
+    }
     fn duplicate_shell(&self) -> Option<CfmlValue> {
         let mut st = self.lock().clone();
         st.items = Vec::new();
@@ -965,20 +974,8 @@ const ARRAY_MEMBERS: &[&str] = &[
 
 const MUTATING_MEMBERS: &[&str] = &[
     "append", "clear", "delete", "deleteat", "deletenocase", "insertat", "pop", "prepend",
-    "push", "removeduplicates", "resize", "set", "shift", "sort", "splice", "swap",
-    "unshift",
+    "push", "resize", "set", "shift", "sort", "splice", "swap", "unshift",
 ];
-
-fn member_bif(m: &str) -> String {
-    match m {
-        "len" => "arrayLen".into(),
-        "tolist" => "arrayToList".into(),
-        "isdefined" | "indexexists" => "arrayIsDefined".into(),
-        "push" => "arrayAppend".into(),
-        "unshift" => "arrayPrepend".into(),
-        other => format!("array{}", other),
-    }
-}
 
 fn kind_of(object: &CfmlValue) -> Option<Kind> {
     collection_kind(object)
@@ -1546,23 +1543,25 @@ fn list_call(
 }
 
 /// An array member function (`list.map(fn)`, `list.contains(x)`, …) run as the
-/// array BIF over a snapshot, with the result copied back.
+/// same member on a CFML array holding the list's elements, with a mutation
+/// copied back.
+///
+/// Running the MEMBER (not the standalone BIF) is what makes the result the one
+/// a plain array gives, which is the one Lucee gives a List: `append`, `sort`,
+/// `deleteAt`, … answer the receiver (so `l = l.append(x)` keeps a list),
+/// `push`/`unshift` the new length, `pop`/`shift` the element, `splice` the
+/// removed elements, `each` the receiver, and `removeDuplicates` a new array
+/// without touching the list.
 fn shadow_call(
     vm: &mut CfmlVirtualMachine,
     object: &CfmlValue,
     kind: Kind,
     m: &str,
-    args: Vec<CfmlValue>,
+    mut args: Vec<CfmlValue>,
     locals: &ValueMap,
 ) -> CfmlResult {
-    let bif = member_bif(m);
-    if vm.builtin_lookup_ci(&bif, &bif.to_ascii_lowercase()).is_none() {
-        return Err(not_supported(kind.class(), m));
-    }
-    let arr = CfmlValue::array(items_of(object));
-    let mut full = vec![arr.clone()];
-    full.extend(args);
-    let out = call_bif(vm, &bif, full, locals)?;
+    let arr = CfmlValue::array(ordered_of(object, kind));
+    let out = vm.call_member_function(&arr, m, &mut args, None, locals)?;
     if MUTATING_MEMBERS.contains(&m) {
         if let CfmlValue::Array(a) = &arr {
             st_of(object, |s| {
@@ -1571,7 +1570,12 @@ fn shadow_call(
             });
         }
     }
-    // `clear` answers the collection itself on Lucee.
+    // A member that answers the array it ran on answers the list instead.
+    if let (CfmlValue::Array(got), CfmlValue::Array(mine)) = (&out, &arr) {
+        if got.ptr_eq(mine) {
+            return Ok(object.clone());
+        }
+    }
     Ok(out)
 }
 
@@ -1768,35 +1772,58 @@ pub(crate) fn has_coll_arg(args: &[CfmlValue]) -> bool {
     args.iter().any(is_coll_arg)
 }
 
-/// BIFs that read a collection as an array on Lucee (`arrayLen(set)` works,
-/// `isArray(set)` is false). The argument is replaced by a snapshot array.
-const ARRAY_READERS: &[&str] = &[
-    "arraylen", "arraytolist", "arraymap", "arrayfilter", "arrayeach", "arrayreduce",
-    "arrayreduceright", "arraysome", "arrayevery", "arrayfirst", "arraylast",
-    "arraycontains", "arraycontainsnocase", "arrayfind", "arrayfindnocase", "arrayfindall",
-    "arrayfindallnocase", "arraymin", "arraymax", "arraysum", "arrayavg", "arraymedian",
-    "arrayslice", "arrayreverse", "arrayisdefined", "arraytostruct", "arraymid",
-    "serializejson",
-];
+/// `queryNew(cols, types, [list1, list2])`: the collection is not an argument
+/// itself but one row of the data array, so [`has_coll_arg`] cannot see it.
+pub(crate) fn query_rows_hold_list(name: &str, args: &[CfmlValue]) -> bool {
+    match args.get(2) {
+        Some(CfmlValue::Array(rows)) if args.len() == 3 && name.eq_ignore_ascii_case("querynew") => {
+            rows.snapshot().iter().any(is_list)
+        }
+        _ => false,
+    }
+}
 
-/// BIFs that MUTATE the array they are given. A list (`isArray`) is mutated in
-/// place like Lucee does; a set is "mutated" as a no-op copy (Lucee answers
-/// `true` and leaves the set alone).
-const ARRAY_MUTATORS: &[&str] = &[
-    "arrayappend", "arrayprepend", "arrayinsertat", "arraydeleteat", "arraydelete",
-    "arraydeletenocase", "arrayclear", "arraysort", "arrayset", "arrayresize", "arrayswap",
-    "arraysplice", "arrayremoveduplicates",
-];
+/// A List or Set as a CFML array of its elements; any other value is returned
+/// untouched.
+pub(crate) fn arrayify(v: &mut CfmlValue) {
+    if is_coll_arg(v) {
+        if let Some(items) = collection_items(v) {
+            *v = CfmlValue::array(items);
+        }
+    }
+}
 
-/// The seam in front of every BIF call that carries a collection argument.
-/// `Some(result)` — fully handled here; `None` — carry on with `args` (a reader's
-/// collection arguments have been replaced by array snapshots).
-pub(crate) fn bif_seam(
-    vm: &mut CfmlVirtualMachine,
-    bif: &str,
-    args: &mut Vec<CfmlValue>,
-    locals: &ValueMap,
-) -> Option<CfmlResult> {
+/// A `List` (never a Set) as a CFML array. Where Lucee casts a value to an array
+/// it accepts a List and rejects, or stringifies, a Set.
+///
+/// `depth` is how many array levels below `v` are searched for Lists too: the
+/// rows of `queryNew(cols, types, [list1, list2])`. An array is only rebuilt
+/// when one of its elements was a List, so a plain array stays the same shared
+/// value.
+pub(crate) fn arrayify_lists(v: &mut CfmlValue, depth: usize) {
+    if is_list(v) {
+        if let Some(items) = collection_items(v) {
+            *v = CfmlValue::array(items);
+        }
+    }
+    if depth == 0 {
+        return;
+    }
+    if let CfmlValue::Array(a) = v {
+        let mut items = a.snapshot();
+        if items.iter().any(is_list) {
+            for e in items.iter_mut() {
+                arrayify_lists(e, depth - 1);
+            }
+            *v = CfmlValue::array(items);
+        }
+    }
+}
+
+/// `isArray`, `len`, `isValid`, `isInstanceOf`, `isObject`, `isEmpty` and
+/// `arrayIsEmpty`: how a collection answers a type question. `None` falls
+/// through to the ordinary BIF.
+pub(crate) fn predicate_seam(bif: &str, args: &[CfmlValue]) -> Option<CfmlResult> {
     match bif {
         "isarray" => {
             let k = args.first().and_then(collection_kind)?;
@@ -1849,37 +1876,77 @@ pub(crate) fn bif_seam(
             let n = with_coll(first, |c| c.lock().items.len())?;
             Some(boolean(n == 0))
         }
-        b if ARRAY_MUTATORS.contains(&b) => {
-            let first = args.first()?.clone();
-            let kind = collection_kind(&first)?;
-            let arr = CfmlValue::array(items_of(&first));
-            args[0] = arr.clone();
-            let f = CfmlVirtualMachine::builtin_fn_value(match bif {
-                "arrayappend" => "arrayAppend",
-                _ => bif,
-            });
-            let out = vm.call_function(&f, std::mem::take(args), locals);
-            if kind.is_list() && out.is_ok() {
-                if let CfmlValue::Array(a) = &arr {
-                    st_of(&first, |s| {
-                        s.items = a.snapshot();
-                        s.mods += 1;
-                    });
-                }
-            }
-            Some(out)
-        }
-        b if ARRAY_READERS.contains(&b) => {
-            for a in args.iter_mut() {
-                if is_coll_arg(a) {
-                    if let Some(items) = collection_items(a) {
-                        *a = CfmlValue::array(items);
-                    }
-                }
-            }
-            None
-        }
         _ => None,
+    }
+}
+
+/// The array BIFs that change the array they are given. A List is changed in
+/// place like Lucee does; a Set is "changed" as a no-op copy (Lucee answers as
+/// it would for an array, and leaves the Set alone). `arrayAppend(a, list, true)`
+/// merges a List's elements, whatever `a` is.
+///
+/// `Some(result)` — fully handled; `None` — carry on with `args`.
+pub(crate) fn mutator_seam(
+    vm: &mut CfmlVirtualMachine,
+    bif: &str,
+    args: &mut Vec<CfmlValue>,
+    locals: &ValueMap,
+) -> Option<CfmlResult> {
+    // The merge form: only a List is spread (a Set is appended as an object).
+    if bif == "arrayappend" && args.len() >= 3 && truthy(&args[2]) {
+        arrayify_lists(&mut args[1], 0);
+    }
+    let first = args.first()?.clone();
+    let kind = collection_kind(&first)?;
+    let arr = CfmlValue::array(ordered_of(&first, kind));
+    args[0] = arr.clone();
+    let f = CfmlVirtualMachine::builtin_fn_value(bif);
+    let out = vm.call_function(&f, std::mem::take(args), locals);
+    if kind.is_list() && out.is_ok() {
+        if let CfmlValue::Array(a) = &arr {
+            st_of(&first, |s| {
+                s.items = a.snapshot();
+                s.mods += 1;
+            });
+        }
+    }
+    Some(out)
+}
+
+/// The array BIFs that only read the array: every collection argument becomes a
+/// snapshot array (`arrayLen(set)` works on Lucee).
+pub(crate) fn reader_seam(bif: &str, args: &mut [CfmlValue]) {
+    // `arrayFind(arrayOfLists, aList)`: Lucee compares the Lists by value, so the
+    // lists inside the searched array are read as arrays too.
+    let by_value = (bif.starts_with("arraycontains") || bif.starts_with("arrayfind"))
+        && args.get(1).map(is_coll_arg).unwrap_or(false);
+    for a in args.iter_mut() {
+        arrayify(a);
+    }
+    if by_value {
+        if let Some(first) = args.first_mut() {
+            arrayify_lists(first, 1);
+        }
+    }
+}
+
+/// The BIFs that read a List where they read an array, but not a Set: `each`,
+/// `queryNew` (and a List of rows), `queryAddRow`, `queryAddColumn` and the
+/// parameters of `queryExecute`.
+pub(crate) fn list_arg_seam(bif: &str, args: &mut [CfmlValue]) {
+    match bif {
+        "querynew" => {
+            for (i, a) in args.iter_mut().enumerate() {
+                // The third argument is the rows, each of which may be a List.
+                arrayify_lists(a, if i == 2 { 1 } else { 0 });
+            }
+        }
+        "queryaddrow" | "queryaddcolumn" | "queryexecute" | "each" => {
+            for a in args.iter_mut().skip(usize::from(bif != "each")) {
+                arrayify_lists(a, 0);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -405,6 +405,10 @@ pub fn satisfies_target(value: &CfmlValue, target: Target<'_>, declared: &str, e
             CfmlValue::Struct(s) if !(env.is_component)(value) => {
                 s.keys().iter().all(|k| numeric_string(k))
             }
+            // A java.util List or Set: Lucee casts any Collection to an array
+            // for an `array` parameter (a Set too, though `isArray(set)` is
+            // false). Like the struct, it reaches the callee unconverted.
+            CfmlValue::NativeObject(_) => cfml_common::dynamic::is_native_sequence(value),
             _ => false,
         },
         // A component satisfies `struct` (Lucee's instances are struct-like);
@@ -460,6 +464,11 @@ pub fn satisfies_target(value: &CfmlValue, target: Target<'_>, declared: &str, e
                 // An element that is itself absent can't be type-checked.
                 matches!(el, CfmlValue::Null) || satisfies(&el, inner, env)
             }),
+            CfmlValue::NativeObject(_) => cfml_common::dynamic::native_sequence_items(value)
+                .map(|items| {
+                    items.iter().all(|el| matches!(el, CfmlValue::Null) || satisfies(el, inner, env))
+                })
+                .unwrap_or(false),
             _ => false,
         },
         Target::Integer => is_whole_number(value),

@@ -4665,3 +4665,14 @@ Tests: `tests/oop/test_static_block_throws.cfm` (also green on Lucee 7.1.2.191),
   unreachable.
 - **`isEmpty(set)`** is false even for an empty set (Lucee reads the `"[]"`
   string form); use `set.isEmpty()` or `arrayIsEmpty(set)`.
+- **Where a collection is read as an array.** Lucee casts a `List` (and for the
+  array BIFs a `Set`) wherever a BIF wants an array; here that is done per
+  function, in `intercepts_javacoll.rs` (the declared list is the one to extend):
+  every `array*` BIF, `each`, `queryNew` / `queryAddRow` / `queryAddColumn` /
+  `queryExecute` parameters, `argumentCollection=aList`, `invoke(aList, "m", [...])`,
+  `array` argument / return / `cfparam` types, `serializeJSON` at any depth and
+  list query parameters. A `Set` is *not* spread by `argumentCollection`, bound as
+  a list parameter or accepted by `queryNew` (Lucee does not either). Because those
+  names are declared VM-intercepted, `len`, `isArray`, `isEmpty` and the `array*`
+  BIFs are no longer compile-time bound: each call takes the generic dispatch.
+  `f(aList...)` spread does not parse here or on Lucee.
