@@ -2157,6 +2157,22 @@ pub trait CfmlNative: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Cycle-safe form of [`duplicate`](Self::duplicate), for a native that can
+    /// hold other values (a collection). Returns an EMPTY shell of the same
+    /// kind; the engine registers it as "the copy of `self`" BEFORE calling
+    /// [`duplicate_fill`](Self::duplicate_fill), so a value that reaches `self`
+    /// again while being copied resolves to the shell instead of recursing, and
+    /// two references to one object stay two references to one copy.
+    /// `None` (the default) means "use `duplicate()` / share the handle".
+    fn duplicate_shell(&self) -> Option<CfmlValue> {
+        None
+    }
+
+    /// Fill `shell` (from [`duplicate_shell`](Self::duplicate_shell)) with
+    /// copies of what `self` holds, using `copy` for every held value. Must not
+    /// keep `self`'s own locks while calling `copy`.
+    fn duplicate_fill(&self, _shell: &CfmlValue, _copy: &mut dyn FnMut(&CfmlValue) -> CfmlValue) {}
+
     /// Optional property read. Used when a CFC declares
     /// `extends="rust:Name"` and host code reads `this.X` (or `inst.X`)
     /// for a key the CFC struct doesn't define. Default returns `None` —
@@ -3541,6 +3557,15 @@ impl CfmlValue {
                 let ptr = Arc::as_ptr(o) as *const () as usize;
                 if let Some(existing) = seen.get(&ptr) {
                     return existing.clone();
+                }
+                if let Ok(g) = o.try_read() {
+                    // A native that can hold values copies in two steps so the
+                    // copy is registered before its contents are walked.
+                    if let Some(shell) = g.duplicate_shell() {
+                        seen.insert(ptr, shell.clone());
+                        g.duplicate_fill(&shell, &mut |child| child.deep_copy_guarded(seen));
+                        return shell;
+                    }
                 }
                 let copy = o.try_read().ok().and_then(|g| g.duplicate()).unwrap_or_else(|| self.clone());
                 seen.insert(ptr, copy.clone());
