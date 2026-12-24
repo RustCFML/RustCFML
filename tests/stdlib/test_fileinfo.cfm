@@ -19,12 +19,21 @@ try {
 	assert( "cffile action=info gives the same struct", fiTag.checksum, fi.checksum );
 	assert( "…with the size", fiTag.size, 3 );
 
-	fiDir = fileInfo( getTempDirectory() );
-	assert( "a folder's type is Dir", fiDir.type, "Dir" );
+	// Lucee 7.1.2: files only. A folder is an application error, a missing
+	// path an expression error.
+	fiErrType = ""; fiErrMsg = "";
+	try { fileInfo( getTempDirectory() ); } catch ( any e ) { fiErrType = e.type; fiErrMsg = e.message; }
+	assert( "a folder is refused", fiErrType, "application" );
+	assertTrue( "…as not a file", findNoCase( "is not a file", fiErrMsg ) > 0 );
 
-	assertThrows( "a missing file throws", function() {
-		fileInfo( fiPath & ".missing" );
-	} );
+	fiErrType = "";
+	try { cffile( action="info", file=getTempDirectory(), variable="fiTagDir" ); } catch ( any e ) { fiErrType = e.type; }
+	assert( "cffile action=info refuses a folder too", fiErrType, "application" );
+
+	fiErrType = ""; fiErrMsg = "";
+	try { fileInfo( fiPath & ".missing" ); } catch ( any e ) { fiErrType = e.type; fiErrMsg = e.message; }
+	assert( "a missing file is an expression error", fiErrType, "expression" );
+	assertTrue( "…that says it does not exist", findNoCase( "does not exist", fiErrMsg ) > 0 );
 } finally {
 	fileDelete( fiPath );
 }

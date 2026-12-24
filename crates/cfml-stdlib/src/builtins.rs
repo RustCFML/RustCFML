@@ -10300,11 +10300,19 @@ fn file_info_struct(path_str: &str) -> CfmlResult {
     let path = std::path::Path::new(path_str);
     let meta = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            CfmlError::file_not_found(format!("file or directory [{}] does not exist", path_str))
+            CfmlError::expression(format!("file or directory [{}] does not exist", path_str))
         } else {
             CfmlError::runtime(format!("fileInfo: {}", e))
         }
     })?;
+    // Lucee 7.1.2 (probed): fileInfo and cffile action="info" take files only;
+    // a folder is refused (getFileInfo is the one that describes folders).
+    if meta.is_dir() {
+        return Err(CfmlError::new(
+            format!("Source file [{}] is not a file", path_str),
+            cfml_common::vm::CfmlErrorType::Application,
+        ));
+    }
     let mut info = ValueMap::default();
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     info.insert("path".to_string(), CfmlValue::string(absolute.to_string_lossy().to_string()));
@@ -10313,7 +10321,7 @@ fn file_info_struct(path_str: &str) -> CfmlResult {
         CfmlValue::string(path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
     );
     info.insert("size".to_string(), CfmlValue::Int(meta.len() as i64));
-    info.insert("type".to_string(), CfmlValue::string(if meta.is_dir() { "Dir" } else { "File" }));
+    info.insert("type".to_string(), CfmlValue::string("File"));
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -10321,7 +10329,7 @@ fn file_info_struct(path_str: &str) -> CfmlResult {
     };
     #[cfg(not(unix))]
     let mode: Option<u32> = None;
-    let readable = if meta.is_dir() { std::fs::read_dir(path).is_ok() } else { std::fs::File::open(path).is_ok() };
+    let readable = std::fs::File::open(path).is_ok();
     info.insert("execute".to_string(), CfmlValue::Bool(mode.is_some_and(|m| m & 0o111 != 0)));
     info.insert("read".to_string(), CfmlValue::Bool(readable));
     info.insert("write".to_string(), CfmlValue::Bool(!meta.permissions().readonly()));
