@@ -64,5 +64,26 @@ d = queryNew("d", "date");
 queryAddRow(d, {d: createDate(2020, 1, 2)});
 assert("date cell cut", find("|{ts '2020-01-02 00...|", d.toString()) gt 0, true);
 
+if ( isRustCFML() ) {
+// a query that holds itself (directly, in an array, in a struct, or via another
+// query) terminates: it used to recurse until the process ran out of memory
+selfQ = queryNew("a", "object", [[1]]);
+selfQ.a[1] = selfQ;
+assertTrue("self-holding query renders", find("| Query: query", selfQ.toString()) gt 0);
+inArr = queryNew("a", "object", [[1]]);
+inArr.a[1] = [inArr];
+assertTrue("query holding an array holding itself renders", find("| Query: query", inArr.toString()) gt 0);
+qa = queryNew("a", "object", [[1]]);
+qb = queryNew("b", "object", [[1]]);
+qa.a[1] = {k: qb};
+qb.b[1] = qa;
+assertTrue("two queries holding each other render", find("| Query: query", qa.toString()) gt 0);
+assertTrue("... from either side", find("| Query: query", qb.toString()) gt 0);
+// a plain nested query cell is still the (cut) header of the inner table
+outer = queryNew("o", "object", [[1]]);
+outer.o[1] = queryNew("z", "varchar", [["zz"]]);
+assertTrue("nested query cell shows the inner header", find("| Query: query", outer.toString()) gt 0);
+}
+
 suiteEnd();
 </cfscript>
