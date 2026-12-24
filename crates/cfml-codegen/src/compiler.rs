@@ -5406,7 +5406,19 @@ impl CfmlCompiler {
                 // returntype (default "any", matching Lucee/ACF)
                 instructions.push(BytecodeOp::String(std::sync::Arc::new("returntype".to_string())));
                 instructions.push(BytecodeOp::String(std::sync::Arc::new(
-                    func.return_type.clone().unwrap_or_else(|| "any".to_string()),
+                    // The attribute form (`function f() returntype="string";`)
+                    // lands in `metadata`, not `return_type`; reading only the
+                    // prefix form made the interface demand `any` and reject a
+                    // correct `string function f()` implementation.
+                    func.return_type
+                        .clone()
+                        .or_else(|| {
+                            func.metadata
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("returntype"))
+                                .map(|(_, v)| v.clone())
+                        })
+                        .unwrap_or_else(|| "any".to_string()),
                 )));
                 method_prop_count += 1;
 
@@ -5706,7 +5718,10 @@ impl CfmlCompiler {
                     global_id: next_global_fn_id(),
                     declared_local_mode: None,
                     param_types: vec![None],
-                    return_type: Some(component.name.clone()),
+                    // Lucee declares a generated setter `void`, which is what lets
+                    // one satisfy `abstract void function setX(required any x)`.
+                    // (It still returns `this` at runtime for chaining.)
+                    return_type: Some("void".to_string()),
                     param_annotations: vec![Vec::new()],
                     param_defaults: vec![None],
                     is_component_method: true,
