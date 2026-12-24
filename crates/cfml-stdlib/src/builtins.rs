@@ -25058,6 +25058,11 @@ mod builtins_meta_guard {
     #[test]
     fn intercepted_builtins_are_never_pure() {
         for name in cfml_common::builtins_meta::VM_INTERCEPTED {
+            // The collection-seam names stay bound; `op_call_builtin` re-routes a
+            // call that carries a java.util collection (see COLLECTION_SEAM_BOUND).
+            if cfml_common::builtins_meta::is_collection_seam_bound(name) {
+                continue;
+            }
             assert!(
                 !cfml_common::builtins_meta::is_pure_builtin(name),
                 "{name} is declared VM-intercepted but is_pure_builtin() accepted it"

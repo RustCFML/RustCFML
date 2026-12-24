@@ -260,6 +260,34 @@ pub const VM_INTERCEPTED: &[&str] = &[
     "wspresence", "wspublish", "wssubscribe", "wsunsubscribe", "yes",
 ];
 
+/// Builtins that read or change a java.util collection (see `intercepts_javacoll`)
+/// but are STILL compile-time bound: a subset of [`VM_INTERCEPTED`].
+///
+/// They are declared in `VM_INTERCEPTED` because the collection seam in
+/// `call_function_slow` handles them (the guard test needs that), yet they are the
+/// hottest builtins there are (`len`, `isArray`, `arrayLen`, `arrayAppend`...). Dropping
+/// the bound `CallBuiltin` op for them cost ~2x per call (measured: `len` 0.51 -> 0.98 s
+/// per 3M calls, a mixed script +38 percent). So `op_call_builtin` keeps a cheap
+/// pre-check (`has_coll_arg` / `query_rows_hold_list`) that re-routes a call carrying a
+/// collection to `call_function`, and `is_pure_builtin` accepts these names.
+///
+/// INVARIANT: a name belongs here only if `op_call_builtin`'s pre-check covers every
+/// way the seam can claim it. Anything else in `VM_INTERCEPTED` must not be listed.
+pub const COLLECTION_SEAM_BOUND: &[&str] = &[
+    "arrayappend", "arrayavg", "arrayclear", "arraycontainsnocase", "arraydeleteat", "arrayfirst",
+    "arrayindexexists", "arrayinsertat", "arrayisdefined", "arrayisempty", "arraylast", "arraylen",
+    "arraymax", "arraymedian", "arraymerge", "arraymid", "arraymin", "arraypop",
+    "arrayprepend", "arraypush", "arrayreduceright", "arrayresize", "arrayreverse", "arrayset",
+    "arrayshift", "arrayslice", "arraysplice", "arraysum", "arrayswap", "arraytolist",
+    "arraytostruct", "arrayunshift", "isarray", "isempty", "isinstanceof", "isobject",
+    "isvalid", "len", "queryaddcolumn", "querynew",
+];
+
+#[inline]
+pub fn is_collection_seam_bound(lower: &str) -> bool {
+    COLLECTION_SEAM_BOUND.binary_search(&lower).is_ok()
+}
+
 /// True if `lower` (already lowercased) is dispatched by the VM before the generic
 /// builtin path, and therefore must NOT be compile-time bound.
 ///
@@ -282,7 +310,8 @@ pub fn is_vm_intercepted(lower: &str) -> bool {
 /// false with the file sitting on disk.
 #[inline]
 pub fn is_pure_builtin(lower: &str) -> bool {
-    BUILTIN_NAMES.binary_search(&lower).is_ok() && !is_vm_intercepted(lower)
+    BUILTIN_NAMES.binary_search(&lower).is_ok()
+        && (!is_vm_intercepted(lower) || is_collection_seam_bound(lower))
 }
 
 // ---------------------------------------------------------------------------
@@ -399,7 +428,11 @@ mod sortedness {
     /// rather than a convention.
     #[test]
     fn declaration_lists_are_sorted() {
-        for (label, list) in [("BUILTIN_NAMES", BUILTIN_NAMES), ("VM_INTERCEPTED", VM_INTERCEPTED)]
+        for (label, list) in [
+            ("BUILTIN_NAMES", BUILTIN_NAMES),
+            ("VM_INTERCEPTED", VM_INTERCEPTED),
+            ("COLLECTION_SEAM_BOUND", COLLECTION_SEAM_BOUND),
+        ]
         {
             let bad: Vec<_> = list.windows(2).filter(|w| w[0] >= w[1]).collect();
             assert!(
@@ -421,6 +454,16 @@ mod sortedness {
         }
         for name in VM_INTERCEPTED {
             assert!(is_vm_intercepted(name), "declared intercepted but not detected: {name}");
+        }
+    }
+
+    /// The seam-bound exemption is only sound for names the guard knows are
+    /// intercepted, and only for registered builtins.
+    #[test]
+    fn collection_seam_bound_is_a_subset_of_intercepted() {
+        for name in COLLECTION_SEAM_BOUND {
+            assert!(is_vm_intercepted(name), "{name} is seam-bound but not in VM_INTERCEPTED");
+            assert!(is_pure_builtin(name), "{name} is seam-bound but not bound at compile time");
         }
     }
 }
