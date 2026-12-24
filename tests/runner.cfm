@@ -489,6 +489,7 @@ include "harness.cfm";
 <cf_runtest file="oop/test_final_function_override.cfm" />
 <cf_runtest file="oop/test_class_rules_hidden_keys.cfm" />
 <cf_runtest file="oop/test_interface_enforcement.cfm" />
+<cf_runtest file="oop/test_interface_returntype_attr_and_setter_void.cfm" />
 <cf_runtest file="oop/test_template_classes.cfm" rustcfmlOnly="true" why="template classes (class / component declared in a script) are a BoxLang feature Lucee does not have" />
 <cf_runtest file="oop/test_inner_classes.cfm" rustcfmlOnly="true" why="inner classes (a class declared inside a class) are a BoxLang feature Lucee does not have" />
 <cf_runtest file="oop/test_getmetadata_parameter_defaults.cfm" />
