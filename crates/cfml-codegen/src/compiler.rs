@@ -136,6 +136,13 @@ pub struct CfmlCompiler {
     /// `finally_stack`. The 6th `loop_stack` element is this stack's length
     /// when the frame was entered.
     open_tries: Vec<(usize, bool)>,
+    /// `finally_stack` index of the finally whose try currently has its CATCH
+    /// bodies wrapped in a handler (see compile_try). A `rethrow` of that try
+    /// must not run the finally inline: re-raising reaches the handler, which does.
+    catch_region_finally: Vec<usize>,
+    /// Counter for the function locals that hold an in-flight error while a
+    /// finally body runs.
+    finally_exc_counter: usize,
     /// Names of the catch variables for the enclosing catch clauses currently
     /// being compiled (innermost last). GH #244: `rethrow` re-raises the
     /// exception caught by its enclosing catch clause; the runtime
@@ -2034,6 +2041,8 @@ impl CfmlCompiler {
             tag_pair_stack: Vec::new(),
             finally_stack: Vec::new(),
             open_tries: Vec::new(),
+            catch_region_finally: Vec::new(),
+            finally_exc_counter: 0,
             catch_var_stack: Vec::new(),
             function_depth: 0,
             local_scope_depth: 0,
@@ -3664,7 +3673,9 @@ impl CfmlCompiler {
                 // rethrow must run its own try's finally before the exception
                 // propagates; outer finallys run when the exception reaches their
                 // runtime handlers).
-                if let Some(finally_body) = self.finally_stack.last().cloned() {
+                let handled_by_catch_region = !self.finally_stack.is_empty()
+                    && self.catch_region_finally.last() == Some(&(self.finally_stack.len() - 1));
+                if let (false, Some(finally_body)) = (handled_by_catch_region, self.finally_stack.last().cloned()) {
                     // Pop the finally being emitted inline so a `rethrow` (or
                     // `return`) INSIDE this finally body does not re-emit the same
                     // finally that contains it. A `try {} catch { rethrow }` nested
@@ -4957,6 +4968,27 @@ impl CfmlCompiler {
         }
     }
 
+    /// Run a finally body for an in-flight error, then re-raise it. Entered with
+    /// the error on top of the operand stack. The error is parked in a function
+    /// local rather than left on the stack or saved on the engine's save-stack:
+    /// the finally body may `return` / `break` / `continue` out of the handler
+    /// (which swallows the error on Lucee), and neither the extra operand-stack
+    /// value (debug panic: "operand-stack discipline broken") nor a save-stack
+    /// entry could be cleaned up on that path. A local goes away with the frame.
+    fn emit_finally_then_rethrow(&mut self, finally_body: &[Statement], instructions: &mut Vec<BytecodeOp>) {
+        self.finally_exc_counter += 1;
+        let tmp = Name::from(format!("__cf_finally_exc_{}", self.finally_exc_counter));
+        instructions.push(BytecodeOp::DeclareLocal(tmp.clone()));
+        instructions.push(BytecodeOp::StoreLocal(tmp.clone()));
+        for s in finally_body {
+            self.compile_statement(s, instructions);
+        }
+        // The finally body may have thrown-and-swallowed an error of its own and
+        // so clobbered the engine's last exception; re-arm the in-flight one.
+        instructions.push(BytecodeOp::SetLastExceptionFromLocal(tmp));
+        instructions.push(BytecodeOp::Rethrow);
+    }
+
     fn compile_try(&mut self, try_stmt: &Try, instructions: &mut Vec<BytecodeOp>) {
         // Special case: `try { body } finally { ... }` with NO catch clauses.
         // CFML (and the `lock {}` desugaring — `try { body } finally { unlock }`)
@@ -4993,12 +5025,7 @@ impl CfmlCompiler {
                 // (pushed by Throw/Rethrow). Run the finally, then re-raise.
                 let handler_start = instructions.len();
                 instructions[try_start_idx] = BytecodeOp::TryStart(handler_start);
-                instructions.push(BytecodeOp::SaveException);
-                for s in finally_body {
-                    self.compile_statement(s, instructions);
-                }
-                instructions.push(BytecodeOp::RestoreException);
-                instructions.push(BytecodeOp::Rethrow);
+                self.emit_finally_then_rethrow(finally_body, instructions);
 
                 let end_pos = instructions.len();
                 instructions[jump_over_handler] = BytecodeOp::Jump(end_pos);
@@ -5041,6 +5068,9 @@ impl CfmlCompiler {
         instructions[try_start_idx] = BytecodeOp::TryStart(catch_start);
 
         let mut jumps_to_end = Vec::new();
+        // `TryStart` placeholders of the handlers wrapped around the catch
+        // bodies (only when there is a finally), patched to the handler below.
+        let mut catch_body_handlers = Vec::new();
         for catch in &try_stmt.catches {
             // `catch (e)` with no declared type behaves like `catch (any e)`.
             let catch_type = catch.var_type.clone().unwrap_or_else(|| "any".to_string());
@@ -5058,6 +5088,18 @@ impl CfmlCompiler {
             // harness `catch (any e)` started overwriting a test's `e`).
             instructions.push(BytecodeOp::DeclareLocal(Name::from(&catch.var_name)));
             instructions.push(BytecodeOp::StoreLocal(Name::from(&catch.var_name)));
+            // An error thrown from a catch body still has to run the finally
+            // (and, as for any error, the finally may swallow it with a
+            // `return`). The TryEnd of the body's own try already ran, so
+            // without a handler of its own the error would skip the finally.
+            // The region is tracked in `open_tries` like a try body, so a
+            // break/continue out of the catch body closes it.
+            if has_finally {
+                catch_body_handlers.push(instructions.len());
+                instructions.push(BytecodeOp::TryStart(0)); // placeholder -> catch-body handler
+                self.open_tries.push((self.finally_stack.len() - 1, true));
+                self.catch_region_finally.push(self.finally_stack.len() - 1);
+            }
             // GH #244: track the caught-exception variable so a `rethrow` in this
             // body re-raises THIS clause's exception even if a nested try/catch
             // clobbered `last_exception`.
@@ -5066,6 +5108,11 @@ impl CfmlCompiler {
                 self.compile_statement(s, instructions);
             }
             self.catch_var_stack.pop();
+            if has_finally {
+                self.catch_region_finally.pop();
+                self.open_tries.pop();
+                instructions.push(BytecodeOp::TryEnd);
+            }
             // Skip the remaining clauses and land on the shared finally/end.
             let j = instructions.len();
             instructions.push(BytecodeOp::Jump(0));
@@ -5081,19 +5128,23 @@ impl CfmlCompiler {
             self.finally_stack.pop();
         }
 
-        // No clause matched the thrown type: drop the exception value, run this
-        // try's finally inline (finally_stack already popped, so a return/rethrow
-        // in the finally targets the ENCLOSING handler), then re-raise so an
-        // outer try sees it.
-        instructions.push(BytecodeOp::Pop);
+        // No clause matched the thrown type: run this try's finally inline
+        // (finally_stack already popped, so a return/rethrow in the finally
+        // targets the ENCLOSING handler), then re-raise so an outer try sees it.
         if let Some(finally_body) = &try_stmt.finally_body {
-            instructions.push(BytecodeOp::SaveException);
-            for s in finally_body {
-                self.compile_statement(s, instructions);
+            self.emit_finally_then_rethrow(finally_body, instructions);
+            // The same, for an error thrown by a catch body.
+            if !catch_body_handlers.is_empty() {
+                let handler = instructions.len();
+                for idx in catch_body_handlers {
+                    instructions[idx] = BytecodeOp::TryStart(handler);
+                }
+                self.emit_finally_then_rethrow(finally_body, instructions);
             }
-            instructions.push(BytecodeOp::RestoreException);
+        } else {
+            instructions.push(BytecodeOp::Pop);
+            instructions.push(BytecodeOp::Rethrow);
         }
-        instructions.push(BytecodeOp::Rethrow);
 
         let end_pos = instructions.len();
         instructions[jump_over_catch] = BytecodeOp::Jump(end_pos);
@@ -5140,6 +5191,7 @@ impl CfmlCompiler {
         // `produceMetadataUDF` regression).
         let saved_finally = std::mem::take(&mut self.finally_stack);
         let saved_open_tries = std::mem::take(&mut self.open_tries);
+        let saved_catch_region_finally = std::mem::take(&mut self.catch_region_finally);
         let saved_loops = std::mem::take(&mut self.loop_stack);
         let saved_tag_pairs = std::mem::take(&mut self.tag_pair_stack);
         let saved_catch_vars = std::mem::take(&mut self.catch_var_stack);
@@ -5189,6 +5241,7 @@ impl CfmlCompiler {
         self.current_fn_local_mode = prev_fn_local_mode;
         self.finally_stack = saved_finally;
         self.open_tries = saved_open_tries;
+        self.catch_region_finally = saved_catch_region_finally;
         self.loop_stack = saved_loops;
         self.tag_pair_stack = saved_tag_pairs;
         self.catch_var_stack = saved_catch_vars;
@@ -6938,6 +6991,7 @@ impl CfmlCompiler {
                 // body (see compile_function_decl for why).
                 let saved_finally = std::mem::take(&mut self.finally_stack);
         let saved_open_tries = std::mem::take(&mut self.open_tries);
+        let saved_catch_region_finally = std::mem::take(&mut self.catch_region_finally);
                 let saved_loops = std::mem::take(&mut self.loop_stack);
                 let saved_tag_pairs = std::mem::take(&mut self.tag_pair_stack);
         let saved_catch_vars = std::mem::take(&mut self.catch_var_stack);
@@ -6976,6 +7030,7 @@ impl CfmlCompiler {
                 func_instructions.push(BytecodeOp::Return);
                 self.finally_stack = saved_finally;
         self.open_tries = saved_open_tries;
+        self.catch_region_finally = saved_catch_region_finally;
                 self.loop_stack = saved_loops;
                 self.tag_pair_stack = saved_tag_pairs;
         self.catch_var_stack = saved_catch_vars;
@@ -7046,6 +7101,7 @@ impl CfmlCompiler {
                 // Function boundary: isolate finally/loop stacks for the body.
                 let saved_finally = std::mem::take(&mut self.finally_stack);
         let saved_open_tries = std::mem::take(&mut self.open_tries);
+        let saved_catch_region_finally = std::mem::take(&mut self.catch_region_finally);
                 let saved_loops = std::mem::take(&mut self.loop_stack);
                 let saved_tag_pairs = std::mem::take(&mut self.tag_pair_stack);
         let saved_catch_vars = std::mem::take(&mut self.catch_var_stack);
@@ -7076,6 +7132,7 @@ impl CfmlCompiler {
                 func_instructions.push(BytecodeOp::Return);
                 self.finally_stack = saved_finally;
         self.open_tries = saved_open_tries;
+        self.catch_region_finally = saved_catch_region_finally;
                 self.loop_stack = saved_loops;
                 self.tag_pair_stack = saved_tag_pairs;
         self.catch_var_stack = saved_catch_vars;
