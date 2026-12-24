@@ -1041,7 +1041,13 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
     match tag_lower.as_str() {
         "cfset" | "cfif" | "cfelseif" | "cfreturn" => {
             let tag_end = find_tag_end(chars, name_end, len);
-            let raw: String = chars[name_end..tag_end - 1].iter().collect();
+            // An unterminated tag (source cut off) has no `>` to drop.
+            let body_end = if tag_end > name_end && chars.get(tag_end - 1) == Some(&'>') {
+                tag_end - 1
+            } else {
+                tag_end.max(name_end).min(len)
+            };
+            let raw: String = chars[name_end..body_end].iter().collect();
             // Lucee ignores CFML comments (`<!--- ... --->`) embedded inside a
             // tag-mode expression body — e.g. section comments inside a
             // multi-line array/struct literal. Strip them before the script
@@ -3667,7 +3673,7 @@ fn parse_tag_attributes_ordered(
             } else {
                 // Unquoted value
                 let val_start = i;
-                if chars[i] == '#' {
+                if i < len && chars[i] == '#' {
                     // Hash-wrapped unquoted value — `<cfargument default=#{ "a":
                     // 1 }#>`, the ACF/Lucee spelling for "evaluate this
                     // expression". It may contain whitespace, quotes and commas,
@@ -4956,8 +4962,11 @@ fn parse_cffile_tag(
 
 /// Extract datasource from the first <cfquery> tag in a body string
 fn extract_datasource_from_body(body: &str) -> Option<String> {
-    let lower = body.to_lowercase();
-    if let Some(pos) = lower.find("<cfquery") {
+    // ASCII-only lowering keeps byte offsets identical to `body`'s; the match
+    // offset is then converted to a char index (`chars` is indexed by char).
+    let lower = body.to_ascii_lowercase();
+    if let Some(byte_pos) = lower.find("<cfquery") {
+        let pos = body[..byte_pos].chars().count();
         let chars: Vec<char> = body.chars().collect();
         let len = chars.len();
         // Skip tag name
