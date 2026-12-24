@@ -1601,6 +1601,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfml-coverage"
+version = "0.772.1"
+dependencies = [
+ "cfml-common",
+]
+
+[[package]]
 name = "cfml-module-abi"
 version = "0.1.0"
 
