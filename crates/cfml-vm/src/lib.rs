@@ -23916,7 +23916,7 @@ impl CfmlVirtualMachine {
                             if let Some(template) =
                                 self.resolve_component_template(name, parent_locals)
                             {
-                                self.resolve_inheritance(template, parent_locals)?
+                                self.resolve_instantiable(template, parent_locals)?
                             } else {
                                 return Err(CfmlError::runtime(format!(
                                     "Component '{}' not found",
@@ -23929,7 +23929,7 @@ impl CfmlVirtualMachine {
                             if let Some(template) =
                                 self.resolve_component_template(&name, parent_locals)
                             {
-                                self.resolve_inheritance(template, parent_locals)?
+                                self.resolve_instantiable(template, parent_locals)?
                             } else {
                                 return Err(CfmlError::runtime(format!(
                                     "Component '{}' not found",
@@ -24010,7 +24010,7 @@ impl CfmlVirtualMachine {
                             if let Some(template) =
                                 self.resolve_component_template(name, parent_locals)
                             {
-                                self.resolve_inheritance(template, parent_locals)?
+                                self.resolve_instantiable(template, parent_locals)?
                             } else {
                                 return Err(CfmlError::runtime(format!(
                                     "Component '{}' not found",
@@ -24023,7 +24023,7 @@ impl CfmlVirtualMachine {
                             if let Some(template) =
                                 self.resolve_component_template(&name, parent_locals)
                             {
-                                self.resolve_inheritance(template, parent_locals)?
+                                self.resolve_instantiable(template, parent_locals)?
                             } else {
                                 return Err(CfmlError::runtime(format!(
                                     "Component '{}' not found",
@@ -43055,6 +43055,21 @@ impl CfmlVirtualMachine {
             "you cannot instantiate an abstract component [{}], this component can only be extended by other components",
             path
         )))
+    }
+
+    /// `resolve_inheritance` plus the instantiation checks `new X()` runs
+    /// (abstract component, unimplemented abstract function). `invoke("X", "m")`
+    /// and `<cfinvoke component="X">` build an instance by name, and must not be
+    /// a way round those checks.
+    fn resolve_instantiable(
+        &mut self,
+        template: CfmlValue,
+        parent_locals: &ValueMap,
+    ) -> CfmlResult {
+        let inst = self.resolve_inheritance(template, parent_locals)?;
+        Self::check_instantiable(&inst)?;
+        self.check_abstract_implemented(&inst)?;
+        Ok(inst)
     }
 
     /// A concrete component that still has an inherited abstract function

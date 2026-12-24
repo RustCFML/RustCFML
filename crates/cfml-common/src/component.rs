@@ -1093,6 +1093,10 @@ pub fn is_reserved_component_key(k: &str) -> bool {
         "__dynamic_proxy",
         "__proxy_method",
         "__proxy_target",
+        // Abstract/final bookkeeping (cfml-vm `class_rules_keys`). Both hold
+        // absolute source paths, so they must never reach user view.
+        "__abstract_pending",
+        "__final_fns",
     ];
     RESERVED.iter().any(|r| k.eq_ignore_ascii_case(r))
 }

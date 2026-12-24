@@ -27,7 +27,8 @@ for ( cn in [ "FinalParent", "FinalChildOk", "AbsChildImpl" ] ) {
 	assertFalse( cn & " : structKeyArray has no engine key", hasEngineKey( arrayToList( structKeyArray( o ) ) ) );
 }
 o = new oop.fixtures.abstract_enforcement.FinalParent();
-assertFalse( "structCount does not count a hidden key", structKeyExists( o, "__final_fns" ) );
+assert( "structCount agrees with structKeyList", structCount( o ), listLen( structKeyList( o ) ) );
+assertFalse( "structKeyExists does not see the engine key", structKeyExists( o, "__final_fns" ) );
 
 // invoke()/cfinvoke by NAME skipped the checks `new` runs.
 e = errOf( function() { return invoke( "oop.fixtures.abstract_enforcement.AbsChildNoImpl", "describe" ); } );
