@@ -419,8 +419,19 @@ enum Source {
     Range { from: i128, to: i128 },
     Generate(CfmlValue, Kind),
     Iterate { seed: CfmlValue, f: CfmlValue, has_next: Option<CfmlValue>, kind: Kind },
-    Concat(Box<Pipeline>, Box<Pipeline>),
+    /// Inputs in order. `concat(concat(a, b), c)` is flattened to one list at
+    /// construction (see `concat`): a nested tree cost a native frame per level
+    /// in every walker, so a long `s = Stream.concat(s, x)` loop aborted the process.
+    Concat(Vec<Pipeline>, usize),
 }
+
+/// Deepest `Stream.concat` nesting accepted. A bare `concat(concat(a, b), c)`
+/// is flattened (see `concat_source`), but a concat that carries stages of its
+/// own (`concat(s.peek(f), x)`) stays a level of the tree, and every level costs
+/// native frames in each walker, so an unbounded `s = Stream.concat(s.filter(f), x)`
+/// loop aborted the process on stack overflow. Past this many levels `concat`
+/// throws a catchable error.
+const MAX_CONCAT_DEPTH: usize = 1_000;
 
 #[derive(Debug)]
 pub(crate) struct Pipeline {
@@ -549,12 +560,48 @@ enum SrcRun {
         kind: Kind,
         done: bool,
     },
-    Concat(Box<Runner>, Box<Runner>),
+    Concat(Vec<Runner>),
 }
 
 struct Runner {
     src: SrcRun,
     stages: Vec<StageRun>,
+}
+
+/// `Source::Concat` of `a` then `b`, splicing in either side that is itself a
+/// bare concat (no stages of its own), so repeated `concat(s, x)` stays one flat list.
+fn concat_source(a: Pipeline, b: Pipeline) -> Result<Source, CfmlError> {
+    let mut parts: Vec<Pipeline> = Vec::new();
+    // Levels below the new node: a spliced bare concat contributes its own depth,
+    // any other input is one level.
+    let mut depth = 1usize;
+    for p in [a, b] {
+        match p {
+            Pipeline { src: Source::Concat(inner, d), stages, .. } if stages.is_empty() => {
+                depth = depth.max(d);
+                parts.extend(inner);
+            }
+            other => {
+                depth = depth.max(1 + pipeline_depth(&other));
+                parts.push(other);
+            }
+        }
+    }
+    if depth > MAX_CONCAT_DEPTH {
+        return Err(CfmlError::runtime(format!(
+            "Stream.concat: streams nested more than {} levels deep (a concat whose input has intermediate operations adds a level each time)",
+            MAX_CONCAT_DEPTH
+        )));
+    }
+    Ok(Source::Concat(parts, depth))
+}
+
+/// Concat nesting depth of a pipeline (0 when it is not a concat).
+fn pipeline_depth(p: &Pipeline) -> usize {
+    match &p.src {
+        Source::Concat(_, d) => *d,
+        _ => 0,
+    }
 }
 
 fn runner_of(p: Pipeline) -> Runner {
@@ -565,7 +612,7 @@ fn runner_of(p: Pipeline) -> Runner {
         Source::Iterate { seed, f, has_next, kind } => {
             SrcRun::Iterate { prev: None, seed: Some(seed), f, has_next, kind, done: false }
         }
-        Source::Concat(a, b) => SrcRun::Concat(Box::new(runner_of(*a)), Box::new(runner_of(*b))),
+        Source::Concat(ps, _) => SrcRun::Concat(ps.into_iter().map(runner_of).collect()),
     };
     let stages = p
         .stages
@@ -891,22 +938,17 @@ impl CfmlVirtualMachine {
         let Runner { src, stages } = r;
         let mut go = true;
         match src {
-            SrcRun::Concat(a, b) => {
-                {
+            SrcRun::Concat(parts) => {
+                for (i, part) in parts.iter_mut().enumerate() {
+                    if i > 0 && !(go && !cancelled_from(stages, 0)) {
+                        break;
+                    }
                     let st = &mut *stages;
                     let mut sink = |vm: &mut CfmlVirtualMachine, x: CfmlValue| -> Result<bool, CfmlError> {
                         let r = vm.push_stage(st, 0, x, loc, emit)?;
                         Ok(r && !cancelled_from(st, 0))
                     };
-                    go = self.drive(a, loc, &mut sink)?;
-                }
-                if go && !cancelled_from(stages, 0) {
-                    let st = &mut *stages;
-                    let mut sink = |vm: &mut CfmlVirtualMachine, x: CfmlValue| -> Result<bool, CfmlError> {
-                        let r = vm.push_stage(st, 0, x, loc, emit)?;
-                        Ok(r && !cancelled_from(st, 0))
-                    };
-                    go = self.drive(b, loc, &mut sink)?;
+                    go = self.drive(part, loc, &mut sink)?;
                 }
             }
             other => loop {
@@ -986,7 +1028,13 @@ fn known_size(p: &Pipeline) -> Option<i64> {
     let mut n: i64 = match &p.src {
         Source::Values(v) => v.len() as i64,
         Source::Range { from, to } => (*to - *from).max(0) as i64,
-        Source::Concat(a, b) => known_size(a)?.checked_add(known_size(b)?)?,
+        Source::Concat(ps, _) => {
+            let mut t: i64 = 0;
+            for q in ps {
+                t = t.checked_add(known_size(q)?)?;
+            }
+            t
+        }
         Source::Generate(..) | Source::Iterate { .. } => return None,
     };
     for s in &p.stages {
@@ -1004,7 +1052,7 @@ fn is_infinite(p: &Pipeline) -> bool {
     let src_inf = match &p.src {
         Source::Generate(..) => true,
         Source::Iterate { has_next, .. } => has_next.is_none(),
-        Source::Concat(a, b) => is_infinite(a) || is_infinite(b),
+        Source::Concat(ps, _) => ps.iter().any(is_infinite),
         _ => false,
     };
     src_inf && !p.stages.iter().any(|s| matches!(s, Stage::Limit(_) | Stage::TakeWhile(_)))
@@ -1647,7 +1695,7 @@ impl CfmlVirtualMachine {
                 }
                 let kind = pa.kind;
                 return Ok(new_stream_shim(
-                    Pipeline { kind, src: Source::Concat(Box::new(pa), Box::new(pb)), stages: vec![] },
+                    Pipeline { kind, src: concat_source(pa, pb)?, stages: vec![] },
                     shared,
                 ));
             }
