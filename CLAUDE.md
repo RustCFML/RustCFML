@@ -133,6 +133,7 @@ fix what the new version changes.
 ```
 crates/
   cfml-common/      # CfmlValue enum, CfmlError, Position (small, ~470 lines)
+  cfml-coverage/    # Code/branch coverage recorder (OPTIONAL: the `coverage` cargo feature; docs/coverage.md)
   cfml-source/      # Positions, lowering names, source scanners (no deps; compiles first)
   cfml-ast/         # The syntax tree (ast.rs); depends only on cfml-source
   cfml-script/      # CFScript front end: token, lexer, parser; depends on source, ast
