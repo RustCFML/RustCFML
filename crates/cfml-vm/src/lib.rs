@@ -29977,7 +29977,7 @@ impl CfmlVirtualMachine {
         values: &[CfmlValue],
     ) -> Vec<bool> {
         let mut filled = vec![false; f.params.len()];
-        let mut mark_name = |n: &str, filled: &mut Vec<bool>| {
+        let mark_name = |n: &str, filled: &mut Vec<bool>| {
             if let Ok(pos) = n.parse::<usize>() {
                 if pos >= 1 && pos - 1 < filled.len() {
                     filled[pos - 1] = true;
