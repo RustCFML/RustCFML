@@ -224,7 +224,7 @@ fn deserialize_function(
         remap_instruction_ids(instruction, id_remap);
     }
     
-    Ok(BytecodeFunction {
+    let func = BytecodeFunction {
         name: ser.name.clone(),
         params: ser.params.clone(),
         param_keys: std::sync::OnceLock::new(), // Rebuilt on first use
@@ -255,7 +255,13 @@ fn deserialize_function(
         output_suppressed: ser.output_suppressed,
         chain_tier: ser.chain_tier,
         slot_names: ser.slot_names.iter().map(|s| cfml_common::name::Name::intern(s)).collect(),
-    })
+    };
+    // The cache bypasses `finalize()`, which is what arms the abstract/final
+    // class-link checks; arm them here too.
+    if func.declared_modifier().is_some() {
+        cfml_codegen::compiler::note_function_modifier();
+    }
+    Ok(func)
 }
 
 /// Serialized program

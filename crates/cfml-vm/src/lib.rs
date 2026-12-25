@@ -23875,10 +23875,7 @@ impl CfmlVirtualMachine {
                             {
                                 self.resolve_instantiable(template, parent_locals)?
                             } else {
-                                return Err(CfmlError::runtime(format!(
-                                    "Component '{}' not found",
-                                    name
-                                )));
+                                return Err(self.invoke_component_load_error(&name));
                             }
                         }
                         _ => {
@@ -23888,10 +23885,7 @@ impl CfmlVirtualMachine {
                             {
                                 self.resolve_instantiable(template, parent_locals)?
                             } else {
-                                return Err(CfmlError::runtime(format!(
-                                    "Component '{}' not found",
-                                    name
-                                )));
+                                return Err(self.invoke_component_load_error(&name));
                             }
                         }
                     };
@@ -23969,10 +23963,7 @@ impl CfmlVirtualMachine {
                             {
                                 self.resolve_instantiable(template, parent_locals)?
                             } else {
-                                return Err(CfmlError::runtime(format!(
-                                    "Component '{}' not found",
-                                    name
-                                )));
+                                return Err(self.invoke_component_load_error(&name));
                             }
                         }
                         _ => {
@@ -23982,10 +23973,7 @@ impl CfmlVirtualMachine {
                             {
                                 self.resolve_instantiable(template, parent_locals)?
                             } else {
-                                return Err(CfmlError::runtime(format!(
-                                    "Component '{}' not found",
-                                    name
-                                )));
+                                return Err(self.invoke_component_load_error(&name));
                             }
                         }
                     };
@@ -38619,6 +38607,16 @@ impl CfmlVirtualMachine {
             err
         } else {
             CfmlError::runtime(format!("Could not find the component [{}].", class_name))
+        }
+    }
+
+    /// Error for `invoke("X", ...)` / `<cfinvoke component="X">` when X did not
+    /// resolve: a stashed compile error (parse error, throwing static block)
+    /// names the real problem; only otherwise is it a plain not-found.
+    fn invoke_component_load_error(&mut self, name: &str) -> CfmlError {
+        match self.last_component_compile_error.take() {
+            Some(err) => err,
+            None => CfmlError::runtime(format!("Component '{}' not found", name)),
         }
     }
 
