@@ -27,24 +27,40 @@ static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn start() -> (Server, u16) {
     let _serialised = START.lock().unwrap_or_else(|e| e.into_inner());
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
-        .arg("--serve")
-        .arg(fixtures_dir())
-        .arg("--port")
-        .arg(port.to_string())
-        .spawn()
-        .expect("spawn rustcfml --serve");
-    for _ in 0..600 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok()) {
-            return (Server(child), port);
+    // The port is free when picked but another test binary can take it before
+    // the server binds. Then our server exits ("address in use") while the
+    // readiness probe may already have reached the OTHER listener, so after the
+    // probe check the child is still alive, and pick another port if not.
+    for _attempt in 0..5 {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
+            .arg("--serve")
+            .arg(fixtures_dir())
+            .arg("--port")
+            .arg(port.to_string())
+            .spawn()
+            .expect("spawn rustcfml --serve");
+        let mut ready = false;
+        for _ in 0..600 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok()) {
+                ready = true;
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if let Ok(Some(st)) = child.try_wait() {
-            panic!("server exited early: {st}");
+        if ready {
+            std::thread::sleep(Duration::from_millis(300));
+            if child.try_wait().ok().flatten().is_none() {
+                return (Server(child), port);
+            }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    panic!("server not up");
+    panic!("could not start a server after 5 attempts");
 }
 
 fn get(port: u16, path: &str) -> Vec<u8> {
