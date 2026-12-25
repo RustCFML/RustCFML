@@ -99,7 +99,7 @@ fn bytes_of(v: &CfmlValue) -> Vec<u8> {
             .iter()
             .map(|x| x.as_string().trim().parse::<i64>().unwrap_or(0) as u8)
             .collect(),
-        other => other.as_string().into_bytes(),
+        other => cfml_common::utf16::java_bytes(other.as_string()),
     }
 }
 

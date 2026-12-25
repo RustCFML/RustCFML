@@ -124,5 +124,47 @@ assert( "Matcher.region in units", jm2.find() & "," & jm2.start(), "true,3" );
 assert( "find empty needle, astral text", find( "", E ), 1 );
 assert( "find empty needle, astral text, start 2", find( "", E, 2 ), 2 );
 assert( "find empty needle, plain text", find( "", "abc" ), 1 );
+
+// ---- Halves taken apart one unit at a time come back together ----
+function u16hex( x ) { return lCase( binaryEncode( charsetDecode( x, "utf-8" ), "hex" ) ); }
+u16s = "a" & E & "b"; u16hex_s = "61f09f988062";
+u16hi = mid( u16s, 2, 1 ); u16lo = mid( u16s, 3, 1 );
+assert( "s[i] reaches the last unit", u16s[ 4 ], "b" );
+assert( "s[i] is one unit", asc( u16s[ 2 ] ) & "," & asc( u16s[ 3 ] ), "55357,56832" );
+assertThrows( "s[i] past the last unit", function() { return u16s[ 5 ]; } );
+u16o = ""; for ( i = 1; i <= len( u16s ); i++ ) { u16o = u16o & u16s[ i ]; }
+assertTrue( "loop over s[i]", u16o == u16s );
+savecontent variable="u16o" { for ( i = 1; i <= len( u16s ); i++ ) { writeOutput( mid( u16s, i, 1 ) ); } }
+assert( "writeOutput in savecontent", u16hex( u16o ), u16hex_s );
+savecontent variable="u16o" { writeOutput( u16hi ); savecontent variable="u16in" { writeOutput( u16lo ); } writeOutput( u16in ); }
+assertTrue( "across nested savecontent", u16o == E );
+u16a = []; for ( i = 1; i <= len( u16s ); i++ ) { arrayAppend( u16a, mid( u16s, i, 1 ) ); }
+assertTrue( "arrayToList", arrayToList( u16a, "" ) == u16s );
+assertTrue( "listChangeDelims", listChangeDelims( u16hi & "," & u16lo, "", "," ) == E );
+assertTrue( "Java concat", u16hi.concat( u16lo ) == E );
+u16b = createObject( "java", "java.lang.StringBuilder" ).init( "" );
+for ( i = 1; i <= len( u16s ); i++ ) { u16b.append( mid( u16s, i, 1 ) ); }
+assertTrue( "StringBuilder.append", u16b.toString() == u16s );
+assert( "StringBuilder.length", u16b.length(), 4 );
+assert( "StringBuilder.deleteCharAt", u16hex( u16b.deleteCharAt( javacast( "int", 1 ) ).toString() ), "613f62" );
+u16n = 0; stringEach( u16s, function( c ) { u16n++; } );
+assert( "stringEach visits each unit", u16n, 4 );
+assertTrue( "stringMap", stringMap( u16s, function( c ) { return c; } ) == u16s );
+assertTrue( "stringFilter", stringFilter( u16s, function( c ) { return c != "a" && c != "b"; } ) == E );
+assert( "stringReduce", stringReduce( u16s, function( n, c ) { return n + 1; }, 0 ), 4 );
+assert( "listToArray with no delimiter", arrayLen( listToArray( u16s, "" ) ), 4 );
+
+// ---- A cut emoji never leaves as anything but "?" ----
+u16f = getTempDirectory() & createUUID() & ".txt";
+u16h = fileOpen( u16f, "write", "utf-8" ); fileWrite( u16h, left( u16s, 2 ) ); fileClose( u16h );
+assert( "through a file handle", lCase( binaryEncode( fileReadBinary( u16f ), "hex" ) ), "613f" );
+fileDelete( u16f );
+assert( "String.getBytes", arrayLen( u16hi.getBytes( "utf-8" ) ), 1 );
+if ( isRustCFML() ) {
+	u16q = queryExecute( "select hex(?) bound, hex('" & left( u16s, 2 ) & "') inlined, hex(?) whole", [ left( u16s, 2 ), u16s ], { datasource: "sqlite::memory:" } );
+	assert( "as a query parameter", u16q.bound, "613F" );
+	assert( "inside the statement", u16q.inlined, "613F" );
+	assert( "a whole emoji is untouched", u16q.whole, uCase( u16hex_s ) );
+}
 suiteEnd();
 </cfscript>

@@ -141,7 +141,7 @@ pub fn cfhttp_write_body_to_file(
     let target = dir_path.join(file_name);
     let bytes: std::borrow::Cow<[u8]> = match body {
         CfmlValue::Binary(b) => std::borrow::Cow::Borrowed(b.as_slice()),
-        other => std::borrow::Cow::Owned(other.as_string().into_bytes()),
+        other => std::borrow::Cow::Owned(crate::utf16::java_bytes(other.as_string())),
     };
     std::fs::write(&target, bytes).map_err(|e| {
         CfmlError::io_exception(format!("cannot write [{}]: {}", target.display(), e))

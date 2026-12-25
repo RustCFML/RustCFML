@@ -33,7 +33,7 @@ impl CfmlVirtualMachine {
                 // catchable `expression` error rather than dumping it.
                 for arg in &args {
                     let s = arg.to_string_strict().map_err(|e| self.wrap_error(e))?;
-                    self.output_buffer.push_str(&s);
+                    cfml_common::utf16::push_joined(&mut self.output_buffer, &s);
                 }
                 // <cfflush interval="N"> — ship the buffer once it passes N.
                 self.check_auto_flush().map_err(|e| self.wrap_error(e))?;
@@ -105,7 +105,7 @@ impl CfmlVirtualMachine {
                     for arg in &args {
                         // §3.5: the copy was pure waste — the text is immediately
                         // pushed into the output buffer and dropped.
-                        self.output_buffer.push_str(&arg.as_str_cow());
+                        cfml_common::utf16::push_joined(&mut self.output_buffer, &arg.as_str_cow());
                     }
                     self.check_auto_flush().map_err(|e| self.wrap_error(e))?;
                 }
@@ -186,7 +186,7 @@ impl CfmlVirtualMachine {
                         .create(true)
                         .append(true)
                         .open(target)
-                        .and_then(|mut f| f.write_all(rendered.as_bytes()));
+                        .and_then(|mut f| f.write_all(cfml_common::utf16::lossy_java(&rendered).as_bytes()));
                     if let Err(e) = appended {
                         return Err(CfmlError::new(
                             format!("cannot write dump to [{}]: {}", target.display(), e),
@@ -200,7 +200,7 @@ impl CfmlVirtualMachine {
                 if include_assets {
                     self.dump_assets_emitted = true;
                 }
-                self.output_buffer.push_str(&rendered);
+                cfml_common::utf16::push_joined(&mut self.output_buffer, &rendered);
                 return self.finish_dump(abort_after);
             }
 

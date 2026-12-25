@@ -327,7 +327,7 @@ fn parse_request(arg: &CfmlValue) -> Result<Request, CfmlError> {
                                 CfmlErrorType::Application,
                             ))
                         }
-                        Some(other) => other.as_string().into_bytes(),
+                        Some(other) => cfml_common::utf16::java_bytes(other.as_string()),
                     };
                     let filename = attr_string(&p, "file")
                         .filter(|f| !f.trim().is_empty())

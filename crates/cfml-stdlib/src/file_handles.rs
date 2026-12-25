@@ -281,7 +281,7 @@ pub fn write(fn_name: &'static str, args: Vec<CfmlValue>, newline: bool) -> Cfml
         Some(w) => {
             match args.get(1) {
                 Some(CfmlValue::Binary(bytes)) => w.write_all(bytes),
-                other => w.write_all(other.map(|v| v.as_string()).unwrap_or_default().as_bytes()),
+                other => w.write_all(&cfml_common::utf16::java_bytes(other.map(|v| v.as_string()).unwrap_or_default())),
             }
             .map_err(|e| io_err(fn_name, e))?;
             if newline {

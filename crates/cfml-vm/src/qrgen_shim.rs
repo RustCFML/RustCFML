@@ -230,7 +230,7 @@ pub fn dispatch(
                 "__bytes".to_string(),
                 match binary {
                     CfmlValue::Binary(b) => CfmlValue::Binary(b),
-                    other => CfmlValue::binary(other.as_string().into_bytes()),
+                    other => CfmlValue::binary(cfml_common::utf16::java_bytes(other.as_string())),
                 },
             );
             Ok(CfmlValue::strukt(stream))

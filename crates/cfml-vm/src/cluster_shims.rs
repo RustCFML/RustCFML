@@ -216,7 +216,7 @@ impl CfmlVirtualMachine {
                 let id = sub_id(object).ok_or_else(|| unsupported(CLASS, "sendMessage before init"))?;
                 let payload = match args.first() {
                     Some(CfmlValue::Binary(b)) => b.to_vec(),
-                    Some(v) => v.as_string().into_bytes(),
+                    Some(v) => cfml_common::utf16::java_bytes(v.as_string()),
                     None => Vec::new(),
                 };
                 cluster_bus::send(id, payload)

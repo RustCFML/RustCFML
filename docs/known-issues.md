@@ -595,15 +595,19 @@ starts with an empty `cfthread` scope rather than a copy of its parent's
 
 A CFML string is a Java `String`; RustCFML's is UTF-8. Position-based BIFs (`len`, `mid`,
 `left`, `right`, `find`, `findNoCase`, `findOneOf`, `reFind`/`reFindNoCase` positions and
-lengths, `insert`, `removeChars`, `asc`, `chr`, `compare`, `lJustify`/`rJustify`/`cJustify`) count
+lengths, `s[i]`, `stringEach` and its siblings, `insert`, `removeChars`, `asc`, `chr`, `compare`, `lJustify`/`rJustify`/`cJustify`) count
 UTF-16 code units: `len("😀")` is 2, `mid` can cut an astral character into its two surrogate
 halves. Text with no 4-byte UTF-8 sequence (ASCII and the whole BMP) takes the old code paths
 unchanged. A *lone* surrogate (`chr(55357)`, a cut `mid`, `deserializeJSON('"\ud83d"')`) cannot be
 a Rust `char`, so it is stored as the private-use scalar `U+10D800..U+10DFFF` (`unit + 0x100000`)
 and counts as one unit (`cfml_common::utf16`). A high half followed by a low half is joined into
-the real character by `&`, `"#a##b#"` and `&=`. On output (files, `charsetDecode`, `toBase64`,
-`urlEncodedFormat`, `hash`, HTTP and stdout) a lone surrogate is written as `?`, as Java's
-encoders do. `serializeJSON` writes every surrogate as `\uXXXX` (an astral character is a pair) and
+the real character wherever text is appended: `&`, `"#a##b#"`, `&=`, page output and
+`savecontent`, the list builders, `stringMap`/`stringFilter`, `StringBuilder` and Java `concat`.
+Wherever text leaves the engine (files and file handles, `charsetDecode`, `toBase64`,
+`urlEncodedFormat`, `hash`, HTTP, `cfhttp`, mail, S3, database statements and parameters, stdout)
+a lone surrogate is written as `?`, as Java's encoders do. New code that builds text uses
+`utf16::push_joined`/`utf16::join`, and new code that turns text into bytes uses
+`utf16::java_bytes`/`utf16::lossy_java`. `serializeJSON` writes every surrogate as `\uXXXX` (an astral character is a pair) and
 DEL as `\u007f`, as Lucee does; other non-ASCII text stays raw.
 
 Whether a string is ASCII / BMP-only / wide is cached on the string itself
@@ -622,7 +626,6 @@ Still different from Lucee:
 | List functions with a surrogate half as the delimiter (`listLen("a😀b", chr(55357))`) | the half is a delimiter | the delimiter set is chars, so a half never matches inside an astral character |
 | `replace`/`replaceNoCase`/`reverse`/`spanIncluding` with a lone surrogate | unit based | char based |
 | `encodeForHTML(chr(55357))`, `encodeForJavaScript`/`encodeForCSS` of an astral character | OWASP encoder output | unchanged from before |
-| Building an astral character back up one half at a time (`mid(s, i, 1)` in a loop into `writeOutput`, a `StringBuilder`, `listAppend`, `fileWrite`) | the halves rejoin: `len` 2, equal to the original | only `&`, `"#a##b#"` and `&=` rejoin a high half and a low half; every other builder keeps two lone-surrogate markers, so the result writes as `??` and is not equal to the original |
 
 <a id="5"></a>
 

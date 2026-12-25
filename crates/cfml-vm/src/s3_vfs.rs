@@ -208,8 +208,8 @@ impl CfmlVirtualMachine {
             "filewrite" => {
                 let body = match args.get(1) {
                     Some(CfmlValue::Binary(b)) => b.to_vec(),
-                    Some(CfmlValue::String(s)) => s.as_bytes().to_vec(),
-                    Some(v) => v.as_string().into_bytes(),
+                    Some(CfmlValue::String(s)) => cfml_common::utf16::lossy_java(s).as_bytes().to_vec(),
+                    Some(v) => cfml_common::utf16::java_bytes(v.as_string()),
                     None => return Some(Err(err("fileWrite: missing content argument"))),
                 };
                 let ct = guess_content_type(&src_key).map(|s| s.to_string());
@@ -224,8 +224,8 @@ impl CfmlVirtualMachine {
                 };
                 let addition = match args.get(1) {
                     Some(CfmlValue::Binary(b)) => b.to_vec(),
-                    Some(CfmlValue::String(s)) => s.as_bytes().to_vec(),
-                    Some(v) => v.as_string().into_bytes(),
+                    Some(CfmlValue::String(s)) => cfml_common::utf16::lossy_java(s).as_bytes().to_vec(),
+                    Some(v) => cfml_common::utf16::java_bytes(v.as_string()),
                     None => return Some(Err(err("fileAppend: missing content argument"))),
                 };
                 let mut combined = existing;

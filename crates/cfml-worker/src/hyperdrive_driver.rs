@@ -83,7 +83,7 @@ impl WireParam {
             CfmlValue::String(s) => WireParam::Str((**s).clone()),
             // A date crosses the wire as its plain text form, not `{ts '…'}`.
             CfmlValue::DateTime(d) => WireParam::Str(d.to_db_text()),
-            other => WireParam::Str(other.as_string()),
+            other => WireParam::Str(cfml_common::utf16::lossy_java(&other.as_string()).into_owned()),
         }
     }
 }

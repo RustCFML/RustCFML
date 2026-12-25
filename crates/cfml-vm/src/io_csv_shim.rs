@@ -105,7 +105,7 @@ fn append(path: &str, text: &str) -> Result<(), CfmlError> {
         .append(true)
         .open(path)
         .map_err(|e| io_error("open for writing", path, e))?;
-    f.write_all(text.as_bytes())
+    f.write_all(cfml_common::utf16::lossy_java(text).as_bytes())
         .map_err(|e| io_error("write to", path, e))
 }
 

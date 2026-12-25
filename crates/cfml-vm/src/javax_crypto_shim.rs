@@ -110,7 +110,7 @@ fn to_bytes(v: &CfmlValue) -> Vec<u8> {
             let items = a.snapshot();
             // A char[] arrives as one-character strings; a byte[] as ints.
             if items.iter().any(|e| matches!(e, CfmlValue::String(_))) {
-                items.iter().flat_map(|e| e.as_string().into_bytes()).collect()
+                items.iter().flat_map(|e| cfml_common::utf16::java_bytes(e.as_string())).collect()
             } else {
                 items
                     .iter()
@@ -122,7 +122,7 @@ fn to_bytes(v: &CfmlValue) -> Vec<u8> {
                     .collect()
             }
         }
-        other => other.as_string().into_bytes(),
+        other => cfml_common::utf16::java_bytes(other.as_string()),
     }
 }
 

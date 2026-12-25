@@ -2856,7 +2856,7 @@ fn fn_binary_decode(args: Vec<CfmlValue>) -> CfmlResult {
         "base64" => Ok(CfmlValue::binary(base64_decode_bytes(&input))),
         "utf-8" | "us-ascii" => {
             // Convert string directly to bytes
-            Ok(CfmlValue::binary(input.as_bytes().to_vec()))
+            Ok(CfmlValue::binary(cfml_common::utf16::java_bytes(input)))
         }
         _ => Err(CfmlError::runtime(format!("Unsupported encoding: {}", encoding))),
     }
@@ -2953,7 +2953,7 @@ fn url_encode_impl(s: &str, encoding: UrlEncoding) -> String {
 fn cfhttp_body_bytes(v: &CfmlValue) -> Vec<u8> {
     match v {
         CfmlValue::Binary(b) => b.to_vec(),
-        other => other.as_string().into_bytes(),
+        other => cfml_common::utf16::java_bytes(other.as_string()),
     }
 }
 
@@ -4058,7 +4058,7 @@ fn fn_array_to_list(args: Vec<CfmlValue>) -> CfmlResult {
     if let Some(CfmlValue::Array(arr)) = args.first() {
         let delimiter = get_delimiter(&args, 1);
         let items: Vec<String> = arr.iter().map(|v| v.as_string()).collect();
-        Ok(CfmlValue::string(items.join(&delimiter)))
+        Ok(CfmlValue::string(cfml_common::utf16::join(&items, &delimiter)))
     } else {
         Ok(CfmlValue::string(String::new()))
     }
@@ -7093,7 +7093,7 @@ fn fn_list_append(args: Vec<CfmlValue>) -> CfmlResult {
     if list.is_empty() {
         Ok(CfmlValue::string(value))
     } else {
-        Ok(CfmlValue::string(format!("{}{}{}", list, delimiter, value)))
+        Ok(CfmlValue::string(cfml_common::utf16::join(&[&list, &delimiter, &value], "")))
     }
 }
 
@@ -7104,7 +7104,7 @@ fn fn_list_prepend(args: Vec<CfmlValue>) -> CfmlResult {
     if list.is_empty() {
         Ok(CfmlValue::string(value))
     } else {
-        Ok(CfmlValue::string(format!("{}{}{}", value, delimiter, list)))
+        Ok(CfmlValue::string(cfml_common::utf16::join(&[&value, &delimiter, &list], "")))
     }
 }
 
@@ -7311,7 +7311,7 @@ fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
     if sort_order == "desc" {
         items.reverse();
     }
-    Ok(CfmlValue::string(items.join(&first_delim)))
+    Ok(CfmlValue::string(cfml_common::utf16::join(&items, &first_delim)))
 }
 
 fn fn_list_to_array(args: Vec<CfmlValue>) -> CfmlResult {
@@ -7331,13 +7331,13 @@ fn fn_list_to_array(args: Vec<CfmlValue>) -> CfmlResult {
                 return Ok(CfmlValue::array(vec![CfmlValue::string(String::new())]));
             }
             items.push(CfmlValue::string(String::new()));
-            for ch in list.chars() {
-                items.push(CfmlValue::string(ch.to_string()));
+            for unit in cfml_common::utf16::unit_strings(&list) {
+                items.push(CfmlValue::string(unit));
             }
             items.push(CfmlValue::string(String::new()));
         } else {
-            for ch in list.chars() {
-                items.push(CfmlValue::string(ch.to_string()));
+            for unit in cfml_common::utf16::unit_strings(&list) {
+                items.push(CfmlValue::string(unit));
             }
         }
         return Ok(CfmlValue::array(items));
@@ -7432,7 +7432,7 @@ fn fn_list_remove_duplicates(args: Vec<CfmlValue>) -> CfmlResult {
             result.push(item.to_string());
         }
     }
-    Ok(CfmlValue::string(result.join(&first_delim)))
+    Ok(CfmlValue::string(cfml_common::utf16::join(&result, &first_delim)))
 }
 
 fn fn_list_value_count(args: Vec<CfmlValue>) -> CfmlResult {
@@ -7455,7 +7455,7 @@ fn fn_list_change_delims(args: Vec<CfmlValue>) -> CfmlResult {
     let list = get_str(&args, 0);
     let new_delim = get_str(&args, 1);
     let old_delim = get_delimiter(&args, 2);
-    Ok(CfmlValue::string(cfml_list_split(&list, &old_delim).join(&new_delim)))
+    Ok(CfmlValue::string(cfml_common::utf16::join(&cfml_list_split(&list, &old_delim), &new_delim)))
 }
 
 fn fn_list_qualify(args: Vec<CfmlValue>) -> CfmlResult {
@@ -7464,7 +7464,7 @@ fn fn_list_qualify(args: Vec<CfmlValue>) -> CfmlResult {
     let delimiter = get_delimiter(&args, 2);
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
     let items: Vec<String> = cfml_list_split(&list, &delimiter).iter().map(|s| format!("{}{}{}", qualifier, s, qualifier)).collect();
-    Ok(CfmlValue::string(items.join(&first_delim)))
+    Ok(CfmlValue::string(cfml_common::utf16::join(&items, &first_delim)))
 }
 
 fn fn_list_compact(args: Vec<CfmlValue>) -> CfmlResult {
@@ -7472,7 +7472,7 @@ fn fn_list_compact(args: Vec<CfmlValue>) -> CfmlResult {
     let delimiter = get_delimiter(&args, 1);
     let first_delim = delimiter.chars().next().unwrap_or(',').to_string();
     let items: Vec<&str> = cfml_list_split(&list, &delimiter);
-    Ok(CfmlValue::string(items.join(&first_delim)))
+    Ok(CfmlValue::string(cfml_common::utf16::join(&items, &first_delim)))
 }
 
 fn fn_list_each(_args: Vec<CfmlValue>) -> CfmlResult {
@@ -9864,7 +9864,7 @@ fn fn_set_profile_string(args: Vec<CfmlValue>) -> CfmlResult {
         }
     }
 
-    std::fs::write(&path, &output).map_err(|e| {
+    std::fs::write(&path, cfml_common::utf16::java_bytes(output)).map_err(|e| {
         CfmlError::runtime(format!("setProfileString: cannot write '{}': {}", path, e))
     })?;
 
@@ -10894,10 +10894,10 @@ fn fn_charset_encode(args: Vec<CfmlValue>) -> CfmlResult {
                     })
                     .collect()
             } else {
-                CfmlValue::Array(a.clone()).as_string().into_bytes()
+                cfml_common::utf16::java_bytes(CfmlValue::Array(a.clone()).as_string())
             }
         }
-        Some(other) => other.as_string().into_bytes(),
+        Some(other) => cfml_common::utf16::java_bytes(other.as_string()),
         None => Vec::new(),
     };
     // A plain decode — no BOM sniffing (that is the file-reading rule): a leading
@@ -11534,7 +11534,7 @@ fn fn_cfhttp(args: Vec<CfmlValue>) -> CfmlResult {
                                     buf.extend_from_slice(boundary.as_bytes());
                                     buf.extend_from_slice(crlf);
                                     buf.extend_from_slice(format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", quote_param(&pname)).as_bytes());
-                                    buf.extend_from_slice(pvalue.as_bytes());
+                                    buf.extend_from_slice(cfml_common::utf16::lossy_java(&pvalue).as_bytes());
                                     buf.extend_from_slice(crlf);
                                 }
                                 "file" => {
@@ -11554,7 +11554,7 @@ fn fn_cfhttp(args: Vec<CfmlValue>) -> CfmlResult {
                                         .filter(|v| !matches!(v, CfmlValue::Null));
                                     let file_bytes = match inline {
                                         Some(CfmlValue::Binary(b)) => b.to_vec(),
-                                        Some(other) => other.as_string().into_bytes(),
+                                        Some(other) => cfml_common::utf16::java_bytes(other.as_string()),
                                         None => match cfml_common::vfs::read_regular_file(&file_path) {
                                             Ok(b) => b,
                                             Err(e) => return Err(CfmlError::runtime(format!(
@@ -11613,7 +11613,7 @@ fn fn_cfhttp(args: Vec<CfmlValue>) -> CfmlResult {
                             Some(xml)
                         } else if !form_parts.is_empty() {
                             hdrs.entry("Content-Type".to_string()).or_insert("application/x-www-form-urlencoded".to_string());
-                            Some(form_parts.join("&").into_bytes())
+                            Some(cfml_common::utf16::java_bytes(form_parts.join("&")))
                         } else {
                             None
                         }
@@ -15499,6 +15499,8 @@ fn sqlite_db_error(ctx: &str, e: rusqlite::Error) -> CfmlError {
 
 #[cfg(feature = "sqlite")]
 fn execute_sqlite(path: &str, sql: &str, params_arg: &CfmlValue, return_type: &str) -> CfmlResult {
+    // Text in the statement itself leaves the engine like a bound value.
+    let sql = &*cfml_common::utf16::lossy_java(sql);
     use rusqlite::types::Value as SqlValue;
 
     let pool = get_sqlite_pool(path)?;
@@ -15753,7 +15755,7 @@ fn cfml_to_sqlite(val: &CfmlValue) -> rusqlite::types::Value {
         CfmlValue::Bool(b) => SqlValue::Integer(if *b { 1 } else { 0 }),
         CfmlValue::Int(i) => SqlValue::Integer(*i),
         CfmlValue::Double(d) => SqlValue::Real(*d),
-        CfmlValue::String(s) => SqlValue::Text((**s).clone()),
+        CfmlValue::String(s) => SqlValue::Text(cfml_common::utf16::lossy_java(s).into_owned()),
         CfmlValue::Binary(b) => SqlValue::Blob(b.to_vec()),
         // SQLite has no date type: store the plain text form, not `{ts '…'}`.
         CfmlValue::DateTime(d) => SqlValue::Text(d.to_db_text()),
@@ -16009,6 +16011,8 @@ fn execute_mysql(
     return_type: &str,
     timeout_secs: Option<u32>,
 ) -> CfmlResult {
+    // Text in the statement itself leaves the engine like a bound value.
+    let sql = &*cfml_common::utf16::lossy_java(sql);
     // Run on the request's held connection (connection-per-request), then return
     // it to the request-scoped cache so its session state persists for the rest of
     // the request and is reset only at the request boundary. Returning the
@@ -16227,7 +16231,7 @@ fn cfml_to_mysql_value(val: &CfmlValue) -> mysql::Value {
         CfmlValue::Bool(b) => mysql::Value::from(*b),
         CfmlValue::Int(i) => mysql::Value::from(*i),
         CfmlValue::Double(d) => mysql::Value::from(*d),
-        CfmlValue::String(s) => mysql::Value::from(s.as_str()),
+        CfmlValue::String(s) => mysql::Value::from(&*cfml_common::utf16::lossy_java(s)),
         CfmlValue::Binary(b) => mysql::Value::Bytes(b.to_vec()),
         // A date binds as a MySQL date/time value (wall clock in the request
         // zone), keeping its fractional seconds; a `cf_sql_date`/`cf_sql_time`
@@ -16328,6 +16332,8 @@ fn mysql_value_to_cfml_typed(
 
 #[cfg(feature = "postgres_db")]
 fn execute_postgres(url: &str, sql: &str, params_arg: &CfmlValue, return_type: &str) -> CfmlResult {
+    // Text in the statement itself leaves the engine like a bound value.
+    let sql = &*cfml_common::utf16::lossy_java(sql);
     let pool = get_postgres_pool(url)?;
 
     // The pool does not ping on checkout (Lucee parity / remote-DB perf), so a
@@ -16841,7 +16847,7 @@ fn cfml_to_pg_param(val: &CfmlValue) -> PgParam {
         CfmlValue::Bool(b) => PgParam::Bool(*b),
         CfmlValue::Int(i) => PgParam::Int(*i),
         CfmlValue::Double(d) => PgParam::Double(*d),
-        CfmlValue::String(s) => PgParam::Text((**s).clone()),
+        CfmlValue::String(s) => PgParam::Text(cfml_common::utf16::lossy_java(s).into_owned()),
         CfmlValue::Binary(b) => PgParam::Bytes(b.to_vec()),
         CfmlValue::DateTime(d) => PgParam::Date(*d),
         // A query-column proxy stands in for its first-row scalar (defensive:
@@ -17112,6 +17118,8 @@ fn mssql_bind_named<'a>(
 
 #[cfg(feature = "mssql_db")]
 fn execute_mssql(url: &str, sql: &str, params_arg: &CfmlValue, return_type: &str) -> CfmlResult {
+    // Text in the statement itself leaves the engine like a bound value.
+    let sql = &*cfml_common::utf16::lossy_java(sql);
     // Normalize params before touching the pool.
     let (sql, params_arg) = mssql_bind_named(sql, params_arg)?;
     let sql: &str = &sql;
@@ -17231,7 +17239,7 @@ fn mssql_bind_params(params: &[CfmlValue]) -> Vec<MssqlParam> {
                 cfml_common::datetime::DateKind::DateTime => MssqlParam::DateTime(w),
             }
         }
-        other => MssqlParam::Str(other.as_string()),
+        other => MssqlParam::Str(cfml_common::utf16::lossy_java(&other.as_string()).into_owned()),
     }).collect()
 }
 
@@ -18005,6 +18013,8 @@ enum SavepointOp {
 /// Execute a query using an existing transaction connection
 #[cfg(any(feature = "sqlite", feature = "mysql_db", feature = "postgres_db", feature = "mssql_db"))]
 fn execute_with_transaction(conn: &mut TransactionConn, sql: &str, params_arg: &CfmlValue, return_type: &str) -> CfmlResult {
+    // Text in the statement itself leaves the engine like a bound value.
+    let sql = &*cfml_common::utf16::lossy_java(sql);
     // A cfstoredproc with OUT parameters inside a transaction: the same
     // statements as outside one, all on this transaction's connection.
     if return_type.starts_with(PROC_RESULT_RETURN_TYPE) {
@@ -19509,7 +19519,7 @@ fn cipher_iv_arg(args: &[CfmlValue]) -> Option<Vec<u8>> {
     match args.get(4) {
         None | Some(CfmlValue::Null) => None,
         Some(CfmlValue::Binary(b)) => Some(b.to_vec()),
-        Some(other) => Some(other.as_string().into_bytes()),
+        Some(other) => Some(cfml_common::utf16::java_bytes(other.as_string())),
     }
 }
 
@@ -21630,7 +21640,7 @@ fn fn_value_list(args: Vec<CfmlValue>) -> CfmlResult {
     // valueList canonically iterates rows on Lucee — accept both Array and QueryColumn.
     if let Some(items) = arr.as_array_or_query_column() {
         let result: Vec<String> = items.iter().map(|v| v.as_string()).collect();
-        Ok(CfmlValue::string(result.join(&delim)))
+        Ok(CfmlValue::string(cfml_common::utf16::join(&result, &delim)))
     } else {
         Ok(CfmlValue::string(arr.as_string()))
     }
@@ -21659,7 +21669,7 @@ fn fn_quoted_value_list(args: Vec<CfmlValue>) -> CfmlResult {
     let delim = args.get(1).map(|v| v.as_string()).unwrap_or_else(|| ",".to_string());
     if let Some(items) = arr.as_array_or_query_column() {
         let result: Vec<String> = items.iter().map(|v| format!("'{}'", v.as_string())).collect();
-        Ok(CfmlValue::string(result.join(&delim)))
+        Ok(CfmlValue::string(cfml_common::utf16::join(&result, &delim)))
     } else {
         Ok(CfmlValue::string(format!("'{}'", arr.as_string())))
     }
@@ -21685,7 +21695,7 @@ fn fn_list_item_trim(args: Vec<CfmlValue>) -> CfmlResult {
     let delim = get_delimiter(&args, 1);
     let items: Vec<&str> = cfml_list_split(&list, &delim);
     let trimmed: Vec<String> = items.iter().map(|s| s.trim().to_string()).collect();
-    Ok(CfmlValue::string(trimmed.join(&delim)))
+    Ok(CfmlValue::string(cfml_common::utf16::join(&trimmed, &delim)))
 }
 
 fn fn_list_index_exists(args: Vec<CfmlValue>) -> CfmlResult {
@@ -22319,9 +22329,10 @@ fn fn_cfmail(args: Vec<CfmlValue>) -> CfmlResult {
 
     let to = get_opt("to").unwrap_or_default();
     let from = get_opt("from").unwrap_or_default();
-    let subject = get_opt("subject").unwrap_or_default();
+    let on_the_wire = |s: String| cfml_common::utf16::lossy_java(&s).into_owned();
+    let subject = on_the_wire(get_opt("subject").unwrap_or_default());
     let mail_type = get_opt("type").unwrap_or_else(|| "text".into());
-    let body_text = get_opt("body").unwrap_or_default();
+    let body_text = on_the_wire(get_opt("body").unwrap_or_default());
     let cc = get_opt("cc");
     let bcc = get_opt("bcc");
     // `replyTo` / `failTo` were parsed by nothing at all — a message that asked
@@ -22395,7 +22406,7 @@ fn fn_cfmail(args: Vec<CfmlValue>) -> CfmlResult {
                             } else { None }))
                 };
                 Some((lookup("type").unwrap_or_else(|| "text".into()),
-                      lookup("body").unwrap_or_default()))
+                      cfml_common::utf16::lossy_java(&lookup("body").unwrap_or_default()).into_owned()))
             } else { None }
         }).collect()
     } else { Vec::new() };
@@ -23367,7 +23378,7 @@ pub(crate) fn fn_yaml_serialize(args: Vec<CfmlValue>) -> CfmlResult {
     if let Some(fp) = args.get(1) {
         let path = fp.as_string();
         if !path.is_empty() {
-            std::fs::write(&path, &yaml).map_err(|e| {
+            std::fs::write(&path, cfml_common::utf16::lossy_java(&yaml).as_bytes()).map_err(|e| {
                 CfmlError::runtime(format!("yamlSerialize: cannot write [{}]: {}", path, e))
             })?;
         }
@@ -23844,7 +23855,7 @@ fn fn_cfzip(args: Vec<CfmlValue>) -> CfmlResult {
                     };
                     let bytes = match content {
                         CfmlValue::Binary(b) => b.to_vec(),
-                        other => other.as_string().into_bytes(),
+                        other => cfml_common::utf16::java_bytes(other.as_string()),
                     };
                     zip_writer.start_file(&name, options).map_err(|e| CfmlError::runtime(e.to_string()))?;
                     zip_writer.write_all(&bytes).map_err(|e| CfmlError::runtime(e.to_string()))?;

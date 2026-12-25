@@ -221,6 +221,61 @@ pub fn concat(a: &str, b: &str) -> String {
     out
 }
 
+/// Append `s` to `out`, joining a surrogate pair split across the seam. Two
+/// byte tests more than `push_str` when there is nothing to join.
+#[inline]
+pub fn push_joined(out: &mut String, s: &str) {
+    let seam = out.len();
+    out.push_str(s);
+    join_seam(out, seam);
+}
+
+/// `parts.join(delim)`, joining surrogate pairs split across the seams.
+pub fn join<S: AsRef<str>>(parts: &[S], delim: &str) -> String {
+    let mut out = String::with_capacity(
+        parts.iter().map(|p| p.as_ref().len()).sum::<usize>() + delim.len() * parts.len().saturating_sub(1),
+    );
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            push_joined(&mut out, delim);
+        }
+        push_joined(&mut out, p.as_ref());
+    }
+    out
+}
+
+/// The bytes Java's UTF-8 encoder writes for `s`: use this wherever text leaves
+/// the engine as bytes, so a lone surrogate marker never does.
+pub fn java_bytes(s: String) -> Vec<u8> {
+    if let Cow::Owned(lossy) = lossy_java(&s) {
+        return lossy.into_bytes();
+    }
+    s.into_bytes()
+}
+
+/// Each code unit of `s` as a string of its own, in order: an astral character
+/// yields its two halves.
+pub fn unit_strings(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.chars().flat_map(|c| {
+        let mut buf = [0u16; 2];
+        let halves = if (c as u32) >= 0x10000 && marker_unit(c).is_none() {
+            c.encode_utf16(&mut buf);
+            [Some(lone_marker(buf[0])), Some(lone_marker(buf[1]))]
+        } else {
+            [Some(c), None]
+        };
+        halves.into_iter().flatten().map(String::from)
+    })
+}
+
+/// The code unit at 0-based index `unit`, as a string of its own.
+pub fn unit_at(s: &str, unit: usize) -> Option<String> {
+    if !has_wide(s) {
+        return s.chars().nth(unit).map(String::from);
+    }
+    unit_strings(s).nth(unit)
+}
+
 /// Java `String.compareTo` ordering (by UTF-16 code unit).
 pub fn cmp_units(a: &str, b: &str) -> Ordering {
     if !has_wide(a) && !has_wide(b) {
@@ -233,6 +288,25 @@ pub fn cmp_units(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halves_rejoin_and_units_split() {
+        let s = "a😀b";
+        let units: Vec<String> = unit_strings(s).collect();
+        assert_eq!(units.len(), 4);
+        assert_eq!(join(&units, ""), s);
+        assert_eq!(join(&units[1..3], ","), format!("{},{}", units[1], units[2]));
+        for (i, u) in units.iter().enumerate() {
+            assert_eq!(unit_at(s, i).as_ref(), Some(u));
+        }
+        assert_eq!(unit_at(s, 4), None);
+        assert_eq!(unit_at("aé", 1).as_deref(), Some("é"));
+        let mut out = String::new();
+        units.iter().for_each(|u| push_joined(&mut out, u));
+        assert_eq!(out, s);
+        assert_eq!(java_bytes(units[1].clone()), b"?");
+        assert_eq!(java_bytes(s.to_string()), s.as_bytes());
+    }
 
     #[test]
     fn wide_detection() {

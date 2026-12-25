@@ -188,7 +188,7 @@ fn java_byte_array(v: &CfmlValue) -> Vec<u8> {
                 other => other.as_string().parse::<i64>().unwrap_or(0) as u8,
             })
             .collect(),
-        other => other.as_string().into_bytes(),
+        other => cfml_common::utf16::java_bytes(other.as_string()),
     }
 }
 
@@ -944,7 +944,7 @@ pub fn handle_java_messagedigest(
             if let CfmlValue::Struct(ref shim) = object {
                 let mut current = match shim.get("__data") {
                     Some(CfmlValue::Binary(b)) => b.to_vec(),
-                    Some(other) => other.as_string().into_bytes(),
+                    Some(other) => cfml_common::utf16::java_bytes(other.as_string()),
                     None => Vec::new(),
                 };
                 match args.first() {
@@ -965,7 +965,7 @@ pub fn handle_java_messagedigest(
             if let CfmlValue::Struct(ref shim) = object {
                 let mut data = match shim.get("__data") {
                     Some(CfmlValue::Binary(b)) => b.to_vec(),
-                    Some(other) => other.as_string().into_bytes(),
+                    Some(other) => cfml_common::utf16::java_bytes(other.as_string()),
                     None => Vec::new(),
                 };
                 match args.first() {
@@ -2207,7 +2207,7 @@ pub fn handle_java_files(method: &str, args: Vec<CfmlValue>, _object: &CfmlValue
             let bytes: Vec<u8> = match args.get(1) {
                 Some(CfmlValue::Binary(b)) => b.to_vec(),
                 Some(v @ CfmlValue::Array(_)) => java_byte_array(v),
-                Some(other) => other.as_string().into_bytes(),
+                Some(other) => cfml_common::utf16::java_bytes(other.as_string()),
                 None => Vec::new(),
             };
             std::fs::write(&path, &bytes).map_err(|e| {
@@ -2685,8 +2685,8 @@ pub fn handle_java_stringbuilder(
                     Some(other) => other.as_string(),
                 };
                 match args.first() {
-                    Some(CfmlValue::String(a)) => buf.push_str(a),
-                    Some(a) => buf.push_str(&a.as_string()),
+                    Some(CfmlValue::String(a)) => cfml_common::utf16::push_joined(&mut buf, a),
+                    Some(a) => cfml_common::utf16::push_joined(&mut buf, &a.as_string()),
                     None => {}
                 }
                 shim.insert("__buffer", CfmlValue::string(buf));
@@ -2710,7 +2710,7 @@ pub fn handle_java_stringbuilder(
                     .get("__buffer")
                     .map(|x| x.as_string())
                     .unwrap_or_default();
-                Ok(CfmlValue::Int(b.len() as i64))
+                Ok(CfmlValue::Int(cfml_common::utf16::unit_len(&b) as i64))
             } else {
                 Ok(CfmlValue::Int(0))
             }
@@ -2729,20 +2729,15 @@ pub fn handle_java_stringbuilder(
         // `sb.toString()` returned the original string with no error. All of
         // them mutate in place and return the builder, matching `append`.
         //
-        // Indices are CHARACTER offsets. Java's are UTF-16 code units; they
-        // agree for the BMP-and-ASCII text these shims actually see, and a char
-        // index is never a panic risk the way a byte index would be.
+        // Indices are UTF-16 code units, as in Java.
         "insert" | "delete" | "deletecharat" | "setlength" | "replace" | "reverse" => {
             let shim = match object {
                 CfmlValue::Struct(s) => s,
                 _ => return Ok(CfmlValue::Null),
             };
-            let chars: Vec<char> = shim
-                .get("__buffer")
-                .map(|b| b.as_string())
-                .unwrap_or_default()
-                .chars()
-                .collect();
+            let text = shim.get("__buffer").map(|b| b.as_string()).unwrap_or_default();
+            let chars = cfml_common::utf16::to_units(&text);
+            let string = cfml_common::utf16::from_units;
             let len = chars.len() as i64;
             let idx = |i: usize| -> i64 {
                 args.get(i).map(|a| a.as_string().parse::<i64>().unwrap_or(0)).unwrap_or(0)
@@ -2762,7 +2757,7 @@ pub fn handle_java_stringbuilder(
                     }
                     let ins = args.get(1).map(|a| a.as_string()).unwrap_or_default();
                     let (a, b) = chars.split_at(at as usize);
-                    a.iter().collect::<String>() + &ins + &b.iter().collect::<String>()
+                    cfml_common::utf16::join(&[string(a), ins, string(b)], "")
                 }
                 "delete" => {
                     // Java clamps `end` to length rather than throwing.
@@ -2771,22 +2766,15 @@ pub fn handle_java_stringbuilder(
                     if start < 0 || start > len || end < start {
                         return Err(oob("delete", start));
                     }
-                    chars[..start as usize]
-                        .iter()
-                        .chain(chars[end as usize..].iter())
-                        .collect()
+                    string(&[&chars[..start as usize], &chars[end as usize..]].concat())
                 }
                 "deletecharat" => {
                     let at = idx(0);
                     if at < 0 || at >= len {
                         return Err(oob("deleteCharAt", at));
                     }
-                    chars
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != at as usize)
-                        .map(|(_, c)| *c)
-                        .collect()
+                    let at = at as usize;
+                    string(&[&chars[..at], &chars[at + 1..]].concat())
                 }
                 "setlength" => {
                     let n = idx(0);
@@ -2794,7 +2782,7 @@ pub fn handle_java_stringbuilder(
                         return Err(oob("setLength", n));
                     }
                     if n <= len {
-                        chars[..n as usize].iter().collect()
+                        string(&chars[..n as usize])
                     } else {
                         cfml_common::container_size::check_string_bytes_per_call(
                             "StringBuilder.setLength",
@@ -2803,8 +2791,7 @@ pub fn handle_java_stringbuilder(
                             (n - len) as u64,
                         )?;
                         // Java pads with NUL to the requested length.
-                        chars.iter().collect::<String>()
-                            + &"\0".repeat((n - len) as usize)
+                        text + &"\0".repeat((n - len) as usize)
                     }
                 }
                 "replace" => {
@@ -2814,12 +2801,10 @@ pub fn handle_java_stringbuilder(
                         return Err(oob("replace", start));
                     }
                     let rep = args.get(2).map(|a| a.as_string()).unwrap_or_default();
-                    chars[..start as usize].iter().collect::<String>()
-                        + &rep
-                        + &chars[end as usize..].iter().collect::<String>()
+                    cfml_common::utf16::join(&[string(&chars[..start as usize]), rep, string(&chars[end as usize..])], "")
                 }
-                // "reverse"
-                _ => chars.iter().rev().collect(),
+                // "reverse": Java keeps a surrogate pair in order.
+                _ => text.chars().rev().collect(),
             };
 
             shim.insert("__buffer".to_string(), CfmlValue::string(updated));

@@ -19070,7 +19070,7 @@ impl CfmlVirtualMachine {
     /// (`cfsavecontent`, `cfsilent`, a thread's own buffer) — because
     /// `output_buffer` IS the innermost of those.
     pub(crate) fn write_output_public(&mut self, text: &str) {
-        self.output_buffer.push_str(text);
+        cfml_common::utf16::push_joined(&mut self.output_buffer, text);
     }
 
     /// Run a template for its output, for a tier-3 extension.
@@ -20769,7 +20769,7 @@ impl CfmlVirtualMachine {
                             }
                             result.push(mapped.as_string());
                         }
-                        return Ok(CfmlValue::string(result.join(&first_delim)));
+                        return Ok(CfmlValue::string(cfml_common::utf16::join(&result, &first_delim)));
                     }
                     return Ok(CfmlValue::string(String::new()));
                 }
@@ -20802,7 +20802,7 @@ impl CfmlVirtualMachine {
                                 result.push(item.to_string());
                             }
                         }
-                        return Ok(CfmlValue::string(result.join(&first_delim)));
+                        return Ok(CfmlValue::string(cfml_common::utf16::join(&result, &first_delim)));
                     }
                     return Ok(CfmlValue::string(String::new()));
                 }
@@ -20931,9 +20931,9 @@ impl CfmlVirtualMachine {
                     if let (Some(str_val), Some(callback)) = (args.get(0), args.get(1)) {
                         let s = str_val.as_string();
                         let callback = callback.clone();
-                        for (i, ch) in s.chars().enumerate() {
+                        for (i, ch) in cfml_common::utf16::unit_strings(&s).enumerate() {
                             let mut cb_args = Vec::with_capacity(3);
-                            cb_args.push(CfmlValue::string(ch.to_string()));
+                            cb_args.push(CfmlValue::string(ch));
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
                             cb_args.push(str_val.clone());
                             self.closure_parent_writeback = None;
@@ -20951,9 +20951,9 @@ impl CfmlVirtualMachine {
                         let s = str_val.as_string();
                         let callback = callback.clone();
                         let mut result = String::new();
-                        for (i, ch) in s.chars().enumerate() {
+                        for (i, ch) in cfml_common::utf16::unit_strings(&s).enumerate() {
                             let mut cb_args = Vec::with_capacity(3);
-                            cb_args.push(CfmlValue::string(ch.to_string()));
+                            cb_args.push(CfmlValue::string(ch));
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
                             cb_args.push(str_val.clone());
                             self.closure_parent_writeback = None;
@@ -20962,7 +20962,7 @@ impl CfmlVirtualMachine {
                             if let Some(ref wb) = self.closure_parent_writeback {
                                 Self::write_back_to_captured_scope(&callback, wb);
                             }
-                            result.push_str(&mapped.as_string());
+                            cfml_common::utf16::push_joined(&mut result, &mapped.as_string());
                         }
                         return Ok(CfmlValue::string(result));
                     }
@@ -20973,9 +20973,9 @@ impl CfmlVirtualMachine {
                         let s = str_val.as_string();
                         let callback = callback.clone();
                         let mut result = String::new();
-                        for (i, ch) in s.chars().enumerate() {
+                        for (i, ch) in cfml_common::utf16::unit_strings(&s).enumerate() {
                             let mut cb_args = Vec::with_capacity(3);
-                            cb_args.push(CfmlValue::string(ch.to_string()));
+                            cb_args.push(CfmlValue::string(ch.clone()));
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
                             cb_args.push(str_val.clone());
                             self.closure_parent_writeback = None;
@@ -20985,7 +20985,7 @@ impl CfmlVirtualMachine {
                                 Self::write_back_to_captured_scope(&callback, wb);
                             }
                             if keep.is_true() {
-                                result.push(ch);
+                                cfml_common::utf16::push_joined(&mut result, &ch);
                             }
                         }
                         return Ok(CfmlValue::string(result));
@@ -20997,10 +20997,10 @@ impl CfmlVirtualMachine {
                         let s = str_val.as_string();
                         let mut acc = args.get(2).cloned().unwrap_or(CfmlValue::Null);
                         let callback = callback.clone();
-                        for (i, ch) in s.chars().enumerate() {
+                        for (i, ch) in cfml_common::utf16::unit_strings(&s).enumerate() {
                             let mut cb_args = Vec::with_capacity(4);
                             cb_args.push(acc.clone());
-                            cb_args.push(CfmlValue::string(ch.to_string()));
+                            cb_args.push(CfmlValue::string(ch));
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
                             cb_args.push(str_val.clone());
                             self.closure_parent_writeback = None;
@@ -21018,9 +21018,9 @@ impl CfmlVirtualMachine {
                     if let (Some(str_val), Some(callback)) = (args.get(0), args.get(1)) {
                         let s = str_val.as_string();
                         let callback = callback.clone();
-                        for (i, ch) in s.chars().enumerate() {
+                        for (i, ch) in cfml_common::utf16::unit_strings(&s).enumerate() {
                             let mut cb_args = Vec::with_capacity(3);
-                            cb_args.push(CfmlValue::string(ch.to_string()));
+                            cb_args.push(CfmlValue::string(ch));
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
                             cb_args.push(str_val.clone());
                             self.closure_parent_writeback = None;
@@ -21040,9 +21040,9 @@ impl CfmlVirtualMachine {
                     if let (Some(str_val), Some(callback)) = (args.get(0), args.get(1)) {
                         let s = str_val.as_string();
                         let callback = callback.clone();
-                        for (i, ch) in s.chars().enumerate() {
+                        for (i, ch) in cfml_common::utf16::unit_strings(&s).enumerate() {
                             let mut cb_args = Vec::with_capacity(3);
-                            cb_args.push(CfmlValue::string(ch.to_string()));
+                            cb_args.push(CfmlValue::string(ch));
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
                             cb_args.push(str_val.clone());
                             self.closure_parent_writeback = None;
@@ -25958,7 +25958,7 @@ impl CfmlVirtualMachine {
                                 if let Some(ref stdin_data) = body {
                                     if let Some(ref mut stdin) = child.stdin {
                                         use std::io::Write;
-                                        let _ = stdin.write_all(stdin_data.as_bytes());
+                                        let _ = stdin.write_all(cfml_common::utf16::lossy_java(stdin_data).as_bytes());
                                     }
                                     // Drop stdin to signal EOF
                                     child.stdin.take();
@@ -25995,7 +25995,7 @@ impl CfmlVirtualMachine {
                                             );
                                             return Ok(CfmlValue::strukt(result));
                                         } else {
-                                            self.output_buffer.push_str(&stdout);
+                                            cfml_common::utf16::push_joined(&mut self.output_buffer, &stdout);
                                             return Ok(CfmlValue::Null);
                                         }
                                     }
@@ -26713,10 +26713,10 @@ impl CfmlVirtualMachine {
                             if let Some(CfmlValue::String(content)) =
                                 tag_info.get("generatedcontent")
                             {
-                                self.output_buffer.push_str(&content);
+                                cfml_common::utf16::push_joined(&mut self.output_buffer, &content);
                             }
                         }
-                        self.output_buffer.push_str(&end_output);
+                        cfml_common::utf16::push_joined(&mut self.output_buffer, &end_output);
                     }
 
                     self.base_tag_stack.truncate(base_depth);
@@ -26893,10 +26893,10 @@ impl CfmlVirtualMachine {
                     if let Some(CfmlValue::Struct(tag_info)) = state.tag_vars.get("thistag") {
                         if let Some(CfmlValue::String(content)) = tag_info.get("generatedcontent")
                         {
-                            self.output_buffer.push_str(&content);
+                            cfml_common::utf16::push_joined(&mut self.output_buffer, &content);
                         }
                     }
-                    self.output_buffer.push_str(&end_output);
+                    cfml_common::utf16::push_joined(&mut self.output_buffer, &end_output);
 
                     // Caller write-back from end execution. Must happen BEFORE a
                     // loop re-arms: the body's next iteration has to observe the
@@ -32010,14 +32010,14 @@ impl CfmlVirtualMachine {
                         out.push(item.clone());
                     }
                 }
-                Ok(CfmlValue::string(out.join(&first_delim)))
+                Ok(CfmlValue::string(cfml_common::utf16::join(&out, &first_delim)))
             }
             "map" => {
                 let mut out = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
                     out.push(call(self, item, i)?.as_string());
                 }
-                Ok(CfmlValue::string(out.join(&first_delim)))
+                Ok(CfmlValue::string(cfml_common::utf16::join(&out, &first_delim)))
             }
             "each" => {
                 for (i, item) in items.iter().enumerate() {
@@ -33395,7 +33395,7 @@ impl CfmlVirtualMachine {
                 "concat" => {
                     let mut s = object.as_string();
                     for a in extra_args.iter() {
-                        s.push_str(&a.as_string());
+                        cfml_common::utf16::push_joined(&mut s, &a.as_string());
                     }
                     return Ok(CfmlValue::string(s));
                 }
@@ -33507,9 +33507,7 @@ impl CfmlVirtualMachine {
                     // MessageDigest shims (update/digest/isEqual) accept this
                     // array form as well as Binary. Encoding arg is ignored
                     // (Rust strings are UTF-8 already).
-                    let bytes: Vec<CfmlValue> = object
-                        .as_string()
-                        .into_bytes()
+                    let bytes: Vec<CfmlValue> = cfml_common::utf16::java_bytes(object.as_string())
                         .into_iter()
                         .map(|b| CfmlValue::Int(b as i8 as i64))
                         .collect();

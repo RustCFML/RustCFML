@@ -51,7 +51,7 @@ fn client_for_args(
 fn value_to_bytes(v: &CfmlValue, _charset: Option<&str>) -> Result<Vec<u8>, CfmlError> {
     match v {
         CfmlValue::Binary(b) => Ok(b.to_vec()),
-        CfmlValue::String(s) => Ok(s.as_bytes().to_vec()),
+        CfmlValue::String(s) => Ok(cfml_common::utf16::lossy_java(s).as_bytes().to_vec()),
         CfmlValue::Int(i) => Ok(i.to_string().into_bytes()),
         CfmlValue::Double(d) => Ok(d.to_string().into_bytes()),
         CfmlValue::Bool(b) => Ok(b.to_string().into_bytes()),

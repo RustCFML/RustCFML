@@ -157,7 +157,7 @@ pub(crate) fn op_get_property(
                 match name.lower() {
                     "len" | "length" => {
                         // CFML len() is a character count (see fn_len).
-                        stack.push(CfmlValue::Int(s.chars().count() as i64));
+                        stack.push(CfmlValue::Int(cfml_common::utf16::unit_len(s) as i64));
                     }
                     _ => stack.push(CfmlValue::Null),
                 }
@@ -535,11 +535,18 @@ pub(crate) fn op_get_index(
                 _ => None,
             };
             let ch = match n {
-                Some(n) if n >= 1 => s.chars().nth((n - 1) as usize),
+                Some(n) if n >= 1 => {
+                    let at = (n - 1) as usize;
+                    if s.enc() == cfml_common::cfmstr::Enc::Ascii {
+                        s.as_bytes().get(at).map(|b| (*b as char).to_string())
+                    } else {
+                        cfml_common::utf16::unit_at(s, at)
+                    }
+                }
                 _ => None,
             };
             match ch {
-                Some(ch) => stack.push(CfmlValue::string(ch.to_string())),
+                Some(ch) => stack.push(CfmlValue::string(ch)),
                 None => {
                     // Out-of-range / zero / non-numeric subscript —
                     // catchable, matching Lucee's message + type.
@@ -773,12 +780,12 @@ pub(crate) fn op_iter_len(stack: &mut Vec<CfmlValue>) {
     let n: i64 = match &v {
         CfmlValue::Array(a) => a.len() as i64,
         CfmlValue::Struct(s) => s.len() as i64,
-        CfmlValue::String(s) => s.chars().count() as i64,
+        CfmlValue::String(s) => cfml_common::utf16::unit_len(s) as i64,
         CfmlValue::Bool(_) | CfmlValue::Int(_) | CfmlValue::Double(_) => {
             v.as_string().chars().count() as i64
         }
         CfmlValue::Binary(b) => b.len() as i64,
-        CfmlValue::QueryColumn(..) => v.as_string().chars().count() as i64,
+        CfmlValue::QueryColumn(..) => cfml_common::utf16::unit_len(&v.as_string()) as i64,
         // A for-in over a query iterates it live (`ForInPrepare`): a row added
         // or deleted by the body is seen, as on Lucee.
         CfmlValue::Query(q) => q.row_count() as i64,
