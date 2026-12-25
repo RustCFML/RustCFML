@@ -20,7 +20,13 @@ impl Drop for Server {
     }
 }
 
+/// Held from picking a port until the server accepts on it: free ports are
+/// found by binding :0 and releasing, so two tests starting at once could be
+/// handed the same port (one server fails to bind and its requests go nowhere).
+static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn start() -> (Server, u16) {
+    let _serialised = START.lock().unwrap_or_else(|e| e.into_inner());
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_rustcfml"))
         .arg("--serve")
