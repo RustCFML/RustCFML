@@ -14966,8 +14966,13 @@ impl CfmlVirtualMachine {
                                         if !slots.is_empty() {
                                             Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
                                         }
+                                        // The by-name delivery below does that, and
+                                        // declares a `local.x` target: without it a
+                                        // plain function read `local.q` as missing.
                                         if var.contains('.') {
-                                            self.store_runtime_path(&var, result.clone(), &mut locals, effective_local_mode_modern)?;
+                                            self.pending_result_writeback
+                                                .get_or_insert_with(Vec::new)
+                                                .push((var, result.clone()));
                                         } else {
                                             locals.insert(var, result.clone());
                                         }

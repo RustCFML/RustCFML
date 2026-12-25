@@ -840,6 +840,7 @@ include "harness.cfm";
 <cf_runtest file="tags/test_cflog_file_logging.cfm" />
 <cf_runtest file="tags/test_tags_cfzip.cfm" />
 <cf_runtest file="tags/test_cfzip_empty_folders.cfm" />
+<cf_runtest file="tags/test_tag_result_into_local_scope.cfm" />
 <cf_runtest file="tags/test_tags_tld.cfm" />
 <cf_runtest file="tags/test_tags_tld_tagfile.cfm" rustcfmlOnly="true" why="Lucee does not map CFML custom tags through a .tld tag-file entry" />
 <cf_runtest file="tags/test_tags_whitespace.cfm" />

@@ -65,7 +65,12 @@ module! {
 }
 
 /// Run `source` as `<dir>/index.cfm` with `dir` as a variable.
+///
+/// One at a time: remembered "absent" answers are retired process-wide, so a
+/// neighbouring test's write could hide the stale answer a test looks for.
 fn run(name: &str, production: bool, source: &str) -> String {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("rustcfml-615-{name}-{production}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
