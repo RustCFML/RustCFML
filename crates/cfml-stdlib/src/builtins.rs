@@ -23895,6 +23895,10 @@ fn fn_cfzip(args: Vec<CfmlValue>) -> CfmlResult {
 
 #[cfg(feature = "zip_support")]
 #[cfg(not(target_arch = "wasm32"))]
+/// Add a folder's files to the archive, and an entry for each folder that adds
+/// none of its own: an empty one, or one whose files `filter` leaves out (as on
+/// Lucee). Returns whether anything was written. With `storepath="false"` the
+/// archive is flat, so folders get no entry.
 fn cfzip_add_directory(
     writer: &mut zip::ZipWriter<std::fs::File>,
     dir: &std::path::Path,
@@ -23904,8 +23908,10 @@ fn cfzip_add_directory(
     store_path: bool,
     prefix: &str,
     filter: &str,
-) -> Result<(), CfmlError> {
+) -> Result<bool, CfmlError> {
     use std::io::Read;
+
+    let mut wrote = false;
 
     let entries = std::fs::read_dir(dir)
         .map_err(|e| CfmlError::runtime(format!("cfzip: cannot read directory '{}': {}", dir.display(), e)))?;
@@ -23914,7 +23920,7 @@ fn cfzip_add_directory(
         let path = entry.path();
         if path.is_dir() {
             if recurse {
-                cfzip_add_directory(writer, &path, base, options, recurse, store_path, prefix, filter)?;
+                wrote |= cfzip_add_directory(writer, &path, base, options, recurse, store_path, prefix, filter)?;
             }
         } else {
             let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -23945,9 +23951,25 @@ fn cfzip_add_directory(
             f.read_to_end(&mut buf).map_err(|e| CfmlError::runtime(e.to_string()))?;
             writer.start_file(&archive_name, *options).map_err(|e| CfmlError::runtime(e.to_string()))?;
             std::io::Write::write_all(writer, &buf).map_err(|e| CfmlError::runtime(e.to_string()))?;
+            wrote = true;
         }
     }
-    Ok(())
+    if !wrote && store_path {
+        let rel = dir.strip_prefix(base).unwrap_or(dir);
+        let mut parts: Vec<String> = Vec::new();
+        if !prefix.is_empty() {
+            parts.push(prefix.trim_end_matches('/').to_string());
+        }
+        parts.extend(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+        // Nothing to name: the source folder itself, with no prefix.
+        if !parts.is_empty() {
+            writer
+                .add_directory(format!("{}/", parts.join("/")), *options)
+                .map_err(|e| CfmlError::runtime(e.to_string()))?;
+            wrote = true;
+        }
+    }
+    Ok(wrote)
 }
 
 #[cfg(feature = "zip_support")]

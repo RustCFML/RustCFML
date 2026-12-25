@@ -212,6 +212,7 @@ include "harness.cfm";
 <cf_runtest file="core/test_nested_null_assignment.cfm" />
 <cf_runtest file="core/test_null_support.cfm" />
 <cf_runtest file="core/test_argument_type_aliases.cfm" />
+<cf_runtest file="core/test_script_tag_attribute_commas.cfm" />
 <cf_runtest file="core/test_null_support_application_update.cfm" />
 <cf_runtest file="types/test_boolean.cfm" />
 <cf_runtest file="types/test_complex_string_coercion.cfm" />
@@ -838,6 +839,7 @@ include "harness.cfm";
 <cf_runtest file="tags/test_cflog_cfmail_attribute_interpolation.cfm" />
 <cf_runtest file="tags/test_cflog_file_logging.cfm" />
 <cf_runtest file="tags/test_tags_cfzip.cfm" />
+<cf_runtest file="tags/test_cfzip_empty_folders.cfm" />
 <cf_runtest file="tags/test_tags_tld.cfm" />
 <cf_runtest file="tags/test_tags_tld_tagfile.cfm" rustcfmlOnly="true" why="Lucee does not map CFML custom tags through a .tld tag-file entry" />
 <cf_runtest file="tags/test_tags_whitespace.cfm" />
