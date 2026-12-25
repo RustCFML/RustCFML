@@ -1988,7 +1988,9 @@ fn wide_find(haystack: &str, needle: &str, start: usize, nocase: bool) -> i64 {
         return 0;
     }
     if n.is_empty() {
-        return 0;
+        // find(): an empty needle matches at `start`, as on the narrow path and
+        // in Lucee. (Lucee's findNoCase returns 0 here; kept as it was.)
+        return if nocase { 0 } else { (start + 1) as i64 };
     }
     h[start..].windows(n.len()).position(|w| w == n.as_slice()).map_or(0, |p| (start + p + 1) as i64)
 }

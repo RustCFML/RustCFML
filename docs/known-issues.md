@@ -613,6 +613,7 @@ Still different from Lucee:
 | List functions with a surrogate half as the delimiter (`listLen("a😀b", chr(55357))`) | the half is a delimiter | the delimiter set is chars, so a half never matches inside an astral character |
 | `replace`/`replaceNoCase`/`reverse`/`spanIncluding` with a lone surrogate | unit based | char based |
 | `encodeForHTML(chr(55357))`, `encodeForJavaScript`/`encodeForCSS` of an astral character | OWASP encoder output | unchanged from before |
+| Building an astral character back up one half at a time (`mid(s, i, 1)` in a loop into `writeOutput`, a `StringBuilder`, `listAppend`, `fileWrite`) | the halves rejoin: `len` 2, equal to the original | only `&`, `"#a##b#"` and `&=` rejoin a high half and a low half; every other builder keeps two lone-surrogate markers, so the result writes as `??` and is not equal to the original |
 
 <a id="5"></a>
 

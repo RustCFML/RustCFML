@@ -92,6 +92,22 @@ pub fn unit_len(s: &str) -> usize {
     n + s.chars().filter(|c| (*c as u32) >= 0x10000 && marker_unit(*c).is_none()).count()
 }
 
+/// Byte offset of UTF-16 unit index `unit` (clamped to the end). An index that
+/// falls between the two halves of an astral char rounds up past that char.
+pub fn unit_to_byte(s: &str, unit: usize) -> usize {
+    if !has_wide(s) {
+        return s.chars().take(unit).map(char::len_utf8).sum();
+    }
+    let mut u = 0usize;
+    for (b, c) in s.char_indices() {
+        if u >= unit {
+            return b;
+        }
+        u += if marker_unit(c).is_none() && (c as u32) >= 0x10000 { 2 } else { 1 };
+    }
+    s.len()
+}
+
 /// The string as UTF-16 code units (astral chars as pairs, markers as the
 /// lone unit they stand for).
 pub fn to_units(s: &str) -> Vec<u16> {
