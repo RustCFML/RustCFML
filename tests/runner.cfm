@@ -382,6 +382,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_java_stream_collectors.cfm" />
 <cf_runtest file="stdlib/test_java_stream_concat_depth.cfm" rustcfmlOnly="true" why="a long Stream.concat chain overflows the JVM stack on Lucee" />
 <cf_runtest file="stdlib/test_java_stream_proxies.cfm" />
+<cf_runtest file="stdlib/test_java_stream_review_fixes.cfm" />
 <cf_runtest file="stdlib/test_struct_entryset_arguments_each.cfm" />
 <!--- Async kernel: runAsync/Future and _schedule (one-shot + periodic). These --->
 <!--- two suites existed but were never wired into the runner, so the GH #314 --->

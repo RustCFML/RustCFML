@@ -231,6 +231,7 @@ fn compare_natural(a: &CfmlValue, b: &CfmlValue) -> Result<Ordering, CfmlError> 
             Ok(x.encode_utf16().cmp(y.encode_utf16()))
         }
         (CfmlValue::Bool(x), CfmlValue::Bool(y)) => Ok(x.cmp(y)),
+        (CfmlValue::DateTime(x), CfmlValue::DateTime(y)) => Ok(x.epoch_nanos().cmp(&y.epoch_nanos())),
         (CfmlValue::Null, _) | (_, CfmlValue::Null) => Err(npe("Cannot compare null")),
         _ => match (as_num_strict(a), as_num_strict(b)) {
             (Some(x), Some(y)) => Ok(x.partial_cmp(&y).unwrap_or_else(|| {
@@ -245,16 +246,97 @@ fn compare_natural(a: &CfmlValue, b: &CfmlValue) -> Result<Ordering, CfmlError> 
     }
 }
 
-/// Identity of an element for `distinct()` / set membership: numbers compare by
-/// value (CFML has one number type), everything else by its string form.
+/// Identity of an element for `distinct()` / set membership / grouping keys.
+/// Numbers compare by value (CFML has one number type) but exactly, so large
+/// integers do not collapse through `f64`; dates compare by instant (to the
+/// nanosecond, not the `{ts ...}` string that drops milliseconds); binaries and
+/// containers by content; queries and component instances by identity.
 fn value_key(v: &CfmlValue) -> String {
+    let mut out = String::new();
+    write_key(v, &mut out, 0);
+    out
+}
+
+fn num_key(d: f64, out: &mut String) {
+    use std::fmt::Write;
+    if d == 0.0 {
+        out.push_str("n0");
+    } else if d.is_finite() && d.fract() == 0.0 && d.abs() < 9.2e18 {
+        let _ = write!(out, "n{}", d as i64);
+    } else {
+        let _ = write!(out, "n{}", d);
+    }
+}
+
+fn write_key(v: &CfmlValue, out: &mut String, depth: usize) {
+    use std::fmt::Write;
     match v {
-        CfmlValue::Int(i) => format!("n{}", *i as f64),
-        CfmlValue::Double(d) => format!("n{}", d),
-        CfmlValue::TimeSpan(d) => format!("n{}", d),
-        CfmlValue::Bool(b) => format!("b{}", b),
-        CfmlValue::Null => "z".to_string(),
-        other => format!("s{}", other.as_string()),
+        CfmlValue::Int(i) => {
+            let _ = write!(out, "n{}", i);
+        }
+        CfmlValue::Double(d) | CfmlValue::TimeSpan(d) => num_key(*d, out),
+        CfmlValue::Bool(b) => {
+            let _ = write!(out, "b{}", b);
+        }
+        CfmlValue::Null => out.push('z'),
+        CfmlValue::DateTime(d) => {
+            let _ = write!(out, "d{}", d.epoch_nanos());
+        }
+        CfmlValue::Binary(b) => {
+            out.push_str("x[");
+            for byte in b.iter() {
+                let _ = write!(out, "{:02x}", byte);
+            }
+            out.push(']');
+        }
+        CfmlValue::Array(a) if depth < 24 => {
+            out.push_str("a[");
+            for e in a.snapshot() {
+                write_key(&e, out, depth + 1);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        CfmlValue::Struct(s) if depth < 24 => {
+            let mut entries: Vec<(String, CfmlValue)> =
+                s.snapshot().iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect();
+            entries.sort_by(|x, y| x.0.cmp(&y.0));
+            out.push_str("t{");
+            for (k, e) in entries {
+                let _ = write!(out, "{}:{}=", k.len(), k);
+                write_key(&e, out, depth + 1);
+                out.push(',');
+            }
+            out.push('}');
+        }
+        CfmlValue::Array(a) => {
+            let _ = write!(out, "p{}", a.backing_ptr());
+        }
+        CfmlValue::Struct(s) => {
+            let _ = write!(out, "p{}", s.backing_ptr());
+        }
+        CfmlValue::Query(q) => {
+            let _ = write!(out, "q{}", q.backing_ptr());
+        }
+        #[cfg(feature = "component-instance")]
+        CfmlValue::Instance(inst) => {
+            let _ = write!(out, "i{}", std::sync::Arc::as_ptr(inst) as *const () as usize);
+        }
+        CfmlValue::Component(c) if depth < 24 => {
+            let _ = write!(out, "c{}:", c.name);
+            let mut entries: Vec<(String, CfmlValue)> =
+                c.properties.iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect();
+            entries.sort_by(|x, y| x.0.cmp(&y.0));
+            for (k, e) in entries {
+                let _ = write!(out, "{}:{}=", k.len(), k);
+                write_key(&e, out, depth + 1);
+                out.push(',');
+            }
+        }
+        other => {
+            let s = other.as_string();
+            let _ = write!(out, "s{}:{}", s.len(), s);
+        }
     }
 }
 
@@ -650,8 +732,13 @@ fn cancelled_from(stages: &[StageRun], i: usize) -> bool {
 
 type Emit<'a> = &'a mut dyn FnMut(&mut CfmlVirtualMachine, CfmlValue) -> Result<bool, CfmlError>;
 
-fn is_missing_fn(e: &CfmlError) -> bool {
-    e.message.contains("has no function with name")
+/// Did `e` come from the component lacking the function `name` itself? An error
+/// of the same shape raised from inside the method (it calling something else
+/// that does not exist) must propagate, not trigger the SAM fallback.
+fn is_missing_fn(e: &CfmlError, name: &str) -> bool {
+    e.message
+        .to_lowercase()
+        .contains(&format!("has no function with name [{}]", name.to_lowercase()))
 }
 
 impl CfmlVirtualMachine {
@@ -676,7 +763,7 @@ impl CfmlVirtualMachine {
                 }
                 let mut a = args.clone();
                 match self.call_member_function(&target, &sam, &mut a, None, loc) {
-                    Err(e) if is_missing_fn(&e) => {
+                    Err(e) if is_missing_fn(&e, &sam) => {
                         // A proxy declared for e.g. LongBinaryOperator around a CFC
                         // that only has `apply` (cbproxies' BinaryOperator): a
                         // single-method CFC can only be meant for its own method.
@@ -689,7 +776,7 @@ impl CfmlVirtualMachine {
                             }
                             let mut a = args.clone();
                             match self.call_member_function(&target, alt, &mut a, None, loc) {
-                                Err(e2) if is_missing_fn(&e2) => continue,
+                                Err(e2) if is_missing_fn(&e2, alt) => continue,
                                 other => return other,
                             }
                         }
@@ -905,30 +992,39 @@ impl CfmlVirtualMachine {
         };
         match act {
             Act::Pass(v) => {
-                let go = self.push_stage(stages, i + 1, v, loc, emit)?;
-                Ok(go && !cancelled_from(stages, i))
+                self.push_stage(stages, i + 1, v, loc, emit)
             }
-            Act::Drop => Ok(!cancelled_from(stages, i)),
+            Act::Drop => Ok(true),
             Act::Buffered => Ok(true),
             Act::Stream(s) => {
                 if matches!(s, CfmlValue::Null) {
                     return Ok(true);
                 }
+                if native_of(&s, "__pipe").is_none() {
+                    return Err(class_cast(&s, "java.util.stream.BaseStream"));
+                }
                 let (p, shared) = take_pipeline(&s)?;
                 let mut inner = runner_of(p);
+                // `hard`: the terminal asked to stop. The inner stream's own
+                // limit/takeWhile only ends that inner stream, never the outer one.
+                let mut hard = false;
                 let r = {
                     let st = &mut *stages;
+                    let hard = &mut hard;
                     let mut sink = |vm: &mut CfmlVirtualMachine, x: CfmlValue| -> Result<bool, CfmlError> {
                         let r = vm.push_stage(st, i + 1, x, loc, emit)?;
+                        if !r {
+                            *hard = true;
+                        }
                         Ok(r && !cancelled_from(st, i + 1))
                     };
                     self.drive(&mut inner, loc, &mut sink)
                 };
                 // The mapped stream is closed after its contents are used.
                 let closed = self.run_close_handlers(&shared, loc);
-                let go = r?;
+                r?;
                 closed?;
-                Ok(go && !cancelled_from(stages, i))
+                Ok(!hard)
             }
         }
     }
@@ -944,11 +1040,16 @@ impl CfmlVirtualMachine {
                         break;
                     }
                     let st = &mut *stages;
+                    let mut hard = false;
                     let mut sink = |vm: &mut CfmlVirtualMachine, x: CfmlValue| -> Result<bool, CfmlError> {
                         let r = vm.push_stage(st, 0, x, loc, emit)?;
+                        if !r {
+                            hard = true;
+                        }
                         Ok(r && !cancelled_from(st, 0))
                     };
-                    go = self.drive(part, loc, &mut sink)?;
+                    self.drive(part, loc, &mut sink)?;
+                    go = !hard;
                 }
             }
             other => loop {
@@ -1734,7 +1835,7 @@ impl CfmlVirtualMachine {
             "asdoublestream" if kind == Kind::Int || kind == Kind::Long => {
                 chain(object, Kind::Double, Stage::Convert(Kind::Double))
             }
-            "flatmap" if kind == Kind::Obj => chain(object, Kind::Obj, Stage::FlatMap(fnarg(0)?)),
+            "flatmap" => chain(object, kind, Stage::FlatMap(fnarg(0)?)),
             "distinct" => chain(object, kind, Stage::Distinct),
             "sorted" => {
                 let c = args.first().cloned().filter(|c| !matches!(c, CfmlValue::Null));
