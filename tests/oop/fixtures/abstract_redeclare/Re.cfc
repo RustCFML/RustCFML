@@ -1,1 +1,1 @@
-abstract component extends="Con" { abstract public string function f(required string a); }
+abstract component extends="Implemented" { abstract public string function f(required string a); }
