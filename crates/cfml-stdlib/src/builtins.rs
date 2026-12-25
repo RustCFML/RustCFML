@@ -18828,7 +18828,12 @@ fn fn_cfdirectory(args: Vec<CfmlValue>) -> CfmlResult {
         "create" => {
             let create_path = get_ci(opts, "createpath").map_or(true, |v| v.is_true());
             let skip = get_ci(opts, "nameconflict")
-                .is_some_and(|v| v.as_string().trim().eq_ignore_ascii_case("skip"));
+                .is_some_and(|v| {
+                    // Lucee reads "ignore" as "skip" (FileUtil.toNameConflict).
+                    let v = v.as_string();
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("skip") || v.eq_ignore_ascii_case("ignore")
+                });
             create_directory("cfdirectory create", &directory, create_path, skip)
         }
         "delete" => {

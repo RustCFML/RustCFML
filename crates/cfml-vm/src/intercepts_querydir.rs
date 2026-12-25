@@ -200,7 +200,7 @@ impl CfmlVirtualMachine {
     ) -> Result<Vec<(String, String, bool)>, CfmlError> {
         let mut kept = Vec::new();
         for (name, full, is_dir) in self.collect_directory_entries(path, recurse)? {
-            if entry_type.admits(is_dir) && self.call_directory_filter(filter, &full, is_dir)? {
+            if entry_type.admits(is_dir, || self.vfs.is_file(&full)) && self.call_directory_filter(filter, &full, is_dir)? {
                 kept.push((name, full, is_dir));
             }
         }

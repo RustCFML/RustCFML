@@ -154,11 +154,14 @@ impl EntryType {
         }
     }
 
-    pub fn admits(self, is_dir: bool) -> bool {
+    /// Whether an entry of this kind passes the `type` gate. `is_file` is only
+    /// consulted for `type="file"`: a dangling link (or socket, FIFO) is neither
+    /// a file nor a directory, so Lucee lists it under `all` only.
+    pub fn admits(self, is_dir: bool, is_file: impl FnOnce() -> bool) -> bool {
         match self {
             EntryType::All => true,
             EntryType::Dir => is_dir,
-            EntryType::File => !is_dir,
+            EntryType::File => !is_dir && is_file(),
         }
     }
 }
