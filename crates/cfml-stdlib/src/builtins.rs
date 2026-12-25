@@ -8238,6 +8238,7 @@ pub fn fn_deserialize_json(args: Vec<CfmlValue>) -> CfmlResult {
     // When false, a {COLUMNS, DATA} object is reconstructed into a native Query
     // (the inverse of serializeJSON(query, …)) — matching Lucee/ACF. GH #232.
     let strict = args.get(1).map(|v| v.is_true()).unwrap_or(true);
+    let mut from_lenient = false;
     let value = match serde_json::from_str::<serde_json::Value>(&json) {
         Ok(value) => value,
         // Strict RFC-8259 parsing failed. Lucee/ACF `deserializeJSON` is lenient —
@@ -8246,7 +8247,7 @@ pub fn fn_deserialize_json(args: Vec<CfmlValue>) -> CfmlResult {
         // match the reference engine instead of rejecting valid-per-CFML input.
         // On lenient failure, surface the original strict error text (Lucee still
         // rejects genuinely malformed JSON such as `{a:1 b:2}`).
-        Err(strict_err) => parse_lenient_json(&json).map_err(|lenient_err| {
+        Err(strict_err) => parse_lenient_json(&json).map(|v| { from_lenient = true; v }).map_err(|lenient_err| {
             // The depth limit is the lenient parser's own finding (serde_json
             // gave up at ITS limit, 128, long before): report it as such, not
             // as "Invalid JSON".
@@ -8257,7 +8258,7 @@ pub fn fn_deserialize_json(args: Vec<CfmlValue>) -> CfmlResult {
             }
         })?,
     };
-    Ok(serde_json_to_cfml_strict(value, strict))
+    Ok(serde_json_to_cfml(value, strict, from_lenient))
 }
 
 /// Maximum container nesting `deserializeJSON`/`isJSON` accept. serde_json's
@@ -8265,13 +8266,19 @@ pub fn fn_deserialize_json(args: Vec<CfmlValue>) -> CfmlResult {
 /// NO limit, so `deserializeJSON(repeatString("[", 200000) & …)` went straight
 /// through it and overflowed the native stack — an abort of the whole server,
 /// not an error. 512 is well above any JSON a real API exchanges and well
-/// inside what the thread's stack holds (`serde_json_to_cfml_strict` and the
+/// inside what the thread's stack holds (`serde_json_to_cfml` and the
 /// `serde_json::Value` drop recurse to the same depth).
 pub const JSON_MAX_DEPTH: usize = 512;
 const JSON_TOO_DEEP: &str = "JSON nesting too deep";
 /// Single-key object standing in for an out-of-range JSON number (`1E400`) between
-/// the lenient parser and `serde_json_to_cfml_strict`; the bool is the sign.
+/// the lenient parser and `serde_json_to_cfml`; the bool is the sign.
 const JSON_INFINITY_MARKER: &str = "\u{0}rustcfml:infinity";
+/// Prefix of every internal key. The lenient parser prefixes a user key that
+/// starts with it by `JSON_ESCAPE_PREFIX`, so user JSON can never produce the
+/// marker key; `serde_json_to_cfml` strips the escape again. Input that strict
+/// `serde_json` accepted never goes through the marker at all (`from_lenient`).
+const JSON_INTERNAL_KEY_PREFIX: &str = "\u{0}rustcfml:";
+const JSON_ESCAPE_PREFIX: &str = "\u{0}rustcfml:esc:";
 
 /// Lenient (Lucee/ACF-compatible) JSON parser used only as a fallback when strict
 /// `serde_json` parsing fails. Matches Lucee 7's `deserializeJSON` leniency set:
@@ -8355,6 +8362,11 @@ fn parse_lenient_object(chars: &[char], pos: &mut usize, depth: usize) -> Result
         }
         *pos += 1; // consume ':'
         let val = parse_lenient_value(chars, pos, depth)?;
+        let key = if key.starts_with(JSON_INTERNAL_KEY_PREFIX) {
+            format!("{}{}", JSON_ESCAPE_PREFIX, key)
+        } else {
+            key
+        };
         map.insert(key, val);
         skip_ws_comments(chars, pos);
         if *pos >= chars.len() {
@@ -8527,7 +8539,7 @@ fn parse_lenient_literal(chars: &[char], pos: &mut usize) -> Result<serde_json::
                     // A numeric literal beyond the double range (`1E400`) parses to
                     // +/-Infinity, which Lucee returns as an Infinity double. A
                     // `serde_json::Value` cannot hold it, so carry it as a marker
-                    // that `serde_json_to_cfml_strict` turns back into the double.
+                    // that `serde_json_to_cfml` turns back into the double.
                     // Only digits/sign/dot/exponent qualify: `inf`, `infinity` and
                     // `NaN` also parse as f64 in Rust but are not JSON numbers.
                     None if f.is_infinite()
@@ -8557,6 +8569,7 @@ fn parse_lenient_literal(chars: &[char], pos: &mut usize) -> Result<serde_json::
 fn try_query_from_json_object(
     obj: &serde_json::Map<String, serde_json::Value>,
     strict: bool,
+    from_lenient: bool,
 ) -> Option<CfmlValue> {
     let find = |name: &str| obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v);
     let columns_val = find("COLUMNS")?;
@@ -8580,7 +8593,7 @@ fn try_query_from_json_object(
                 let mut r = ValueMap::default();
                 for (i, col) in columns.iter().enumerate() {
                     let cell = cells.get(i).cloned().unwrap_or(serde_json::Value::Null);
-                    r.insert(col.clone(), serde_json_to_cfml_strict(cell, strict));
+                    r.insert(col.clone(), serde_json_to_cfml(cell, strict, from_lenient));
                 }
                 rows.push(r);
             }
@@ -8600,7 +8613,7 @@ fn try_query_from_json_object(
                 let mut r = ValueMap::default();
                 for (ci, col) in columns.iter().enumerate() {
                     let cell = col_arrays[ci].get(ri).cloned().unwrap_or(serde_json::Value::Null);
-                    r.insert(col.clone(), serde_json_to_cfml_strict(cell, strict));
+                    r.insert(col.clone(), serde_json_to_cfml(cell, strict, from_lenient));
                 }
                 rows.push(r);
             }
@@ -8610,7 +8623,7 @@ fn try_query_from_json_object(
     Some(CfmlValue::Query(CfmlQuery::from_parts(columns, rows)))
 }
 
-fn serde_json_to_cfml_strict(value: serde_json::Value, strict: bool) -> CfmlValue {
+fn serde_json_to_cfml(value: serde_json::Value, strict: bool, from_lenient: bool) -> CfmlValue {
     match value {
         serde_json::Value::Null => CfmlValue::Null,
         serde_json::Value::Bool(b) => CfmlValue::Bool(b),
@@ -8625,10 +8638,10 @@ fn serde_json_to_cfml_strict(value: serde_json::Value, strict: bool) -> CfmlValu
         }
         serde_json::Value::String(s) => CfmlValue::string_scanned(s),
         serde_json::Value::Array(arr) => {
-            CfmlValue::array(arr.into_iter().map(|v| serde_json_to_cfml_strict(v, strict)).collect())
+            CfmlValue::array(arr.into_iter().map(|v| serde_json_to_cfml(v, strict, from_lenient)).collect())
         }
         serde_json::Value::Object(obj) => {
-            if obj.len() == 1 {
+            if from_lenient && obj.len() == 1 {
                 if let Some(serde_json::Value::Bool(positive)) = obj.get(JSON_INFINITY_MARKER) {
                     return CfmlValue::Double(if *positive { f64::INFINITY } else { f64::NEG_INFINITY });
                 }
@@ -8637,13 +8650,17 @@ fn serde_json_to_cfml_strict(value: serde_json::Value, strict: bool) -> CfmlValu
             // DATA} envelope (Lucee/ACF query-JSON round trip); strict mapping
             // (the default) always keeps it a struct.
             if !strict {
-                if let Some(q) = try_query_from_json_object(&obj, strict) {
+                if let Some(q) = try_query_from_json_object(&obj, strict, from_lenient) {
                     return q;
                 }
             }
             let mut map = ValueMap::default();
             for (k, v) in obj {
-                map.insert(k, serde_json_to_cfml_strict(v, strict));
+                let k = match k.strip_prefix(JSON_ESCAPE_PREFIX) {
+                    Some(user_key) if from_lenient => user_key.to_string(),
+                    _ => k,
+                };
+                map.insert(k, serde_json_to_cfml(v, strict, from_lenient));
             }
             CfmlValue::strukt(map)
         }

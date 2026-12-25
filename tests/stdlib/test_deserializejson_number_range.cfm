@@ -22,5 +22,21 @@ assert("0.1 is unchanged", serializeJSON(0.1), "0.1");
 assert("a short decimal in an array", serializeJSON([ 1.5, 2.25, -0.5 ]), "[1.5,2.25,-0.5]");
 assert("an integral double keeps its digits", serializeJSON(1e22), "10000000000000000000000");
 
+// User JSON must never be mistaken for the engine's internal infinity marker
+// (a single key chr(0) & "rustcfml:infinity" holding a boolean).
+k = chr(0) & "rustcfml:infinity";
+d = deserializeJSON('{"\u0000rustcfml:infinity":true}');
+assertTrue("a marker-shaped object stays a struct (strict JSON)", isStruct(d));
+assertTrue("marker-shaped key kept (strict JSON)", structKeyExists(d, k));
+d = deserializeJSON('{"\u0000rustcfml:infinity":false,}');
+assertTrue("a marker-shaped object stays a struct (lenient JSON)", isStruct(d));
+assertTrue("marker-shaped key kept (lenient JSON)", structKeyExists(d, k));
+assert("marker-shaped value kept (lenient JSON)", d[k], false);
+d = deserializeJSON("{'\u0000rustcfml:esc:x':1,}");
+assert("an escape-shaped key is kept verbatim (lenient JSON)", structKeyList(d), chr(0) & "rustcfml:esc:x");
+d = deserializeJSON('[1e400,{"\u0000rustcfml:infinity":true,}]');
+assertTrue("a real overflow next to a marker-shaped object", d[1] > 1.7976931348623157e308);
+assertTrue("the marker-shaped object next to a real overflow", isStruct(d[2]));
+
 suiteEnd();
 </cfscript>
