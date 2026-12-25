@@ -39,6 +39,13 @@ pub fn any_function_modifier() -> bool {
     ANY_FN_MODIFIER.load(Ordering::Relaxed)
 }
 
+/// Record that a function with an `abstract` / `final` modifier exists in this
+/// process without compiling it: a function loaded from the bytecode cache
+/// never passes through `finalize()`, so the disk-cache loader calls this.
+pub fn note_function_modifier() {
+    ANY_FN_MODIFIER.store(true, Ordering::Relaxed);
+}
+
 pub fn next_global_fn_id() -> u32 {
     NEXT_GLOBAL_FN_ID.fetch_add(1, Ordering::Relaxed)
 }
