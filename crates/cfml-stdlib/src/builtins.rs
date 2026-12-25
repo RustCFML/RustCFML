@@ -10483,10 +10483,10 @@ fn file_info_struct(path_str: &str) -> CfmlResult {
     };
     #[cfg(not(unix))]
     let mode: Option<u32> = None;
-    let readable = std::fs::File::open(path).is_ok();
+    let (readable, writable) = access_rights(&path_str, &meta);
     info.insert("execute".to_string(), CfmlValue::Bool(mode.is_some_and(|m| m & 0o111 != 0)));
     info.insert("read".to_string(), CfmlValue::Bool(readable));
-    info.insert("write".to_string(), CfmlValue::Bool(!meta.permissions().readonly()));
+    info.insert("write".to_string(), CfmlValue::Bool(writable));
     if let Ok(created) = meta.created() {
         info.insert(
             "fileCreated".to_string(),
