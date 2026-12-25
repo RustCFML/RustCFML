@@ -15893,7 +15893,14 @@ impl CfmlVirtualMachine {
                     }
                     ops::access::op_get_property(self, &mut stack, &mut ip, &locals, name, false)?;
                 }
-                BytecodeOp::LoadStaticHolder(name) => { ops::frame::op_load_static_holder(self, &mut stack, &locals, name)?; }
+                BytecodeOp::LoadStaticHolder(name) => {
+                    // A static block that threw raises on this first load; route it
+                    // through the try handler so `try { Cls::m() } catch(any e)` and
+                    // `finally` in the same function see it.
+                    if let Err(e) = ops::frame::op_load_static_holder(self, &mut stack, &locals, name) {
+                        ip = self.route_call_error(e, &mut stack)?;
+                    }
+                }
                 BytecodeOp::GetStaticProperty(member) => ops::value::op_get_static_property(&mut stack, member),
                 BytecodeOp::SetProperty(name) => {
                     // Routed through the try handler rather than `?`-propagated:

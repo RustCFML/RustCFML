@@ -67,6 +67,18 @@ stt_write( "AfterNew.cfc", 'component {
     static { request.stlog.append( "AfterNew static" ); throw( type = "probe.a", message = "afternew static failed" ); }
     static function sf() { return "sf"; }
 }' );
+stt_write( "Sf2.cfc", 'component {
+    static { request.stlog.append( "Sf2 static" ); throw( type = "probe.s2", message = "sf2 static failed" ); }
+    static function sf() { return "sf"; }
+}' );
+// Cls::m() inside try/catch/finally of the SAME frame: the error must reach that catch.
+stt_write( "sftry.cfm", chr( 60 ) & 'cfscript>
+request.sfCaught = "none"; request.sfFinally = false; request.sfAfter = false;
+try { request.sfVal = @DOT@Sf2::sf(); }
+catch ( any e ) { request.sfCaught = e.type & "|" & e.message; }
+finally { request.sfFinally = true; }
+request.sfAfter = true;
+' & chr( 60 ) & '/cfscript>' );
 stt_write( "sfdrv.cfm", chr( 60 ) & 'cfset request.sfResult = @DOT@Sf::sf()>' );
 stt_write( "sfafter.cfm", chr( 60 ) & 'cfset request.sfResult = @DOT@AfterNew::sf()>' );
 
@@ -144,6 +156,11 @@ assert( "Sf block ran once", stt_count( "Sf static" ), 1 );
 assert( "new raises first", stt_try( function() { new "#stt_dot#AfterNew"(); } ), "probe.a|afternew static failed|" );
 assert( "Cls::sf() after the failed new succeeds", stt_try( function() { include "#stt_ns#/sfafter.cfm"; } ), "OK" );
 assert( "AfterNew block ran once", stt_count( "AfterNew static" ), 1 );
+
+include "#stt_ns#/sftry.cfm";
+assert( "Cls::sf() raises into a try/catch in the same frame", request.sfCaught, "probe.s2|sf2 static failed" );
+assert( "finally ran for it", request.sfFinally, true );
+assert( "execution continued after the try", request.sfAfter, true );
 
 } finally {
     directoryDelete( stt_dir, true );
