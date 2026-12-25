@@ -679,6 +679,7 @@ impl Parser {
                     let attr = self.extract_identifier()?.to_lowercase();
                     self.advance(); // consume '='
                     let val = self.parse_expression()?;
+                    self.skip_attr_comma();
                     if attr == "template" {
                         template_expr = Some(val);
                     }
@@ -810,7 +811,10 @@ impl Parser {
                             let key = self.extract_identifier()?;
                             self.advance(); // consume '='
                             match self.parse_expression() {
-                                Ok(v) => attrs.push((key, v)),
+                                Ok(v) => {
+                                    attrs.push((key, v));
+                                    self.skip_attr_comma();
+                                }
                                 Err(_) => break,
                             }
                         } else {
@@ -899,6 +903,7 @@ impl Parser {
                     let attr_name = self.extract_identifier()?;
                     self.advance(); // consume =
                     let attr_value = self.parse_expression()?;
+                    self.skip_attr_comma();
                     attrs.push((attr_name.to_lowercase(), attr_value));
                 } else {
                     break;
@@ -1039,6 +1044,7 @@ impl Parser {
                     let key = self.extract_identifier()?.to_lowercase();
                     self.advance(); // consume =
                     let value = self.parse_expression()?;
+                    self.skip_attr_comma();
                     match key.as_str() {
                         "component" => component_expr = Some(value),
                         "method" => method_expr = Some(value),
@@ -1073,6 +1079,7 @@ impl Parser {
                                 let k = self.extract_identifier()?.to_lowercase();
                                 self.advance(); // consume =
                                 let v = self.parse_expression()?;
+                                self.skip_attr_comma();
                                 if k == "name" {
                                     arg_name = Some(v);
                                 } else if k == "value" {
@@ -1315,6 +1322,7 @@ impl Parser {
                             let attr_name = self.extract_identifier()?.to_lowercase();
                             self.advance(); // consume =
                             let attr_value = self.parse_expression()?;
+                            self.skip_attr_comma();
                             attrs.push((attr_name, attr_value));
                         } else {
                             break;
@@ -1431,6 +1439,7 @@ impl Parser {
                         let attr_name = self.extract_identifier()?;
                         self.advance(); // consume =
                         let attr_value = self.parse_expression()?;
+                        self.skip_attr_comma();
                         attrs.push((attr_name.to_lowercase(), attr_value));
                     } else {
                         break;
@@ -1588,6 +1597,7 @@ impl Parser {
                     let attr_name = self.extract_identifier()?;
                     self.advance(); // consume =
                     let attr_value = self.parse_expression()?;
+                    self.skip_attr_comma();
                     if attr_name.to_lowercase() == "variable" {
                         explicit_target = true;
                         // The variable= target may be unqualified ("cap"), scope-
@@ -1754,7 +1764,10 @@ impl Parser {
                                 let key = self.extract_tag_attr_key()?;
                                 self.advance(); // consume '='
                                 match self.parse_expression() {
-                                    Ok(v) => attrs.push((key, v)),
+                                    Ok(v) => {
+                                        attrs.push((key, v));
+                                        self.skip_attr_comma();
+                                    }
                                     Err(_) => break,
                                 }
                             } else {
@@ -1787,7 +1800,10 @@ impl Parser {
                     let key = self.extract_identifier()?;
                     self.advance(); // consume =
                     match self.parse_expression() {
-                        Ok(v) => attrs.push((key, v)),
+                        Ok(v) => {
+                            attrs.push((key, v));
+                            self.skip_attr_comma();
+                        }
                         Err(_) => break,
                     }
                 }
@@ -1888,6 +1904,7 @@ impl Parser {
                         let pname = self.extract_identifier()?;
                         self.advance(); // =
                         let pvalue = self.parse_expression()?;
+                        self.skip_attr_comma();
                         pairs.push((
                             Expression::Literal(Literal {
                                 value: LiteralValue::String(pname.to_lowercase()),
@@ -1943,6 +1960,7 @@ impl Parser {
                         let pname = self.extract_tag_attr_key()?;
                         self.advance(); // =
                         let pvalue = self.parse_expression()?;
+                        self.skip_attr_comma();
                         pairs.push((
                             Expression::Literal(Literal {
                                 value: LiteralValue::String(pname.to_lowercase()),
@@ -2012,6 +2030,7 @@ impl Parser {
                         let pname = self.extract_tag_attr_key()?;
                         self.advance(); // =
                         let pvalue = self.parse_expression()?;
+                        self.skip_attr_comma();
                         if pname.eq_ignore_ascii_case("name") {
                             name_expr = Some(pvalue);
                         } else if pname.eq_ignore_ascii_case("resultset") {
@@ -2847,6 +2866,7 @@ impl Parser {
                     let key = self.extract_identifier()?;
                     self.advance(); // consume =
                     let value = self.parse_expression()?;
+                    self.skip_attr_comma();
                     attrs.push((key.to_lowercase(), value));
                 } else {
                     break;
@@ -3647,6 +3667,7 @@ impl Parser {
                 let attr_name = self.extract_identifier()?.to_lowercase();
                 self.advance(); // consume =
                 let attr_value = self.parse_expression()?;
+                self.skip_attr_comma();
                 match attr_name.as_str() {
                     "name" => name_expr = Some(attr_value),
                     "default" => default_expr = Some(attr_value),
@@ -3895,6 +3916,18 @@ impl Parser {
         stmts.extend(body.unwrap_or_default());
         stmts.push(call("__cftag_end", Vec::new()));
         CfmlNode::Statement(Statement::Output(Output { body: stmts, location: loc }))
+    }
+
+    /// Consume the optional comma after one attribute of a statement-form script
+    /// tag: `lock name="l", timeout=5 { … }`. Lucee takes commas, spaces or a mix,
+    /// and one trailing comma before the body, but not `,,` or a leading comma.
+    fn skip_attr_comma(&mut self) {
+        if self.check(&Token::Comma)
+            && (matches!(self.peek(1), Token::LBrace)
+                || (self.is_tag_attr_key_at(1) && matches!(self.peek(2), Token::Equal)))
+        {
+            self.advance();
+        }
     }
 
     fn parse_tag_call_attrs(&mut self) -> Result<Vec<(String, Expression)>, ParseError> {
@@ -5199,6 +5232,7 @@ impl Parser {
                 let key = self.extract_identifier()?;
                 self.consume(&Token::Equal)?;
                 let value = self.parse_expression()?;
+                self.skip_attr_comma();
                 attrs.push((key, value));
             } else {
                 break;
