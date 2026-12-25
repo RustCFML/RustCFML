@@ -6506,6 +6506,19 @@ fn fn_int(args: Vec<CfmlValue>) -> CfmlResult {
     Ok(CfmlValue::Int(n.floor() as i64))
 }
 
+/// A number for a Java `double`, or the cast error Lucee raises.
+fn double_strict(v: &CfmlValue) -> Result<f64, CfmlError> {
+    match v.query_column_scalar() {
+        CfmlValue::Double(d) | CfmlValue::TimeSpan(d) => Ok(*d),
+        CfmlValue::DateTime(d) => Ok(d.to_numeric()),
+        CfmlValue::String(s) => match cfml_common::numeric::numeric_string_value(s.trim()) {
+            Some(d) => Ok(d),
+            None => crate::dates::to_long(v).map(|n| n as f64),
+        },
+        _ => crate::dates::to_long(v).map(|n| n as f64),
+    }
+}
+
 fn fn_java_cast(args: Vec<CfmlValue>) -> CfmlResult {
     // Simplified javacast
     if args.len() >= 2 {
@@ -6526,38 +6539,59 @@ fn fn_java_cast(args: Vec<CfmlValue>) -> CfmlResult {
             // `Arrays.stream` yields an Int/Long/DoubleStream (java.util.stream).
             "int[]" | "short[]" | "byte[]" | "long[]" | "double[]" | "float[]" => {
                 use cfml_common::typed_array::{mark, PrimArrayKind};
-                if let CfmlValue::Array(a) = &args[1] {
-                    let is_f = matches!(type_name.as_str(), "double[]" | "float[]");
-                    let items: Vec<CfmlValue> = a
-                        .snapshot()
-                        .into_iter()
-                        .map(|v| {
-                            if is_f {
-                                CfmlValue::Double(v.as_string().trim().parse::<f64>().unwrap_or(0.0))
-                            } else {
-                                match &v {
-                                    CfmlValue::Int(_) => v,
-                                    CfmlValue::Double(d) => CfmlValue::Int(*d as i64),
-                                    other => CfmlValue::Int(
-                                        other.as_string().trim().parse::<f64>().unwrap_or(0.0) as i64,
-                                    ),
-                                }
-                            }
-                        })
-                        .collect();
-                    let out = cfml_common::dynamic::CfmlArray::new(items);
-                    mark(
-                        &out,
-                        match type_name.as_str() {
-                            "long[]" => PrimArrayKind::Long,
-                            "double[]" | "float[]" => PrimArrayKind::Double,
-                            _ => PrimArrayKind::Int,
-                        },
-                    );
-                    Ok(CfmlValue::Array(out))
-                } else {
-                    Ok(args[1].clone())
+                let elem = type_name.trim_end_matches("[]");
+                let source = match &args[1] {
+                    CfmlValue::Array(a) => a.snapshot(),
+                    CfmlValue::NativeObject(n) => {
+                        n.read().ok().and_then(|g| g.sequence_items()).ok_or_else(|| {
+                            CfmlError::expression(format!("Can't cast value to a value of type [{type_name}]"))
+                        })?
+                    }
+                    other => {
+                        return Err(CfmlError::expression(format!(
+                            "Can't cast {} [{}] to a value of type [{type_name}]",
+                            other.type_name(),
+                            other.as_string()
+                        )))
+                    }
+                };
+                let mut items = Vec::with_capacity(source.len());
+                for v in &source {
+                    if matches!(v, CfmlValue::Null) {
+                        return Err(CfmlError::new(
+                            format!("javaCast: an element of a [{type_name}] cannot be null"),
+                            CfmlErrorType::Custom("java.lang.NullPointerException".to_string()),
+                        ));
+                    }
+                    let (min, max) = match elem {
+                        "double" | "float" => {
+                            items.push(CfmlValue::Double(double_strict(v)?));
+                            continue;
+                        }
+                        "int" => (i32::MIN as i64, i32::MAX as i64),
+                        "short" => (i16::MIN as i64, i16::MAX as i64),
+                        "byte" => (i8::MIN as i64, i8::MAX as i64),
+                        _ => (i64::MIN, i64::MAX),
+                    };
+                    let n = crate::dates::to_long(v)?;
+                    if n < min || n > max {
+                        return Err(CfmlError::expression(format!(
+                            "The value [{}] is outside the range of the Java type [{elem}] ({min} to {max})",
+                            v.as_string()
+                        )));
+                    }
+                    items.push(CfmlValue::Int(n));
                 }
+                let out = cfml_common::dynamic::CfmlArray::new(items);
+                mark(
+                    &out,
+                    match elem {
+                        "long" => PrimArrayKind::Long,
+                        "double" | "float" => PrimArrayKind::Double,
+                        _ => PrimArrayKind::Int,
+                    },
+                );
+                Ok(CfmlValue::Array(out))
             }
             _ => Ok(args[1].clone()),
         }

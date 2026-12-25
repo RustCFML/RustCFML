@@ -2151,6 +2151,15 @@ pub trait CfmlNative: Send + Sync + fmt::Debug {
     /// is the conservative direction (it can under-collect, never over-collect).
     fn visit_values(&self, _f: &mut dyn FnMut(&CfmlValue)) {}
 
+    /// For a native whose values live in storage it can SHARE with other native
+    /// objects (a read-only view of a list): that storage's address and its
+    /// current number of owners. The cycle collector then counts the values once
+    /// per storage and keeps them while any owner is alive. `None` (the default)
+    /// when the values belong to this object alone.
+    fn shared_storage(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Optional downcast hook. Engine-internal natives (the executor pool)
     /// need their concrete type back from a `dyn CfmlNative`. Defaulted to
     /// `None` so external `.rcx` module authors implementing this trait are

@@ -33251,7 +33251,10 @@ impl CfmlVirtualMachine {
                         java_shims::handle_java_threadfactory(&m, all_args, object)
                     }
                     "java.util.collections" => {
-                        handle_java_collections(&m, all_args, object)
+                        match java_collections::collections_static(self, &m, &all_args, caller_locals) {
+                            Some(done) => done,
+                            None => handle_java_collections(&m, all_args, object),
+                        }
                     }
                     "java.nio.file.paths" | "java.nio.file.path" => {
                         handle_java_paths(&m, all_args, object)

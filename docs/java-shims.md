@@ -117,11 +117,13 @@ stages — JDK 9+ behaviour, so a `peek` before such a `count()` never fires. A
 second use of a stream throws `java.lang.IllegalStateException: stream has
 already been operated upon or closed`.
 
-**Representation.** A Java array result (`toArray()`, `Collectors.toList()`)
-is a CFML array, `Collectors.toSet()` a CFML array of the distinct elements in
-`HashSet` iteration order (so `isArray()` is true, unlike Lucee's `HashSet`),
-and `groupingBy`/`partitioningBy`/`toMap` results the existing `HashMap` shim
-(in `java.util.HashMap`'s iteration order for string, number and boolean keys).
+**Representation.** A Java array result (`toArray()`) is a CFML array.
+`Collectors.toList()` returns an `ArrayList` and `Collectors.toSet()` a `HashSet`
+(the shims above). `groupingBy`/`partitioningBy`/`toMap` return the existing
+`HashMap` shim, whose keys are strings that ignore case: keys only Java can tell
+apart (`"a"` and `"A"`) throw rather than drop an entry. `javaCast("int[]", …)`
+and the other primitive array types throw on an element that is not a number or
+is out of range, as on Lucee.
 
 **Not supported** (calling them throws the engine's usual "not supported"
 error): `spliterator()`, `Stream.mapMulti`, `Stream.toList()`, `collect` with a

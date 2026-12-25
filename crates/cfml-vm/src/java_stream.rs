@@ -424,31 +424,33 @@ fn hash_order<T>(items: Vec<(CfmlValue, T)>) -> Vec<(CfmlValue, T)> {
 }
 
 // The ONLY places that build the Java collection values a collector hands back.
-// Today they are CFML arrays / the HashMap shim (the engine's existing model of
-// java.util.List/Set/Map); switching to real List/Set shims is a change to
-// these three functions.
 
 /// A `java.util.List` (what `Collectors.toList()` returns) from its elements.
 fn new_java_list(items: Vec<CfmlValue>) -> CfmlValue {
-    CfmlValue::array(items)
+    crate::java_collections::new_array_list(items)
 }
 
 /// A `java.util.Set` (`Collectors.toSet()`): `items` are distinct, in insertion order.
 fn new_java_set(items: Vec<CfmlValue>) -> CfmlValue {
-    CfmlValue::array(hash_order(items.into_iter().map(|v| (v, ())).collect()).into_iter().map(|(v, _)| v).collect())
+    crate::java_collections::new_hash_set(items)
 }
 
 /// A `java.util.Map` (`groupingBy`/`toMap`) from entries in insertion order.
-fn new_java_map(entries: Vec<(CfmlValue, CfmlValue)>) -> CfmlValue {
-    make_map(entries)
-}
-
-fn make_map(entries: Vec<(CfmlValue, CfmlValue)>) -> CfmlValue {
+///
+/// The map shim's keys are strings that ignore case, where Java's are exact.
+/// Two entries it cannot tell apart are an error: storing them would drop one.
+fn new_java_map(entries: Vec<(CfmlValue, CfmlValue)>) -> CfmlResult {
     let mut m = crate::shim_util::shim("java.util.linkedhashmap");
     for (k, v) in hash_order(entries) {
-        m.insert(k.as_string(), v);
+        let key = k.as_string();
+        if let Some((held, _)) = m.get_key_value(key.as_str()) {
+            return Err(CfmlError::runtime(format!(
+                "The keys [{held}] and [{key}] are different in a java.util.Map but the same in RustCFML's, which ignores case and stores keys as strings. Collect under a key that differs in more than that."
+            )));
+        }
+        m.insert(key, v);
     }
-    CfmlValue::strukt(m)
+    Ok(CfmlValue::strukt(m))
 }
 
 /// Compensated double sum (`Collectors.sumWithCompensation`, JDK 17).
@@ -1610,7 +1612,7 @@ impl CfmlVirtualMachine {
                     let v = self.acc_finish(g, loc)?;
                     entries.push((k, v));
                 }
-                new_java_map(entries)
+                new_java_map(entries)?
             }
             Acc::Partition { no, yes, .. } => {
                 let n = self.acc_finish(*no, loc)?;
@@ -1620,7 +1622,7 @@ impl CfmlVirtualMachine {
                 m.insert("true".to_string(), y);
                 CfmlValue::strukt(m)
             }
-            Acc::ToMap { entries, .. } => new_java_map(entries),
+            Acc::ToMap { entries, .. } => new_java_map(entries)?,
         })
     }
 }

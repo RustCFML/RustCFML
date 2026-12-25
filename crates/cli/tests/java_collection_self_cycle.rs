@@ -90,3 +90,24 @@ fn self_containing_list_in_server_scope_neither_hangs_a_request_nor_shutdown() {
     }
     assert!(t0.elapsed() < Duration::from_secs(5), "SIGTERM shutdown took {:?}", t0.elapsed());
 }
+
+/// A list in the server scope, also referenced from dead cycles, lost the
+/// contents of every element: the collector charged the elements to the dead
+/// holder and never saw that the scope still held the list (PR #597).
+#[test]
+fn garbage_that_points_at_a_live_list_does_not_empty_it() {
+    let port = free_port();
+    let mut child = start(port);
+    let mut bodies = Vec::new();
+    for path in ["/seed.cfm", "/seed.cfm", "/read.cfm", "/read.cfm"] {
+        bodies.push(get(port, path, Duration::from_secs(60)));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    for b in &bodies[..2] {
+        assert!(b.as_ref().unwrap().contains("SEEDED"), "{b:?}");
+    }
+    for b in &bodies[2..] {
+        assert!(b.as_ref().unwrap().contains("BAD=0,0,0;"), "live list elements were emptied: {b:?}");
+    }
+}

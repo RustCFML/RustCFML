@@ -240,6 +240,9 @@ impl CfmlNative for JavaColl {
             f(v);
         }
     }
+    fn shared_storage(&self) -> Option<(usize, usize)> {
+        Some((Arc::as_ptr(&self.st) as *const () as usize, Arc::strong_count(&self.st)))
+    }
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }
@@ -1145,6 +1148,57 @@ fn call_bif(
 ) -> CfmlResult {
     let f = CfmlVirtualMachine::builtin_fn_value(name);
     vm.call_function(&f, args, locals)
+}
+
+/// `Collections.sort` and `Collections.reverse` on a `java.util` List, and
+/// `sort(list, comparator)` on a CFML array as well. `None` leaves the call to
+/// the CFML-array handler.
+pub(crate) fn collections_static(
+    vm: &mut CfmlVirtualMachine,
+    m: &str,
+    args: &[CfmlValue],
+    locals: &ValueMap,
+) -> Option<CfmlResult> {
+    if !matches!(m, "sort" | "reverse") {
+        return None;
+    }
+    let target = args.first()?;
+    let comparator = args.get(1).filter(|f| m == "sort" && !matches!(f, CfmlValue::Null));
+    if let (CfmlValue::Array(_), Some(f)) = (target, comparator) {
+        return Some(call_bif(vm, "arraySort", vec![target.clone(), f.clone()], locals).map(|_| CfmlValue::Null));
+    }
+    if matches!(target, CfmlValue::Array(_)) {
+        return None;
+    }
+    if !matches!(collection_kind(target), Some(Kind::ArrayList | Kind::LinkedList)) {
+        return Some(Err(no_such_method("java.util.Collections", m, args)));
+    }
+    if is_readonly(target) {
+        return Some(Err(uoe()));
+    }
+    if m == "reverse" {
+        st_of(target, |s| s.items.reverse());
+        return Some(Ok(CfmlValue::Null));
+    }
+    if let Some(f) = comparator {
+        return dispatch(vm, target, "sort", vec![f.clone()], locals);
+    }
+    let mut items = items_of(target);
+    // Every pair is comparable once each element is comparable with the first,
+    // so the sort itself cannot fail half way.
+    if items.len() > 1 {
+        for v in &items {
+            if let Err(e) = natural_cmp(&items[0], v).and(natural_cmp(v, &items[0])) {
+                return Some(Err(e));
+            }
+        }
+    }
+    items.sort_by(|a, b| natural_cmp(a, b).unwrap_or(Ordering::Equal));
+    st_of(target, |s| {
+        s.items = items;
+        s.mods += 1;
+    });
+    Some(Ok(CfmlValue::Null))
 }
 
 /// Run the comparator closure on two elements → sign.

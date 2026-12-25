@@ -5004,14 +5004,14 @@ pub fn handle_java_collections(
                 });
                 return Ok(CfmlValue::Array(a));
             }
-            Ok(CfmlValue::Null)
+            Err(CfmlError::shim_unhandled(method))
         }
         "reverse" => {
             if let Some(CfmlValue::Array(a)) = args.into_iter().next() {
                 a.with_write(|v| v.reverse());
                 return Ok(CfmlValue::Array(a));
             }
-            Ok(CfmlValue::Null)
+            Err(CfmlError::shim_unhandled(method))
         }
         _ => Err(CfmlError::shim_unhandled(method)),
     }

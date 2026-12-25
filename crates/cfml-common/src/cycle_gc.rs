@@ -59,7 +59,7 @@
 //! still has a running thread defers its log instead of collecting it.
 
 use crate::dynamic::{
-    CfmlClosureBody, CfmlFunction, CfmlQueryData, CfmlStatement, CfmlValue, StructInner, ValueMap,
+    CfmlClosureBody, CfmlFunction, CfmlNative, CfmlQueryData, CfmlStatement, CfmlValue, StructInner, ValueMap,
 };
 #[cfg(feature = "component-instance")]
 use crate::component::Instance;
@@ -1217,8 +1217,8 @@ impl NodeHandle {
 /// and the Scope behind a Function's `captured_scope`) are terminal — emitted but
 /// not descended (each is processed as its own survivor). Non-node carriers
 /// (Component/Closure boxes, QueryColumn) are descended into, since they are not
-/// separately collectible. `NativeObject` is opaque and treated as an external
-/// owner (anything it holds stays protected — conservative, never over-collects).
+/// separately collectible. A `NativeObject` is a carrier: emitted here and walked
+/// once per pass (see [`Natives`]).
 /// One-line shape of a value, for the diagnostic reports only.
 /// Diagnostic tally of nodes the pass could not lock. A `try_read` that fails
 /// makes the pass SKIP that node's outgoing edges, which inflates its children's
@@ -1294,43 +1294,123 @@ fn classify_function(f: &CfmlFunction, in_set: &PtrSet, emit: &mut impl FnMut(us
     classify_body(&f.body, in_set, emit);
 }
 
-thread_local! {
-    /// Natives already descended into by the outermost `classify` call in
-    /// progress on this thread (and how many are nested inside it).
-    static NATIVE_SEEN: std::cell::RefCell<(usize, std::collections::HashSet<usize>)> =
-        std::cell::RefCell::new((0, std::collections::HashSet::new()));
+/// The native objects met by the collection in progress on this thread.
+///
+/// A native is a CARRIER, like a class blueprint: never cleared, but counted and
+/// marked, so what it holds is neither mistaken for externally owned nor charged
+/// once per holder. Charging per holder over-collects: a list in the application
+/// scope whose elements are in the set, met again through one dead holder, made
+/// every element's single reference look internal while the scope's own
+/// reference to the list went unseen, and the live elements were emptied.
+#[derive(Default)]
+struct Natives {
+    found: PtrMap<NativeCarrier>,
+    /// Found but not yet walked by the count phase.
+    unwalked: Vec<usize>,
 }
 
-/// RAII scope for one native descent in [`classify`]. The visited set lives for
-/// the outermost native only, so a native reached from two different holders is
-/// still walked once per holder (the over-count the comment on the
-/// `NativeObject` arm accounts for) but never twice within one walk.
-struct NativeDescent;
+#[derive(Clone)]
+enum NativeCarrier {
+    Object(Arc<RwLock<dyn CfmlNative>>),
+    /// Storage several native objects share (`CfmlNative::shared_storage`), read
+    /// through the object at this address.
+    Storage(usize),
+}
 
-impl NativeDescent {
-    /// `None` when `ptr` was already entered by this walk.
-    fn enter(ptr: usize) -> Option<NativeDescent> {
-        NATIVE_SEEN.with(|c| {
-            let mut c = c.borrow_mut();
-            if !c.1.insert(ptr) {
-                return None;
-            }
-            c.0 += 1;
-            Some(NativeDescent)
-        })
+thread_local! {
+    static NATIVES: RefCell<Natives> = RefCell::new(Natives::default());
+}
+
+/// Scope of one collection's [`NATIVES`]. A re-entrant collection starts fresh
+/// and the outer one's set is put back.
+struct NativesGuard(Natives);
+
+impl NativesGuard {
+    fn start() -> Self {
+        NativesGuard(NATIVES.with(|c| std::mem::take(&mut *c.borrow_mut())))
     }
 }
 
-impl Drop for NativeDescent {
+impl Drop for NativesGuard {
     fn drop(&mut self) {
-        NATIVE_SEEN.with(|c| {
-            let mut c = c.borrow_mut();
-            c.0 -= 1;
-            if c.0 == 0 {
-                c.1.clear();
-            }
+        // Drop the handles outside the borrow: a native's destructor is free to
+        // run anything.
+        let mine = NATIVES.with(|c| std::mem::replace(&mut *c.borrow_mut(), std::mem::take(&mut self.0)));
+        drop(mine);
+    }
+}
+
+fn note_native(ptr: usize, carrier: impl FnOnce() -> NativeCarrier) {
+    NATIVES.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.found.contains_key(&ptr) {
+            c.found.insert(ptr, carrier());
+            c.unwalked.push(ptr);
+        }
+    });
+}
+
+fn native_object(ptr: usize) -> Option<Arc<RwLock<dyn CfmlNative>>> {
+    NATIVES.with(|c| match c.borrow().found.get(&ptr) {
+        Some(NativeCarrier::Object(n)) => Some(Arc::clone(n)),
+        _ => None,
+    })
+}
+
+/// Emit the edges of the native carrier at `ptr` (a no-op for any other
+/// address). One that is locked is skipped, which can only under-collect.
+fn walk_native(ptr: usize, in_set: &PtrSet, emit: &mut impl FnMut(usize)) {
+    let carrier = NATIVES.with(|c| c.borrow().found.get(&ptr).cloned());
+    let (object, storage_only) = match carrier {
+        None => return,
+        Some(NativeCarrier::Object(n)) => (n, false),
+        Some(NativeCarrier::Storage(via)) => match native_object(via) {
+            Some(n) => (n, true),
+            None => return,
+        },
+    };
+    let Ok(g) = object.try_read() else {
+        note_lock_skip();
+        return;
+    };
+    match g.shared_storage() {
+        Some((storage, _)) if !storage_only => {
+            note_native(storage, || NativeCarrier::Storage(ptr));
+            emit(storage);
+        }
+        _ => g.visit_values(&mut |v| classify(v, in_set, emit)),
+    }
+}
+
+/// Count every reference the native carriers hold, each carrier once. Walking
+/// one can find more.
+fn count_natives(in_set: &PtrSet, internal_in: &mut PtrMap<usize>) {
+    while let Some(p) = NATIVES.with(|c| c.borrow_mut().unwalked.pop()) {
+        walk_native(p, in_set, &mut |child| {
+            *internal_in.entry(child).or_insert(0) += 1;
         });
     }
+}
+
+/// The native carriers something outside the set still holds.
+fn externally_held_natives(internal_in: &PtrMap<usize>) -> Vec<usize> {
+    let found: Vec<(usize, NativeCarrier)> =
+        NATIVES.with(|c| c.borrow().found.iter().map(|(p, n)| (*p, n.clone())).collect());
+    found
+        .into_iter()
+        .filter(|(p, carrier)| {
+            let held = match carrier {
+                // Less the handle in `NATIVES` and the clone in `found`.
+                NativeCarrier::Object(n) => Arc::strong_count(n).saturating_sub(2),
+                NativeCarrier::Storage(via) => native_object(*via)
+                    .and_then(|n| n.try_read().ok().and_then(|g| g.shared_storage()))
+                    // Unreadable now: treat as held, which keeps everything.
+                    .map_or(usize::MAX, |(_, strong)| strong),
+            };
+            held > internal_in.get(p).copied().unwrap_or(0)
+        })
+        .map(|(p, _)| p)
+        .collect()
 }
 
 fn classify(v: &CfmlValue, in_set: &PtrSet, emit: &mut impl FnMut(usize)) {
@@ -1374,22 +1454,14 @@ fn classify(v: &CfmlValue, in_set: &PtrSet, emit: &mut impl FnMut(usize)) {
             }
         }
         // A native object is not a node of its own, but it CAN hold CfmlValues —
-        // a Future's result, an executor's queued task bodies. Descend through it
-        // exactly like a Component or Closure box, or everything it holds reads as
-        // externally owned and is pinned forever (see `CfmlNative::visit_values`).
-        // A native reachable from several survivors has its edges counted once per
-        // holder; over-counting `internal_in` is corrected by the mark phase (a
-        // child reachable from any LIVE holder is marked live through this same
-        // descent), so it can only under-collect, never over-collect.
+        // a Future's result, an executor's queued task bodies, a java.util list.
+        // Uncounted, everything it holds would read as externally owned and be
+        // pinned forever (see `CfmlNative::visit_values`).
+        // It is terminal here and walked once per pass as a carrier (`Natives`).
         CfmlValue::NativeObject(n) => {
-            // A native may hold itself (a java.util list that contains itself) or
-            // a cycle of natives with no tracked node on it, so the descent needs
-            // its own visited set: `classify` only stops at tracked nodes.
             let p = Arc::as_ptr(n) as *const () as usize;
-            let Some(_scope) = NativeDescent::enter(p) else { return };
-            if let Ok(g) = n.read() {
-                g.visit_values(&mut |v| classify(v, in_set, emit));
-            }
+            note_native(p, || NativeCarrier::Object(Arc::clone(n)));
+            emit(p);
         }
         // A flyweight component `Instance` (`Arc<RwLock<Instance>>`) is a TRACKED,
         // collectible node (`TrackedAlloc::Instance` / `NodeHandle::Instance`), so
@@ -2247,6 +2319,7 @@ fn collect_from_log_carrying(
     }
 
     in_set.extend(nodes.keys().copied());
+    let _natives = NativesGuard::start();
 
     // 1b. The class blueprints held by the surviving instances, DE-DUPLICATED by
     //     Arc identity. A blueprint is a CARRIER, not a node: it participates in
@@ -2349,6 +2422,8 @@ fn collect_from_log_carrying(
         }
     }
 
+    count_natives(in_set, internal_in);
+
     // 2b. A blueprint's own ownership: held by each surviving instance of its
     //     class (internal) and by anything else — a live request's blueprint
     //     cache, an instance outside this set (external). `-1` is our own clone.
@@ -2379,6 +2454,11 @@ fn collect_from_log_carrying(
             });
         }
         while let Some(p) = stack.pop() {
+            walk_native(p, in_set, &mut |c| {
+                if seen.insert(c) {
+                    stack.push(c);
+                }
+            });
             if let Some(h) = nodes.get(&p) {
                 h.for_each_child_node(&in_set, &mut |c| {
                     if seen.insert(c) {
@@ -2527,6 +2607,14 @@ fn collect_from_log_carrying(
         }
     }
 
+    // 3b'. Likewise a native object held from outside this set: a java.util list
+    //      in the application scope keeps its elements alive.
+    for p in externally_held_natives(internal_in) {
+        if live.insert(p) {
+            worklist.push(p);
+        }
+    }
+
     // 3c. RETENTION ATTRIBUTION (diagnostics only; identical final live set).
     //     Seeding every root at once answers "what is pinned", which is the wrong
     //     question when thousands of roots are individually harmless: a function's
@@ -2547,6 +2635,11 @@ fn collect_from_log_carrying(
             let before = live.len();
             worklist.push(r);
             while let Some(p) = worklist.pop() {
+                walk_native(p, in_set, &mut |child| {
+                    if live.insert(child) {
+                        worklist.push(child);
+                    }
+                });
                 if let Some(h) = nodes.get(&p) {
                     h.for_each_child_node(&in_set, &mut |child| {
                         if live.insert(child) {
@@ -2580,6 +2673,11 @@ fn collect_from_log_carrying(
     //    also makes its blueprint live — it holds it — so everything that
     //    blueprint carries is live with it.
     while let Some(p) = worklist.pop() {
+        walk_native(p, in_set, &mut |child| {
+            if live.insert(child) {
+                worklist.push(child);
+            }
+        });
         if let Some(h) = nodes.get(&p) {
             h.for_each_child_node(&in_set, &mut |child| {
                 if live.insert(child) {
@@ -2690,6 +2788,11 @@ fn collect_from_log_carrying(
                         }
                     });
                     while let Some(p) = stack.pop() {
+                        walk_native(p, in_set, &mut |c| {
+                            if seen.insert(c) {
+                                stack.push(c);
+                            }
+                        });
                         if let Some(h) = nodes.get(&p) {
                             h.for_each_child_node(&in_set, &mut |c| {
                                 if seen.insert(c) {

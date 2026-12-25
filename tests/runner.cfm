@@ -908,6 +908,7 @@ include "harness.cfm";
 <cf_runtest file="java_shims/test_java_collection_equality.cfm" />
 <cf_runtest file="java_shims/test_java_hashset.cfm" />
 <cf_runtest file="java_shims/test_java_treeset.cfm" />
+<cf_runtest file="java_shims/test_java_collections_static.cfm" />
 <cf_runtest file="java_shims/test_java_collection_interop.cfm" />
 <cf_runtest file="java_shims/test_java_collection_user_methods.cfm" />
 <cf_runtest file="java_shims/test_java_collection_unmodifiable.cfm" />
