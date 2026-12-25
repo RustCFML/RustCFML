@@ -15977,11 +15977,22 @@ impl CfmlVirtualMachine {
                         };
 
                         // Attach a Rust-class parent if extends="rust:Name"
-                        let instance = self.attach_native_parent(instance)?;
-
-                        // Validate interface implementation and stamp the
-                        // transitive interface set (for isInstanceOf).
-                        let instance = self.attach_implements_chain(instance, &locals)?;
+                        // Both can fail (a native parent that cannot be built, an
+                        // interface signature mismatch): raise through the try
+                        // stack so a try/catch/finally in this frame sees it, as
+                        // for the checks above — a bare `?` ended the request.
+                        let linked = self.attach_native_parent(instance).and_then(|inst| {
+                            // Validate interface implementation and stamp the
+                            // transitive interface set (for isInstanceOf).
+                            self.attach_implements_chain(inst, &locals)
+                        });
+                        let instance = match linked {
+                            Ok(i) => i,
+                            Err(e) => {
+                                ip = self.route_call_error(e, &mut stack)?;
+                                continue;
+                            }
+                        };
 
                         // Call init() constructor if present.
                         //
