@@ -66,6 +66,10 @@ pub enum Target<'a> {
     /// return position it stays a component path (rejects everything), as on
     /// both Lucee and Adobe — see [`Target::for_return`].
     Integer,
+    /// An alias Lucee casts in ARGUMENT position only (`timestamp`,
+    /// `variable_name`), with the type it stands for. As a return type it is a
+    /// component path there.
+    ArgOnly(&'static str),
     /// Anything else: resolved as a component/interface name. Rejects every
     /// non-instance value, which is what makes `email`/`float`/… always throw.
     ComponentPath,
@@ -90,11 +94,13 @@ pub fn resolve<'a>(declared: &'a str) -> Target<'a> {
         buf[i] = b.to_ascii_lowercase();
     }
     match &buf[..t.len()] {
-        b"" | b"any" => Target::Any,
+        b"" | b"any" | b"object" => Target::Any,
         b"string" => Target::Str,
         b"numeric" | b"number" => Target::Numeric,
         b"boolean" | b"bool" => Target::Boolean,
         b"date" | b"datetime" | b"time" => Target::DateTime,
+        b"timestamp" => Target::ArgOnly("date"),
+        b"variable_name" => Target::ArgOnly("variablename"),
         b"timespan" => Target::TimeSpan,
         b"array" => Target::Array,
         b"struct" => Target::Struct,
@@ -105,7 +111,7 @@ pub fn resolve<'a>(declared: &'a str) -> Target<'a> {
         b"uuid" => Target::Uuid,
         b"guid" => Target::Guid,
         b"variablename" => Target::VariableName,
-        b"component" | b"object" => Target::AnyComponent,
+        b"component" => Target::AnyComponent,
         b"void" => Target::Void,
         b"integer" | b"int" => Target::Integer,
         _ => Target::ComponentPath,
@@ -117,7 +123,7 @@ impl Target<'_> {
     /// Lucee and on Adobe ColdFusion alike, so only arguments accept it.
     pub fn for_return(self) -> Self {
         match self {
-            Target::Integer => Target::ComponentPath,
+            Target::Integer | Target::ArgOnly(_) => Target::ComponentPath,
             t => t,
         }
     }
@@ -169,7 +175,9 @@ pub fn return_type_label(declared: &str) -> String {
         Target::AnyComponent => declared.trim().to_ascii_lowercase(),
         Target::Void => "void".to_string(),
         // `string[]`, `pkg.Widget`, `integer`, … — as written.
-        Target::TypedArray(_) | Target::ComponentPath | Target::Integer => declared.trim().to_string(),
+        Target::TypedArray(_) | Target::ComponentPath | Target::Integer | Target::ArgOnly(_) => {
+            declared.trim().to_string()
+        },
     }
 }
 
@@ -463,6 +471,7 @@ pub fn satisfies_target(value: &CfmlValue, target: Target<'_>, declared: &str, e
             _ => false,
         },
         Target::Integer => is_whole_number(value),
+        Target::ArgOnly(canonical) => satisfies(value, canonical, env),
         Target::ComponentPath => (env.satisfies_component)(value, declared.trim()),
     }
 }
@@ -516,6 +525,8 @@ mod tests {
         assert_eq!(return_type_label("time"), "datetime");
         assert_eq!(return_type_label("Numeric"), "numeric");
         assert_eq!(return_type_label("integer"), "integer");
+        assert_eq!(return_type_label("timestamp"), "timestamp");
+        assert_eq!(return_type_label("object"), "any");
         assert_eq!(return_type_label("string[]"), "string[]");
         assert_eq!(return_type_label("pkg.Widget"), "pkg.Widget");
     }
