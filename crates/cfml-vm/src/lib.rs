@@ -9510,8 +9510,8 @@ impl CfmlVirtualMachine {
             }
             CfmlValue::String(s) => {
                 if name.eq_ignore_ascii_case("len") || name.eq_ignore_ascii_case("length") {
-                    // CFML len() is a character count, not a byte count (see fn_len).
-                    CfmlValue::Int(s.chars().count() as i64)
+                    // CFML len() counts UTF-16 code units (see fn_len).
+                    CfmlValue::Int(cfml_common::utf16::unit_len(s) as i64)
                 } else {
                     CfmlValue::Null
                 }
@@ -33342,8 +33342,7 @@ impl CfmlVirtualMachine {
                         Some(v) => v.as_string(),
                         None => return Ok(CfmlValue::Int(-1)),
                     };
-                    // Byte offsets would diverge from Java's UTF-16 indices on
-                    // non-ASCII input; count chars so the result is a char index.
+                    // Java indices are UTF-16 code units, as len()/mid() count them.
                     let byte_pos = if method_lower == "lastindexof" {
                         hay.rfind(&needle)
                     } else {
@@ -33351,15 +33350,11 @@ impl CfmlVirtualMachine {
                             .get(1)
                             .and_then(|v| v.as_string().parse::<usize>().ok())
                             .unwrap_or(0);
-                        let start = hay
-                            .char_indices()
-                            .nth(from)
-                            .map(|(b, _)| b)
-                            .unwrap_or(hay.len());
+                        let start = cfml_common::utf16::unit_to_byte(&hay, from);
                         hay[start..].find(&needle).map(|p| p + start)
                     };
                     return Ok(CfmlValue::Int(match byte_pos {
-                        Some(b) => hay[..b].chars().count() as i64,
+                        Some(b) => cfml_common::utf16::unit_len(&hay[..b]) as i64,
                         None => -1,
                     }));
                 }
@@ -33369,13 +33364,10 @@ impl CfmlVirtualMachine {
                         .first()
                         .and_then(|v| v.as_string().parse::<i64>().ok())
                         .unwrap_or(-1);
-                    let ch = if idx < 0 {
-                        None
-                    } else {
-                        s.chars().nth(idx as usize)
-                    };
+                    let units = cfml_common::utf16::to_units(&s);
+                    let ch = if idx < 0 { None } else { units.get(idx as usize) };
                     return match ch {
-                        Some(c) => Ok(CfmlValue::string(c.to_string())),
+                        Some(u) => Ok(CfmlValue::string(cfml_common::utf16::from_units(&[*u]))),
                         None => Err(self.wrap_error(CfmlError::runtime(format!(
                             "String index out of range: {}",
                             idx
@@ -33385,20 +33377,20 @@ impl CfmlVirtualMachine {
                 // `substring(begin[, end])` — 0-based, `end` exclusive.
                 "substring" => {
                     let s = object.as_string();
-                    let chars: Vec<char> = s.chars().collect();
+                    let units = cfml_common::utf16::to_units(&s);
                     let begin = extra_args
                         .first()
                         .and_then(|v| v.as_string().parse::<usize>().ok())
                         .unwrap_or(0)
-                        .min(chars.len());
+                        .min(units.len());
                     let end = extra_args
                         .get(1)
                         .and_then(|v| v.as_string().parse::<usize>().ok())
-                        .unwrap_or(chars.len())
-                        .clamp(begin, chars.len());
-                    return Ok(CfmlValue::string(
-                        chars[begin..end].iter().collect::<String>(),
-                    ));
+                        .unwrap_or(units.len())
+                        .clamp(begin, units.len());
+                    return Ok(CfmlValue::string(cfml_common::utf16::from_units(
+                        &units[begin..end],
+                    )));
                 }
                 "concat" => {
                     let mut s = object.as_string();

@@ -58,6 +58,14 @@ pub trait FlushSink: Send {
 use crate::CfmlVirtualMachine;
 use cfml_common::vm::{CfmlError, CfmlErrorType};
 
+/// `chunk` with lone-surrogate markers replaced by `?` (no copy when none).
+fn lossy_chunk(chunk: String) -> String {
+    match cfml_common::utf16::lossy_java(&chunk) {
+        std::borrow::Cow::Borrowed(_) => chunk,
+        std::borrow::Cow::Owned(o) => o,
+    }
+}
+
 impl CfmlVirtualMachine {
     /// The buffer a flush drains: the **base** of the capture stack, never the
     /// innermost one. Mirrors Lucee's `getRootOut()`; see the module docs for
@@ -100,7 +108,9 @@ impl CfmlVirtualMachine {
         }
 
         if self.flush_sink.is_some() {
-            let chunk = std::mem::take(self.root_output_buffer());
+            // Lone-surrogate markers are internal: the client sees `?`, as
+            // the lossy conversion at the end of a normal response does.
+            let chunk = lossy_chunk(std::mem::take(self.root_output_buffer()));
             let first = !self.response_flushed;
             // The response is committed even by an empty first flush: that is
             // how `<cfflush>` before any output ships the headers early.
@@ -137,7 +147,7 @@ impl CfmlVirtualMachine {
         let chunk = std::mem::take(self.root_output_buffer());
         if !chunk.is_empty() {
             use std::io::Write;
-            print!("{}", chunk);
+            print!("{}", cfml_common::utf16::lossy_java(&chunk));
             let _ = std::io::stdout().flush();
         }
         Ok(())

@@ -5441,7 +5441,7 @@ fn render_error_response(
     axum::response::Response::builder()
         .status(status)
         .header("Content-Type", "text/html; charset=utf-8")
-        .body(axum::body::Body::from(body))
+        .body(axum::body::Body::from(lossy_body(body)))
         .unwrap()
 }
 

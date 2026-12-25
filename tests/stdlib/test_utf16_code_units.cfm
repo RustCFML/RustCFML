@@ -101,5 +101,28 @@ lit = "😀";
 assert( "literal emoji len", len( lit ), 2 );
 assert( "literal emoji equals the built one", lit == E, true );
 assert( "literal emoji high surrogate", asc( lit ), 55357 );
+
+// java.lang.String members and Matcher offsets count UTF-16 units too (verified vs Lucee 7.1.2)
+js = "a" & E & "b";
+assert( "String.indexOf after an astral char", js.indexOf( "b" ), 3 );
+assert( "String.indexOf with fromIndex", js.indexOf( "b", 2 ), 3 );
+assert( "String.lastIndexOf after an astral char", js.lastIndexOf( "b" ), 3 );
+assert( "String.charAt is a unit", asc( js.charAt( 1 ) ), 55357 );
+assert( "String.charAt after the pair", js.charAt( 3 ), "b" );
+assert( "String.substring keeps a whole pair", js.substring( 0, 3 ) == "a" & E, true );
+assert( "String.substring half a pair", len( js.substring( 1, 2 ) ), 1 );
+assert( "String.len()", js.len(), 4 );
+jm = createObject( "java", "java.util.regex.Pattern" ).compile( "b" ).matcher( js );
+assert( "Matcher.find", jm.find(), true );
+assert( "Matcher.start in units", jm.start(), 3 );
+assert( "Matcher.end in units", jm.end(), 4 );
+jm2 = createObject( "java", "java.util.regex.Pattern" ).compile( "b" ).matcher( js );
+jm2.region( 3, 4 );
+assert( "Matcher.region in units", jm2.find() & "," & jm2.start(), "true,3" );
+
+// find( "" ) matches at the start position whether or not the text has astral chars (Lucee: 1, 3, 2)
+assert( "find empty needle, astral text", find( "", E ), 1 );
+assert( "find empty needle, astral text, start 2", find( "", E, 2 ), 2 );
+assert( "find empty needle, plain text", find( "", "abc" ), 1 );
 suiteEnd();
 </cfscript>

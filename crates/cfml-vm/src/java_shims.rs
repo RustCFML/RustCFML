@@ -5506,7 +5506,7 @@ pub fn handle_java_pattern(method: &str, args: Vec<CfmlValue>, object: &CfmlValu
                 return Ok(match s.get("__regionend") {
                     Some(v) => v,
                     None => CfmlValue::Int(
-                        s.get("__input").map(|v| v.as_str_cow().chars().count()).unwrap_or(0) as i64,
+                        s.get("__input").map(|v| cfml_common::utf16::unit_len(&v.as_str_cow())).unwrap_or(0) as i64,
                     ),
                 });
             }
@@ -5649,9 +5649,9 @@ pub fn java_matcher_step(
     // offset of a match lies at or after the search start, so count from there.
     let char_off = |byte: usize| -> i64 {
         if byte >= from_byte {
-            from_char + input[from_byte..byte].chars().count() as i64
+            from_char + cfml_common::utf16::unit_len(&input[from_byte..byte]) as i64
         } else {
-            input[..byte].chars().count() as i64
+            cfml_common::utf16::unit_len(&input[..byte]) as i64
         }
     };
     let groups: Vec<CfmlValue> = match &caps {
@@ -5695,7 +5695,7 @@ pub fn java_matcher_step(
             match region[m.end()..].chars().next() {
                 Some(c) => {
                     next_byte += c.len_utf8();
-                    next_char += 1;
+                    next_char += cfml_common::utf16::unit_len(c.encode_utf8(&mut [0u8; 4])) as i64;
                 }
                 None => next_byte += 1, // past the end: the next find() fails
             }
@@ -5721,7 +5721,7 @@ pub fn java_matcher_reset(
     if method == "region" {
         let input_v = s.get("__input").unwrap_or(CfmlValue::Null);
         let input = input_v.as_str_cow();
-        let len = input.chars().count() as i64;
+        let len = cfml_common::utf16::unit_len(&input) as i64;
         let arg = |i: usize| -> i64 {
             match args.get(i) {
                 Some(CfmlValue::Int(n)) => *n,
@@ -5748,7 +5748,7 @@ pub fn java_matcher_reset(
             return Err(oob("start > end"));
         }
         let byte_at = |c: i64| -> i64 {
-            input.char_indices().nth(c as usize).map(|(b, _)| b).unwrap_or(input.len()) as i64
+            cfml_common::utf16::unit_to_byte(&input, c as usize) as i64
         };
         let (start_byte, end_byte) = (byte_at(start), byte_at(end));
         ns.insert("__regionstart".to_string(), CfmlValue::Int(start));
