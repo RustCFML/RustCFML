@@ -202,6 +202,17 @@ impl CfmStr {
         &self.text
     }
 
+    /// Append `s`, joining a surrogate pair split across the seam, and carry the
+    /// class forward by [`Enc::concat`].
+    #[inline]
+    fn append(&mut self, s: &str, enc: Enc) {
+        crate::utf16::push_joined(&mut self.text, s);
+        let joined = Enc::concat(Enc::from_u8(*self.enc.get_mut()), enc);
+        #[cfg(debug_assertions)]
+        assert!(joined.holds_for_sampled(&self.text), "CfmStr flag {joined:?} does not hold after append");
+        *self.enc.get_mut() = joined as u8;
+    }
+
     /// Move the text out; the flag is dropped with the shell.
     #[inline]
     pub fn into_string(self) -> String {
@@ -317,6 +328,19 @@ impl std::borrow::Borrow<str> for CfmStr {
 pub struct CfmString(Arc<CfmStr>);
 
 impl CfmString {
+    /// Append in place when nothing else holds this string, reusing both its
+    /// buffer and its shell. `false`, with nothing changed, when it is shared.
+    #[inline]
+    pub fn try_append(&mut self, s: &str, enc: Enc) -> bool {
+        match Arc::get_mut(&mut self.0) {
+            Some(own) => {
+                own.append(s, enc);
+                true
+            }
+            None => false,
+        }
+    }
+
     #[inline]
     pub fn new(text: String) -> Self {
         CfmString(Arc::new(CfmStr::new(text)))
@@ -599,6 +623,22 @@ mod tests {
         let mid_wide = format!("{}😀{}", "a".repeat(100_000), "a".repeat(100_000));
         assert!(Enc::Bmp.holds_for_sampled(&mid_wide));
         assert!(!Enc::Bmp.holds_for(&mid_wide));
+    }
+
+    #[test]
+    fn append_in_place_only_when_unshared() {
+        let mut s = CfmString::with_enc("a".to_string(), Enc::Ascii);
+        let held = s.clone();
+        assert!(!s.try_append("b", Enc::Ascii));
+        assert_eq!(held.as_str(), "a");
+        drop(held);
+        assert!(s.try_append("b", Enc::Ascii));
+        assert_eq!((s.as_str(), s.enc_hint()), ("ab", Enc::Ascii));
+        assert!(s.try_append("é", Enc::Unknown));
+        assert_eq!((s.enc_hint(), s.enc()), (Enc::Unknown, Enc::Bmp));
+        let halves: Vec<String> = crate::utf16::unit_strings("😀").collect();
+        assert!(s.try_append(&halves[0], Enc::Wide) && s.try_append(&halves[1], Enc::Wide));
+        assert_eq!((s.as_str(), s.enc()), ("abé😀", Enc::Wide));
     }
 
     #[test]

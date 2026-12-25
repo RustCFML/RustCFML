@@ -84,7 +84,21 @@ pub(crate) fn op_concat(
     stack: &mut Vec<CfmlValue>,
     ip: &mut usize,
 ) -> Result<(), CfmlError> {
-    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
+    if let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) {
+        // The common case, two strings: append in place when the left one is
+        // not shared, else one allocation of the right size.
+        if let (CfmlValue::String(left), CfmlValue::String(right)) = (&mut a, &b) {
+            let right_enc = right.enc_hint();
+            if !left.try_append(right, right_enc) {
+                let mut out = String::with_capacity(left.len() + right.len() + 16);
+                out.push_str(left);
+                cfml_common::utf16::push_joined(&mut out, right);
+                let enc = cfml_common::cfmstr::Enc::concat(left.enc_hint(), right_enc);
+                a = CfmlValue::string_with_enc(out, enc);
+            }
+            stack.push(a);
+            return Ok(());
+        }
         // Lucee parity: `&` (and multi-part `"a#x#b"`) on a complex
         // value throws a catchable `expression` error — "Can't cast
         // Complex Object Type [Struct] to String" — instead of
@@ -133,18 +147,13 @@ pub(crate) fn op_concat(
             },
         };
         match &b {
-            CfmlValue::String(sb) => {
-                let seam = out.len();
-                out.push_str(sb);
-                // `chr(55357) & chr(56832)` is one astral char in Java.
-                cfml_common::utf16::join_seam(&mut out, seam);
-            }
+            CfmlValue::String(sb) => cfml_common::utf16::push_joined(&mut out, sb),
             CfmlValue::Int(i) => {
                 use std::fmt::Write;
                 let _ = write!(out, "{}", i);
             }
             other => match other.to_string_strict() {
-                Ok(s) => out.push_str(&s),
+                Ok(s) => cfml_common::utf16::push_joined(&mut out, &s),
                 Err(e) => match vm.raise_catchable(stack, &e.message, "expression") {
                     Ok(catch_ip) => {
                         *ip = catch_ip;
