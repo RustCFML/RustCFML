@@ -887,6 +887,8 @@ pub static HOST_VTABLE: HostVtable = HostVtable {
     invoke_method_named: h_invoke_method_named,
     // ---- the HTTP response ----
     respond: h_respond,
+    // ---- files the extension changed itself ----
+    path_changed: h_path_changed,
 };
 
 // ---------------------------------------------------------------------------
@@ -2500,6 +2502,16 @@ unsafe extern "C-unwind" fn h_invoke_method_named(
 // ---------------------------------------------------------------------------
 // The HTTP response
 // ---------------------------------------------------------------------------
+
+unsafe extern "C" fn h_path_changed(raw: *mut Ctx, path: StrRef, removed: u32) -> u32 {
+    let path = str_in(path);
+    let Some(vm) = vm_of(raw) else { return abi::status::NO_SCOPE };
+    if !std::path::Path::new(&*path).is_absolute() {
+        return abi::status::NOT_FOUND;
+    }
+    vm.path_changed_by_extension(&path, removed != 0);
+    abi::status::OK
+}
 
 unsafe extern "C-unwind" fn h_respond(raw: *mut Ctx, opts: ValueHandle) -> u32 {
     let Some(opts) = value_of(raw, opts) else { return abi::status::BAD_HANDLE };

@@ -44492,6 +44492,36 @@ impl CfmlVirtualMachine {
         invalidate_exists_negatives();
     }
 
+    /// An extension wrote or removed `path` with its own I/O, which no builtin
+    /// saw (`ctx.wrote` / `ctx.removed`, GH #615). Brings the existence and
+    /// template caches back in line, as the engine's own file functions do.
+    pub(crate) fn path_changed_by_extension(&self, path: &str, removed: bool) {
+        // The canonical form the caches may hold. A removed path has none of its
+        // own any more, so derive it from the parent, which still exists.
+        let p = std::path::Path::new(path);
+        let pre_canon = match (p.parent(), p.file_name()) {
+            (Some(dir), Some(name)) if removed => self
+                .vfs
+                .canonicalize(&dir.to_string_lossy())
+                .ok()
+                .map(|d| std::path::Path::new(&d).join(name).to_string_lossy().into_owned()),
+            _ => None,
+        };
+        // First: this also forgets a remembered "cannot be canonicalised", which
+        // the existence invalidation below would otherwise be answered with.
+        self.invalidate_written_file_caches(path, pre_canon.as_deref());
+        if removed {
+            // It may have been a folder, and what was under it is not knowable now.
+            self.clear_exists_caches_wholesale();
+            return;
+        }
+        self.invalidate_exists_path(path);
+        if self.vfs.is_dir(path) {
+            // `create_dir_all` and a copied tree make paths nobody named.
+            invalidate_exists_negatives();
+        }
+    }
+
     /// Drop every cached answer — positive and negative — for one path.
     ///
     /// This is the targeted counterpart to the wholesale clears: when the engine

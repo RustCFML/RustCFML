@@ -36,6 +36,10 @@ fn probe<'a>(ctx: &'a Ctx, args: &[Value<'a>]) -> Result<Value<'a>> {
         Err(e) => seen.push(format!("try: {}", e.message)),
     }
     seen.push(format!("take after: {}", ctx.take_error().is_none()));
+    seen.push(match ctx.wrote("/tmp/x") {
+        Ok(()) => "wrote: accepted".to_string(),
+        Err(e) => format!("wrote: {}", e.message),
+    });
     drop(seen);
     // Returns normally: on tier 3 nothing could take the staged error, so it
     // must still be raised — the old behaviour, unchanged.
@@ -69,7 +73,7 @@ fn tier_4_calls_degrade_cleanly_on_a_tier_3_host() {
     assert!(err.message.contains("cannot call a value of type"), "{}", err.message);
 
     let seen = SEEN.lock().unwrap().clone();
-    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(seen.len(), 5, "{seen:?}");
     assert!(
         seen[0].contains("needs an engine that provides extension capability tier 4")
             && seen[0].contains("this one provides tier 3"),
@@ -78,4 +82,5 @@ fn tier_4_calls_degrade_cleanly_on_a_tier_3_host() {
     assert_eq!(seen[1], "take before: true");
     assert_eq!(seen[2], "try: [function value] failed", "the tier-3 message: {seen:?}");
     assert_eq!(seen[3], "take after: true", "nothing can be taken on tier 3: {seen:?}");
+    assert!(seen[4].contains("needs a newer engine"), "{seen:?}");
 }

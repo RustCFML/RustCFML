@@ -782,6 +782,18 @@ pub struct HostVtable {
     /// Outside a web request (the CLI) the settings are kept but nothing sends
     /// them, again as for the tags.
     pub respond: unsafe extern "C-unwind" fn(*mut Ctx, opts: ValueHandle) -> u32,
+
+    // ---- appended after `respond`: files the extension changed itself -------
+
+    /// Tell the engine this extension changed the filesystem at `path` with its
+    /// own I/O: `removed` is 0 when it created or replaced a file or folder
+    /// there, non-zero when it deleted one (a folder: with everything under it).
+    ///
+    /// The engine remembers which paths exist and which templates are compiled;
+    /// this drops the answers the change made wrong, as `fileWrite` and
+    /// `directoryDelete` do for their own. `path` must be absolute
+    /// ([`status::NOT_FOUND`] otherwise). Gated on [`HostVtable::has`].
+    pub path_changed: unsafe extern "C" fn(*mut Ctx, path: StrRef, removed: u32) -> u32,
 }
 
 impl HostVtable {
@@ -835,7 +847,12 @@ mod tests {
             offset_of!(HostVtable, invoke_method_named) + size_of::<usize>(),
             "the response entry was inserted before the end of the tier-4 table"
         );
-        assert_eq!(offset_of!(HostVtable, respond) + size_of::<usize>(), size_of::<HostVtable>());
+        assert_eq!(
+            offset_of!(HostVtable, path_changed),
+            offset_of!(HostVtable, respond) + size_of::<usize>(),
+            "the file-change entry was inserted before the end of the table"
+        );
+        assert_eq!(offset_of!(HostVtable, path_changed) + size_of::<usize>(), size_of::<HostVtable>());
     }
 
     #[test]

@@ -1508,6 +1508,46 @@ impl Ctx {
         Ok(())
     }
 
+    /// Tell the engine this extension created or replaced the file or folder
+    /// at `path` with its own I/O (`std::fs`, a library that writes its own
+    /// files). Call it after the write.
+    ///
+    /// The engine remembers which paths exist, including which do not, so
+    /// without this `fileExists()` can go on answering for the state before the
+    /// write, and a rewritten `.cfm`/`.cfc` can go on running its old code. A
+    /// file written through `ctx.call("fileWrite", …)` needs no call.
+    ///
+    /// `path` must be absolute. An engine without this entry returns an error;
+    /// use `.ok()` if the extension should carry on there.
+    pub fn wrote(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.path_changed(path.as_ref(), false)
+    }
+
+    /// Tell the engine this extension deleted the file or folder at `path`,
+    /// with everything under it. See [`Ctx::wrote`].
+    pub fn removed(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.path_changed(path.as_ref(), true)
+    }
+
+    fn path_changed(&self, path: &std::path::Path, removed: bool) -> Result<()> {
+        if !host().has(core::mem::offset_of!(HostVtable, path_changed)) {
+            return Err(Error::new(
+                "reporting a changed file needs a newer engine: this one has no path_changed entry",
+            ));
+        }
+        if !path.is_absolute() {
+            return Err(Error::new(format!(
+                "the path of a changed file must be absolute, not [{}]",
+                path.display()
+            )));
+        }
+        let path = path.to_string_lossy();
+        status(
+            unsafe { (host().path_changed)(self.raw, StrRef::new(&path), u32::from(removed)) },
+            "path_changed",
+        )
+    }
+
     /// Run a template for its output.
     ///
     /// Unlike `<cfinclude>` this has no calling frame to merge variables back

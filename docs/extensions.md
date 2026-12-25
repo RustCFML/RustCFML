@@ -804,6 +804,29 @@ older one it returns an error saying so.
 `getBaseTagList()` does not list extension tags, as it does not list built-in
 ones.
 
+## Writing files
+
+The engine remembers which paths exist, including which do not, and which
+templates it has compiled. Its own functions keep that right. An extension that
+writes to disk itself, with `std::fs` or through a library, must say so, or
+`fileExists()` can go on answering for the state before the write:
+
+```rust
+std::fs::write( &path, &pdf_bytes ).map_err( |e| Error::new( e.to_string() ) )?;
+ctx.wrote( &path )?;       // created or replaced a file or a folder
+
+std::fs::remove_dir_all( &dir ).map_err( |e| Error::new( e.to_string() ) )?;
+ctx.removed( &dir )?;      // deleted one, with everything under it
+```
+
+- Call it after the change, with an absolute path.
+- After creating or filling a folder, one `ctx.wrote( &folder )` covers
+  everything in it. `ctx.removed` is the dearer of the two: it makes the engine
+  check every path afresh.
+- A file written with `ctx.call( "fileWrite", … )` needs neither.
+- An engine without this entry returns an error saying so; write
+  `ctx.wrote( &path ).ok()` if the extension should also run on older ones.
+
 ## Shipping CFML with an extension
 
 A `.rcx` can carry a `cfml/` directory, which the engine mounts as
