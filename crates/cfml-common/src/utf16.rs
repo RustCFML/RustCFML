@@ -231,10 +231,13 @@ pub fn push_joined(out: &mut String, s: &str) {
 }
 
 /// `parts.join(delim)`, joining surrogate pairs split across the seams.
-pub fn join<S: AsRef<str>>(parts: &[S], delim: &str) -> String {
-    let mut out = String::with_capacity(
-        parts.iter().map(|p| p.as_ref().len()).sum::<usize>() + delim.len() * parts.len().saturating_sub(1),
-    );
+pub fn join<S: AsRef<str> + std::borrow::Borrow<str>>(parts: &[S], delim: &str) -> String {
+    let out = parts.join(delim);
+    // Halves are rare: one scan of the result beats a test at every seam.
+    if !has_wide(&out) || !out.chars().any(|c| marker_unit(c).is_some()) {
+        return out;
+    }
+    let mut out = String::with_capacity(out.len());
     for (i, p) in parts.iter().enumerate() {
         if i > 0 {
             push_joined(&mut out, delim);

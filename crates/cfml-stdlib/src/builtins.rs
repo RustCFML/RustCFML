@@ -7093,7 +7093,7 @@ fn fn_list_append(args: Vec<CfmlValue>) -> CfmlResult {
     if list.is_empty() {
         Ok(CfmlValue::string(value))
     } else {
-        Ok(CfmlValue::string(cfml_common::utf16::join(&[&list, &delimiter, &value], "")))
+        Ok(CfmlValue::string(cfml_common::utf16::join(&[list.as_str(), &delimiter, &value], "")))
     }
 }
 
@@ -7104,7 +7104,7 @@ fn fn_list_prepend(args: Vec<CfmlValue>) -> CfmlResult {
     if list.is_empty() {
         Ok(CfmlValue::string(value))
     } else {
-        Ok(CfmlValue::string(cfml_common::utf16::join(&[&value, &delimiter, &list], "")))
+        Ok(CfmlValue::string(cfml_common::utf16::join(&[value.as_str(), &delimiter, &list], "")))
     }
 }
 
@@ -7615,7 +7615,13 @@ fn write_json_str(out: &mut String, s: &str) {
     // Lucee writes DEL and every UTF-16 surrogate (so an astral char is a
     // `\ud83d\ude00` pair, a lone surrogate a single escape) as `\uXXXX`;
     // other non-ASCII text is written raw.
-    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7f || b >= 0xF0) {
+    // Tested in blocks without an early exit, so the compiler vectorises it.
+    let needs_escape = s.as_bytes().chunks(64).any(|block| {
+        block.iter().fold(false, |hit, &b| {
+            hit | (b == b'"') | (b == b'\\') | (b < 0x20) | (b == 0x7f) | (b >= 0xF0)
+        })
+    });
+    if !needs_escape {
         out.push_str(s);
     } else {
         for c in s.chars() {
