@@ -45434,8 +45434,8 @@ impl CfmlVirtualMachine {
         let entry_type = cfml_common::dirlist::EntryType::parse(entry_type)?;
         let wildcard = cfml_common::wildcard::WildcardPattern::for_filter(filter);
         let mut entries = self.collect_directory_entries(path, recurse)?;
-        entries.retain(|(name, _, is_dir)| {
-            entry_type.admits(*is_dir) && wildcard.as_ref().is_none_or(|w| w.matches(name))
+        entries.retain(|(name, full, is_dir)| {
+            entry_type.admits(*is_dir, || self.vfs.is_file(full)) && wildcard.as_ref().is_none_or(|w| w.matches(name))
         });
         Ok(Self::directory_list_result(entries, path, list_info, sort))
     }
@@ -45456,8 +45456,8 @@ impl CfmlVirtualMachine {
         // discovery lists a non-existent nested controllers/ subdir.)
         let path = self.resolve_directory_path_with_mappings(&dir).unwrap_or(dir);
         let mut entries = self.collect_directory_entries(&path, recurse)?;
-        entries.retain(|(name, _, is_dir)| {
-            entry_type.admits(*is_dir) && wildcard.as_ref().is_none_or(|w| w.matches(name))
+        entries.retain(|(name, full, is_dir)| {
+            entry_type.admits(*is_dir, || self.vfs.is_file(full)) && wildcard.as_ref().is_none_or(|w| w.matches(name))
         });
         Ok(Self::cfdirectory_list_result(entries, &path, &attr("listinfo").to_lowercase(), &attr("sort")))
     }

@@ -473,6 +473,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_binary_shared_value.cfm" />
 <cf_runtest file="stdlib/test_writedump.cfm" />
 <cf_runtest file="stdlib/test_cfdirectory_type_filter.cfm" />
+<cf_runtest file="stdlib/test_directory_dangling_and_nameconflict.cfm" />
 <cf_runtest file="stdlib/test_cfhttp.cfm" />
 <cf_runtest file="stdlib/test_cfhttp_binary_response.cfm" />
 <cf_runtest file="stdlib/test_spreadsheet.cfm" />
