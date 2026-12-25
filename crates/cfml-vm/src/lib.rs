@@ -5527,7 +5527,8 @@ struct ClassLedger {
     pending: std::collections::BTreeMap<String, (i64, String)>,
     /// lower-cased name -> declaring file
     finals: std::collections::BTreeMap<String, String>,
-    /// Abstract re-declarations of a final function: the final one stays.
+    /// Abstract re-declarations of a function an ancestor implements: the
+    /// implementation stays callable (and is what `super.f()` reaches).
     skip_overlay: std::collections::HashSet<String>,
 }
 
@@ -43090,7 +43091,28 @@ impl CfmlVirtualMachine {
         let Some(CfmlValue::Struct(p)) = s.get(class_rules_keys::PENDING) else { return Ok(()) };
         let ledger = ClassLedger::read_struct(&p);
         // Alphabetical, as Lucee reports them.
-        let Some((lname, (gid, decl_src))) = ledger.pending.iter().next() else { return Ok(()) };
+        let mut missing = None;
+        for (lname, (gid, decl_src)) in &ledger.pending {
+            // Re-declared abstract below an implementation: that implementation
+            // counts, provided its declaration matches (Lucee checks it here, on
+            // the concrete component, not where the re-declaration is written).
+            let Some(f) = Self::component_function(s, lname)
+                .filter(|f| self.declared_fn_modifier(f) != Some("abstract"))
+            else {
+                missing = Some((lname, gid, decl_src));
+                break;
+            };
+            let Some(decl) = self.resolve_fn(*gid).map(|bf| class_rules::sig_from_bytecode(&bf)) else { continue };
+            let child = class_rules::sig_from_function(&f);
+            if let Some(detail) = class_rules::mismatch(&child, &decl) {
+                let src = s.get("__source_file").map(|v| v.as_string()).unwrap_or_default();
+                return Err(CfmlError::application(class_rules::msg_mismatch(
+                    lname, &child, &src, lname, &decl, decl_src,
+                ))
+                .with_extras([("detail".to_string(), CfmlValue::string(detail))]));
+            }
+        }
+        let Some((lname, gid, decl_src)) = missing else { return Ok(()) };
         let comp = s
             .get("__name")
             .map(|v| v.as_string())
@@ -43116,7 +43138,7 @@ impl CfmlVirtualMachine {
         let comp_src = s.get("__source_file").map(|v| v.as_string()).unwrap_or_default();
         let comp_abstract = Self::component_declares(template, "abstract");
         let mut ledger = ClassLedger::default();
-        self.apply_class_rules(&own, &comp_src, comp_abstract, &mut ledger)?;
+        self.apply_class_rules(&own, &comp_src, comp_abstract, None, &mut ledger)?;
         if !ledger.pending.is_empty() || !ledger.finals.is_empty() {
             let mut m = ValueMap::default();
             ledger.write(&mut m);
@@ -43135,6 +43157,19 @@ impl CfmlVirtualMachine {
             }
         }
         None
+    }
+
+    /// The function `name` a component exposes: public ones on the component,
+    /// private ones possibly only in its `variables`.
+    fn component_function(s: &CfmlStruct, name: &str) -> Option<Arc<CfmlFunction>> {
+        let of = |v: Option<CfmlValue>| match v {
+            Some(CfmlValue::Function(f)) => Some(f),
+            _ => None,
+        };
+        of(s.get_ci(name)).or_else(|| match s.get(&*cfml_common::key::well_known::VARIABLES) {
+            Some(CfmlValue::Struct(vars)) => of(vars.get_ci(name)),
+            _ => None,
+        })
     }
 
     /// The component's own (not inherited) functions, for the class-link rules.
@@ -43159,6 +43194,7 @@ impl CfmlVirtualMachine {
         own: &[(String, Arc<CfmlFunction>)],
         comp_src: &str,
         comp_abstract: bool,
+        parent: Option<&CfmlStruct>,
         ledger: &mut ClassLedger,
     ) -> Result<(), CfmlError> {
         for (name, f) in own {
@@ -43180,6 +43216,12 @@ impl CfmlVirtualMachine {
                     },
                     _ => -1,
                 };
+                let implemented = parent
+                    .and_then(|p| Self::component_function(p, &lname))
+                    .is_some_and(|f| self.declared_fn_modifier(&f) != Some("abstract"));
+                if implemented {
+                    ledger.skip_overlay.insert(lname.clone());
+                }
                 ledger.pending.insert(lname, (gid, comp_src.to_string()));
                 continue;
             }
@@ -43419,6 +43461,12 @@ impl CfmlVirtualMachine {
             },
             _ => None,
         };
+        // Kept only for the class-link rules, which look an inherited function up
+        // by name; a replayed parent's methods are not in `parent_map`.
+        let rules_parent = match &parent {
+            CfmlValue::Struct(s) if cfml_codegen::compiler::any_function_modifier() => Some(s.clone()),
+            _ => None,
+        };
         let mut parent_map: ValueMap = match parent {
             CfmlValue::Struct(s) if replaying => s.snapshot(),
             CfmlValue::Struct(s) => s.snapshot_with_methods(),
@@ -43501,7 +43549,7 @@ impl CfmlVirtualMachine {
             let own = Self::own_class_functions(&child_map);
             let comp_src = child_map.get("__source_file").map(|v| v.as_string()).unwrap_or_default();
             let comp_abstract = Self::component_declares(&CfmlValue::Struct(child_map.clone()), "abstract");
-            self.apply_class_rules(&own, &comp_src, comp_abstract, &mut ledger)?;
+            self.apply_class_rules(&own, &comp_src, comp_abstract, rules_parent.as_ref(), &mut ledger)?;
             ledger.write(&mut parent_map);
         }
 

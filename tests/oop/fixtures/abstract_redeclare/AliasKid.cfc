@@ -1,0 +1,1 @@
+component extends="AliasBase" { public object function f( required number n, required bool b, required timestamp d, required object o ){ return "alias"; } public base64 function r(){ return "cg=="; } }

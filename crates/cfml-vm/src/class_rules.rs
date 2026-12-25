@@ -65,6 +65,30 @@ fn ty(t: &Option<String>) -> String {
     }
 }
 
+/// The spellings Lucee treats as one type when it compares two declarations.
+/// Only these: `integer`, `varchar`, `udf` and the rest of the `<cfargument>`
+/// alias list are distinct types here (probed on Lucee 7.1.2.191).
+fn canonical_arg_type(t: &str) -> &str {
+    match t {
+        "bool" => "boolean",
+        "number" => "numeric",
+        "datetime" | "time" | "timestamp" => "date",
+        "object" => "any",
+        "variable_name" => "variablename",
+        "variable_string" => "variablestring",
+        other => other,
+    }
+}
+
+/// Return types fold two spellings more than argument types do.
+fn canonical_return_type(t: &str) -> &str {
+    match t {
+        "base64" => "string",
+        "eurodate" => "date",
+        other => canonical_arg_type(other),
+    }
+}
+
 pub fn sig_from_function(f: &CfmlFunction) -> Sig {
     Sig {
         access: access_name(&f.access),
@@ -146,7 +170,7 @@ pub fn mismatch(child: &Sig, parent: &Sig) -> Option<String> {
             child.access, parent.access
         ));
     }
-    if child.ret != parent.ret {
+    if canonical_return_type(&child.ret) != canonical_return_type(&parent.ret) {
         return Some(format!(
             "return type [{}] does not match the abstract component/interface function return type [{}]",
             child.ret, parent.ret
@@ -156,7 +180,7 @@ pub fn mismatch(child: &Sig, parent: &Sig) -> Option<String> {
         return Some("not the same argument count".to_string());
     }
     for (c, p) in child.params.iter().zip(parent.params.iter()) {
-        if c.ty != p.ty {
+        if canonical_arg_type(&c.ty) != canonical_arg_type(&p.ty) {
             return Some(format!(
                 "argument type [{}] does not match the abstract component/interface function argument type [{}]",
                 c.ty, p.ty

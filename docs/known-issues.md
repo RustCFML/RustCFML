@@ -4705,7 +4705,13 @@ RustCFML now checks these when a component is instantiated (`new`,
   (`access [private] has to be at least [public]`, `return type […]`, `not the
   same argument count`, `argument type|name […]`, `argument [x] should [not] be
   required`). Return types and argument types compare strictly (`any` is not
-  `string`), as on Lucee.
+  `string`), as on Lucee. The spellings Lucee treats as one type match each other:
+  `numeric`/`number`, `boolean`/`bool`, `any`/`object`,
+  `date`/`datetime`/`time`/`timestamp`, and for return types also `string`/`base64`
+  and `date`/`eurodate`. `integer`, `varchar` and the other aliases do not.
+- An abstract component may re-declare a function an ancestor already implements.
+  The implementation still counts and stays reachable through `super`, provided
+  its declaration matches the re-declaration (checked on the concrete component).
 - `abstract function` in a component that is not abstract throws `the abstract
   function [F] is not allowed within the no abstract component [<path>]`.
 - Overriding a `final` function throws `the function [F] from component [<path>]
