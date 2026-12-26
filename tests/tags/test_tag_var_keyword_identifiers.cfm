@@ -1,8 +1,10 @@
 <cfscript>
 // Variables named like script-statement keywords (header, location, ...)
-// in tag and script components, EXECUTED (new X().f()). Matrix cells are asserted ONLY where
-// Lucee 7.1.2.191 accepts the name.
-suiteBegin( "tag/script variables named like keywords" );
+// in tag and script components, both EXECUTED (new X().f()) and PARSED to an AST
+// (astFromPath). Matrix cells are asserted ONLY where Lucee 7.1.2.191 accepts the name.
+// FINDING: the astFromPath failure is NOT about keywords: ANY `<cfset var NAME = ...>` in a
+// tag component fails to parse on RustCFML (Part C, non-keyword control names).
+suiteBegin( "tag/script variables named like keywords; <cfset var> in astFromPath" );
 function chk( label, got, expected ) {
     // execF() can yield null (a function whose `return` did not return its value)
     if ( isNull( arguments.got ) ) arguments.got = "[null]";
@@ -15,6 +17,9 @@ function execF( cfc, args = [] ) {
     var keep = structCopy( request );
     try { var o = new "#cfc#"(); return invoke( o, "f", args ); } catch ( any e ) { return "EXC: " & e.message; }
     finally { structClear( request ); structAppend( request, keep ); }
+}
+function astOk( path ) {
+    try { var a = astFromPath( path ); return isStruct( a ) ? "parsed" : "not a struct"; } catch ( any e ) { return "EXC: " & e.message; }
 }
 
 // ---- Part A: the consumer's shapes (static fixtures) ----
@@ -29,6 +34,21 @@ fx = [
 ];
 for ( f in fx ) {
     chk( "exec  " & f.n, execF( "tags.fixtures.var_identifiers.s2." & f.n, [ {} ] ), f.exp );
+    chk( "ast   " & f.n, astOk( here & "fixtures/var_identifiers/s2/" & f.n & ".cfc" ), "parsed" );
+}
+
+// ---- Part C: controls with a NON-keyword name (zzz): the astFromPath failure is not keyword related ----
+ctl = {
+  C1: "<cfset var zzz = {}><cfset zzz.a = 1><cfreturn zzz.a>",
+  C3: "<cfset var zzz = 1><cfreturn zzz>",
+  C7: "<cfset var zzz = 1><cfset var other = 2><cfreturn 1>",
+  C9: "<cfset var zzz = {}><cfset zzz = 2>",
+  C10: "<cfscript>var zzz = 1; return zzz;</cfscript>",
+  C11: "<cfset local.zzz = 1><cfreturn local.zzz>",
+  C12: "<cfset zzz = 1><cfreturn zzz>"
+};
+for ( k in ctl ) {
+    chk( "ast   control #k# <cffunction> body: #ctl[k]#", astOk( here & "fixtures/var_identifiers/s2ctl/" & k & ".cfc" ), "parsed" );
 }
 
 // ---- Part B: keyword matrix (generated components) ----
@@ -60,6 +80,7 @@ for ( w in listToArray( words ) ) {
             if ( !skip ) {
                 n = build( mode, w );
                 chk( "exec " & mode & " " & w, execF( "tags.fixtures.var_identifiers.gen." & n ), 1 );
+                chk( "ast  " & mode & " " & w, astOk( gen & n & ".cfc" ), "parsed" );
             }
         }
     }

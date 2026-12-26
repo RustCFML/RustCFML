@@ -803,6 +803,7 @@ tests/qoq/test_qoq_subqueries_union.cfm	8700d6d2ebafe179	c7a1755b871f5e93
 tests/qoq/test_queryexecute_maxrows_list.cfm	b830d0102c6b6bbd	7eed5527df1a5747
 tests/qoq/test_queryexecute_returntype_result.cfm	9129f7a1a793e882	cb3fe2e8e1d7a686
 tests/repro/deserializejson/adjacent_numbers.cfm	245939b869519bab	8a51ad72d86fa055
+tests/repro/engine/s2_keyword_probe.cfm	3a297e18f74e9d8e	ecd4bf53a2f5aaae
 tests/run_cap_eviction.cfm	47f84bc52a250974	81cb0a2687de4950
 tests/runner.cfm	a0de0d22eeb5bf11	db4cd66db2f6580d
 tests/runtest.cfm	51b127f4217c562f	c71706d5b5c175b1
@@ -1115,6 +1116,13 @@ tests/tags/fixtures/var_identifiers/s2/TagArgHeaderBare.cfc	b49d78051924c4d2	0c2
 tests/tags/fixtures/var_identifiers/s2/TagHeader.cfc	231019e441bb4505	e0f445e52b493d49
 tests/tags/fixtures/var_identifiers/s2/TagNoVar.cfc	f1b02eb6733290e4	73fbf90052563314
 tests/tags/fixtures/var_identifiers/s2/TagVarFromHeader.cfc	ff57e2addb992013	015d0d89bb68734b
+tests/tags/fixtures/var_identifiers/s2ctl/C1.cfc	bebfbd659c3a85db	37a8483acbe62555
+tests/tags/fixtures/var_identifiers/s2ctl/C10.cfc	2e517bc4ae96b73a	afe2cb91e56bf0c6
+tests/tags/fixtures/var_identifiers/s2ctl/C11.cfc	3ae777b96dfde38c	70bed7e147c8a244
+tests/tags/fixtures/var_identifiers/s2ctl/C12.cfc	e40450807e776334	09ebf5363f6bfa4c
+tests/tags/fixtures/var_identifiers/s2ctl/C3.cfc	2e517bc4ae96b73a	afe2cb91e56bf0c6
+tests/tags/fixtures/var_identifiers/s2ctl/C7.cfc	725a6b8d41a46301	614b0d1bb99f29b5
+tests/tags/fixtures/var_identifiers/s2ctl/C9.cfc	04460b6af9321c7b	5ba632d79851e367
 tests/tags/flush_target.cfm	d250b38736a071d5	3ae34590d6e56a63
 tests/tags/gh259_mod1.cfm	9b8c44495c037d12	17bcadf7a2f0e35e
 tests/tags/gh259_mod2.cfm	c4a1e8131c3d38e6	96267c4007c600ac
@@ -1286,7 +1294,7 @@ tests/tags/test_tag_result_into_local_scope.cfm	770930914ce9156c	a77901723912604
 tests/tags/test_tag_return_nested_quote_interpolation.cfm	e437555deb2a154f	cef849bed59bdbdd
 tests/tags/test_tag_string_interpolation.cfm	f89ec5d10189c5b3	f2793ae99e71ac93
 tests/tags/test_tag_unquoted_attr_literal.cfm	029fc670b9e0204b	60530417d2182f0f
-tests/tags/test_tag_var_keyword_identifiers.cfm	71a7f50276cd1b45	65431c1fcdd4509f
+tests/tags/test_tag_var_keyword_identifiers.cfm	e00f8ec11a503981	7ab76dccf185b7b7
 tests/tags/test_tags_basic.cfm	2b95aafb1042dc72	633627baae54cd90
 tests/tags/test_tags_buffer_recovery.cfm	49a4845610898671	5f421f95edcb9d71
 tests/tags/test_tags_cfargument_namespaced_attr.cfm	142db96e063c327c	61e918ea4d93a380
