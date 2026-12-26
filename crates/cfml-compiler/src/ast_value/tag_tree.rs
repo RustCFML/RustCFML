@@ -258,7 +258,14 @@ impl<'a> TagTree<'a> {
         let mut body = None;
         let mut end = tag_end;
         if !self_closing && !matches!(full, "cfelse" | "cfelseif" | "cfset" | "cfreturn" | "cfinclude" | "cfabort") {
-            if let Some(close) = tp::find_closing_tag(chars, tag_end, len, full) {
+            // A `<cfscript>` closes where the front end says, not at the first
+            // `</cfscript>` of a string or a tag island.
+            let close = if full == "cfscript" {
+                crate::tag_ast::cfscript_close(chars, tag_end)
+            } else {
+                tp::find_closing_tag(chars, tag_end, len, full)
+            };
+            if let Some(close) = close {
                 let inner = if full == "cfscript" {
                     self.script_body(tag_end, close)?
                 } else {
@@ -343,7 +350,15 @@ impl<'a> TagTree<'a> {
     fn script_body(&self, from: usize, to: usize) -> Result<Vec<CfmlValue>, String> {
         let pad: String = self.chars[..from].iter().map(|&c| if c == '\n' { '\n' } else { ' ' }).collect();
         let body: String = self.chars[from..to].iter().collect();
-        let (program, tags) = crate::script_tag::collect(|| crate::parser::Parser::new(format!("{pad}{body}")).parse().map_err(|e| e.message));
+        let script = format!("{pad}{body}");
+        // A body holding tag islands is the tag front end's to read, as in script mode.
+        let (program, tags) = crate::script_tag::collect(|| {
+            if script.contains(tp::FENCE) {
+                crate::tag_ast::parse_script(&script, "").map_err(|f| f.0)
+            } else {
+                crate::parser::Parser::new(script).parse().map_err(|e| e.message)
+            }
+        });
         let program = program?;
         self.av.add_script_tags(tags);
         Ok(program

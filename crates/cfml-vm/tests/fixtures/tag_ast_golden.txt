@@ -840,7 +840,7 @@ tests/stdlib/test_arrayfind_closure.cfm	4540c246d0964f1a	cecb6f7fc61335ac
 tests/stdlib/test_arraysort_callback.cfm	28d12d0eacd6b35c	ee9e62f7a85fbbfa
 tests/stdlib/test_arraysort_callback_reverse.cfm	4a2457cdd73a047f	6db6aaf90f372bcf
 tests/stdlib/test_arraysort_left_right_keys.cfm	e7bc2a6f99806ce1	463ac54e4b1377bd
-tests/stdlib/test_ast_functions.cfm	289d17351276082e	3e5befa23153b7ea
+tests/stdlib/test_ast_functions.cfm	daa733c3f406dd79	44493fe15a7c8dbf
 tests/stdlib/test_base64_hex_codec.cfm	538cb2ca53f27a24	37d3c32642e930e0
 tests/stdlib/test_bcrypt.cfm	331be052edc37019	ec0da261e57dc957
 tests/stdlib/test_binary_as_array.cfm	4a62dfb3567baaca	b41d8db1f81f7d02

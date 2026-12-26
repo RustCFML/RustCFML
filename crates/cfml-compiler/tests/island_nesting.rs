@@ -120,10 +120,9 @@ fn a_tag_template_with_a_script_island_holding_tag_looking_text() {
     let src = "<cfset e = \"é\"><cfscript> s = \"<cfset bad = true> ```\"; ```<cfset ok = \"é2\">``` </cfscript><cfoutput>#e#</cfoutput>";
     // The compile path builds it: the tag-looking strings stay strings, the island is a tag.
     program_from_source(src, "t.cfm").expect("template with a nested script island compiles");
-    // astFromString in tag mode reads a `<cfscript>` body with the plain script parser, which
-    // cannot build an island: it says so rather than reading the fence as script text.
-    let err = ast_from_source(src, "t.cfm", true).unwrap_err();
-    assert!(err.contains("tag island"), "message was: {err}");
+    // astFromString in tag mode reads the same island.
+    let found = slices(src, &ast_from_source(src, "t.cfm", true).expect("tag mode reads the island"));
+    assert!(found.iter().any(|(t, x)| t == "AssignmentExpression" && x.contains("ok = \"é2\"")), "{found:?}");
     // Without the island the same template is read, and its offsets slice back to the source.
     let plain = "<cfset e = \"é\"><cfscript> s = \"<cfset bad = true> ```\"; t = 2; </cfscript><cfoutput>#e#</cfoutput>";
     let all = slices(plain, &ast_from_source(plain, "t.cfm", true).unwrap());
@@ -151,4 +150,36 @@ fn nesting_past_the_bound_is_an_error_not_a_stack_overflow() {
     // The refusal is an ordinary compile error (today worded as an unclosed `<cfscript>`: the
     // scanner that bounds the nesting reports "no end found" past 64 levels).
     outcome.expect("200 levels is past the bound and must be refused");
+}
+
+/// Tag mode (`astFromPath` on a template): a `<cfscript>` body with an island is
+/// read by the front end, not misread as script text.
+#[test]
+fn a_tag_mode_cfscript_body_reads_its_island() {
+    let src = "<cfset e = \"é\">\n<cfscript>\n  x = 1;\n  ```<cfset y = 2>```\n  z = 3;\n</cfscript>\n";
+    let tree = ast_from_source(src, "t.cfm", true).expect("parse");
+    let found = slices(src, &tree);
+    let has = |ty: &str, text: &str| found.iter().any(|(t, s)| t == ty && s == text);
+    assert!(has("Identifier", "x") && has("Identifier", "z"), "{found:?}");
+    assert!(found.iter().any(|(t, s)| t == "AssignmentExpression" && s.contains("y = 2")), "{found:?}");
+    assert!(!found.iter().any(|(t, s)| t == "Identifier" && s.eq_ignore_ascii_case("cfset")), "{found:?}");
+}
+
+/// The other starting point: a TEMPLATE, five `<cfscript>` / island alternations
+/// deep, read by the compile path and by the tag-mode AST.
+#[test]
+fn a_template_five_alternations_deep_keeps_every_offset() {
+    const LEVELS: usize = 5;
+    let src = format!("<cfset top = \"é\">\n{}\n<cfset after = 1>", tag_level(LEVELS));
+    assert_eq!(src.matches("<cfscript>").count(), LEVELS);
+    program_from_source(&src, "t.cfm").expect("compiles");
+    let all = slices(&src, &ast_from_source(&src, "t.cfm", true).expect("tag mode"));
+    let sliced: Vec<&str> = all.iter().map(|(_, t)| t.as_str()).collect();
+    let leaf_tag = format!("<cfset leaf = {LEAF}>");
+    assert!(sliced.contains(&leaf_tag.as_str()), "leaf tag: {:?}", sliced.iter().filter(|t| t.contains("leaf")).collect::<Vec<_>>());
+    // The script statement after each level's island is where the source says it is.
+    for n in 1..=LEVELS {
+        let want = format!("e{n} = {n}");
+        assert!(sliced.contains(&want.as_str()), "level {n}: `{want}` not found");
+    }
 }

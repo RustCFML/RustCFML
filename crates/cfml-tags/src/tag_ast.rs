@@ -120,6 +120,24 @@ pub fn parse_script(source: &str, path: &str) -> Result<Program, Fallback> {
     })
 }
 
+/// The index of the `</cfscript>` that closes a block whose open tag ends at
+/// `tag_end`. A `</cfscript>` inside a string, a comment or a tag island does not
+/// close it. Scanning the rest of the file copies it once per block, so the first
+/// `</cfscript>` is tried first and accepted when the block has no fence and the
+/// script scanner agrees.
+pub fn cfscript_close(chars: &[char], tag_end: usize) -> Option<usize> {
+    let len = chars.len();
+    if let Some(end) = tp::find_closing_tag(chars, tag_end, len, "cfscript") {
+        let body: String = chars[tag_end..end].iter().collect();
+        let probe = format!("{body}</cfscript>");
+        if !body.contains(tp::FENCE) && tp::script_end(&probe, 0, 0) == Some(body.len()) {
+            return Some(end);
+        }
+    }
+    let remaining: String = chars[tag_end..len].iter().collect();
+    tp::script_end(&remaining, 0, 0).map(|end_byte| tag_end + remaining[..end_byte].chars().count())
+}
+
 mod loops;
 mod native;
 
@@ -500,20 +518,13 @@ impl Template {
     fn cfscript_extent(&self, name_end: usize) -> Result<(usize, usize, usize), Fallback> {
         let (chars, len) = (&self.chars, self.len());
         let tag_end = tp::find_tag_end(chars, name_end, len);
-        if let Some(end) = tp::find_closing_tag(chars, tag_end, len, "cfscript") {
-            let body: String = chars[tag_end..end].iter().collect();
-            let probe = format!("{body}</cfscript>");
-            if !body.contains(tp::FENCE) && tp::script_end(&probe, 0, 0) == Some(body.len()) {
-                return Ok((tag_end, end, tp::find_tag_end(chars, end, len)));
+        match cfscript_close(chars, tag_end) {
+            Some(end) => Ok((tag_end, end, tp::find_tag_end(chars, end, len))),
+            // Lucee/ACF reject this at compile time. The scanner also gives up
+            // on islands nested past its bound.
+            None if chars[tag_end..len].iter().collect::<String>().contains(tp::FENCE) => {
+                fb("Unclosed <cfscript> tag: missing </cfscript> (or its tag islands nest too deeply)")
             }
-        }
-        let remaining: String = chars[tag_end..len].iter().collect();
-        match tp::script_end(&remaining, 0, 0) {
-            Some(end_byte) => {
-                let end = tag_end + remaining[..end_byte].chars().count();
-                Ok((tag_end, end, tp::find_tag_end(chars, end, len)))
-            }
-            // Lucee/ACF reject this at compile time.
             None => fb("Unclosed <cfscript> tag: missing </cfscript>"),
         }
     }
