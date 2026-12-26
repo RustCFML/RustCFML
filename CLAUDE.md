@@ -278,6 +278,7 @@ Explicit scope prefix (`variables.x`, `request.x`) bypasses the search chain.
 - `lib.rs` and `builtins.rs` are very large files (~7k and ~10k lines). Use grep to find specific handlers rather than reading the whole file.
 - The VM intercept pattern means some "builtin" functions are actually handled in `lib.rs`, not `builtins.rs`. Always check both.
 - Tag preprocessing happens before parsing — the parser only sees CFScript. Debug tag issues by checking the tag_parser output first.
+- `crates/cfml-vm/tests/tag_ast_golden.rs` pins the bytecode every template in `tests/`, `examples/` and `bench/` compiles to (hash per file in `tests/fixtures/tag_ast_golden.txt`). A red row is a regression or an intended change of the generated code: `GOLDEN_DUMP=<path substring>` prints the instructions of the matching templates (diff before/after), `BLESS_ONLY=<path substring>` re-records those rows only, `BLESS=1` re-records everything. The commit that moves a row says why.
 - Query column access via dot notation (`q.name`) returns an Array of column values. Bracket notation (`q["name"]`) is different.
 - The `request` scope persists across includes within a single execution — tests use it for state (harness counters).
 

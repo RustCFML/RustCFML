@@ -126,6 +126,10 @@ path = "tests/foreign_tags.rs"
 name = "foreign_file_changes"
 path = "tests/foreign_file_changes.rs"
 
+[[test]]
+name = "tag_ast_golden"
+path = "tests/tag_ast_golden.rs"
+
 [features]
 default = ["real-threads", "observability", "scope-pool", "component-instance"]
 # Observability & debugging hook bus + the classic CF debug footer (Phase 0/1
