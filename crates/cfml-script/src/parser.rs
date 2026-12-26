@@ -2642,7 +2642,8 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> Result<If, ParseError> {
-        let loc = self.current_location();
+        // The `if` keyword was just consumed; the statement starts there.
+        let loc = if self.current > 0 { self.tokens[self.current - 1].location } else { self.current_location() };
         self.consume(&Token::LParen)?;
         let condition = self.parse_expression()?;
         self.consume(&Token::RParen)?;

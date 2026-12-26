@@ -295,6 +295,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="stdlib/test_html_sanitize.cfm" />
 <cf_runtest file="stdlib/test_image.cfm" rustcfmlOnly="true" />
 <cf_runtest file="stdlib/test_xmp.cfm" rustcfmlOnly="true" />
+<cf_runtest file="stdlib/test_ast_functions.cfm" />
 
 <!--- HtmlDocument(): the mutable HTML DOM behind the jsoup adapter. --->
 <cf_runtest file="stdlib/test_html_document.cfm" rustcfmlOnly="true" why="HtmlDocument() is a RustCFML builtin — Lucee has no equivalent (its callers reach for the jsoup jar instead)" />

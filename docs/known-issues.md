@@ -4924,3 +4924,26 @@ attributes that become metadata, now follow the tag's source order for every att
 attributes in `HashMap` order, so two runs could differ). A `<cffunction>` / `<cfargument>` attribute whose value held
 `##` or a `#expr#` reaches the metadata as written for a function (`hint="a ## b"` stays `a ## b`) and with `##` read as
 one `#` for a component, interface, property or argument annotation, as the generated script's string literal made it.
+## 134. `astFromString` / `astFromPath`: Lucee's contract, not its node shapes 🏗
+
+Both functions exist and follow Lucee 7.1's contract: a `Program` struct with `type`, `sourceType`
+(`"tag"` or `"script"`), a `body` array, `start` / `end` of `{ line, column, offset }` (line 1-based,
+column 0-based, offset in UTF-16 units), and a string `type` on every node. `astFromString`'s `mode`
+defaults to `"tag"` and an unknown mode is an error, as in Lucee.
+
+What differs, because Lucee's tree comes from its own compiler front-end:
+
+- **Tag mode is statement-shaped.** Lucee returns `CFMLTag` nodes (`name`, `attributes`, `body`). RustCFML
+  builds an `IfStatement` / `TryStatement` / loop tree from the tags, so `<cfif>` is an `IfStatement`.
+  Tags it cannot express as statements are lowered to calls; the generated statements have no
+  `start` / `end`.
+- **Names keep their case.** Lucee upper-cases identifiers (`dotNotationUpperCase: true`); here the flag is
+  `false` and `Identifier.name` is as written.
+- **Field names and operator names** other than the shared contract are RustCFML's (`PLUS`, `LTE`, `GT`
+  match Lucee; the rest are best-effort). Positions mark where a node's source begins: an `IfStatement`
+  starts at `if` (Lucee: at the condition), an `else if` arm at its `else`.
+- `astFromPath` reads the file like `include` does and picks the mode like the compiler (`.cfm`, or any
+  file containing CFML tags, is a template). Lucee requires the path to map to a mapping.
+
+Cross-engine tests assert the shared contract only; the rest is `isRustCFML()`-guarded in
+`tests/stdlib/test_ast_functions.cfm`.

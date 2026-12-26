@@ -1,0 +1,293 @@
+//! Tag mode's Lucee-shaped tree: `CFMLTag` nodes straight from the tag stream.
+//!
+//! A parse-only pass. It does not lower anything; it records each tag as Lucee
+//! does (`name`, `nameSpace`, `fullname`, ordered `attributes`, a `body`
+//! `BlockStatement` holding the nested tags and text), with positions into the
+//! source. Expression-valued tags (`cfset`, `cfif`, `cfelseif`, `cfreturn`) carry
+//! their expression as the one attribute (`noname` / `condition`).
+//!
+//! What it does not reproduce (known-issues §124): Lucee types some attribute
+//! values by the tag's definition (`from="1"` is a `NumberLiteral` there; here a
+//! `StringLiteral`), attribute nodes carry no `start` / `end`, and a tag that
+//! takes a body but is written without one (`<cfparam>`) has no `body` here.
+
+use super::*;
+use crate::tag_parser as tp;
+
+const MAX_DEPTH: usize = 64;
+
+pub(super) struct TagTree<'a> {
+    av: &'a AstValue,
+    chars: Vec<char>,
+    /// Char offset of each line's start.
+    lines: Vec<usize>,
+}
+
+impl<'a> TagTree<'a> {
+    pub(super) fn new(av: &'a AstValue, source: &str) -> Self {
+        let chars: Vec<char> = source.chars().collect();
+        let mut lines = vec![0];
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '\n' {
+                lines.push(i + 1);
+            }
+        }
+        TagTree { av, chars, lines }
+    }
+
+    fn pos(&self, at: usize) -> CfmlValue {
+        let line = self.lines.partition_point(|&s| s <= at).max(1);
+        self.av.pos(line as u32, (at - self.lines[line - 1] + 1) as u32, at as u32)
+    }
+
+    fn put_range(&self, m: &mut ValueMap, start: usize, end: usize) {
+        m.insert("start".to_string(), self.pos(start));
+        m.insert("end".to_string(), self.pos(end));
+    }
+
+    pub(super) fn program(&self) -> Result<CfmlValue, String> {
+        let mut i = 0;
+        let body = self.nodes(&mut i, None, false, 0)?;
+        let mut m = ValueMap::default();
+        self.put_range(&mut m, 0, self.chars.len());
+        m.insert("type".to_string(), s("Program"));
+        m.insert("body".to_string(), arr(body));
+        m.insert("sourceType".to_string(), s("tag"));
+        m.insert("dotNotationUpperCase".to_string(), CfmlValue::Bool(self.av.upper));
+        m.insert("handleUnquotedAttrValueAsString".to_string(), CfmlValue::Bool(true));
+        Ok(CfmlValue::strukt(m))
+    }
+
+    fn string_literal(&self, text: &str, start: usize, end: usize) -> CfmlValue {
+        let mut lit = ValueMap::default();
+        self.put_range(&mut lit, start, end);
+        lit.insert("type".to_string(), s("StringLiteral"));
+        lit.insert("value".to_string(), s(text));
+        lit.insert("raw".to_string(), s(&format!("\"{}\"", text.replace('"', "\"\""))));
+        let mut st = ValueMap::default();
+        self.put_range(&mut st, start, end);
+        st.insert("type".to_string(), s("ExpressionStatement"));
+        st.insert("expression".to_string(), CfmlValue::strukt(lit));
+        CfmlValue::strukt(st)
+    }
+
+    fn expression(&self, text: &str, at: usize) -> Result<CfmlValue, String> {
+        // Pad with blanks (newlines kept) so the expression's positions are the template's.
+        let pad: String = self.chars[..at].iter().map(|&c| if c == '\n' { '\n' } else { ' ' }).collect();
+        let e = crate::parser::Parser::parse_expression_source(format!("{pad}{text}")).map_err(|e| e.message)?;
+        Ok(self.av.expr(&e))
+    }
+
+    fn nodes(&self, i: &mut usize, stop: Option<&str>, out: bool, depth: usize) -> Result<Vec<CfmlValue>, String> {
+        if depth > MAX_DEPTH {
+            return Err("tag nesting too deep".to_string());
+        }
+        let (chars, len) = (&self.chars, self.chars.len());
+        let mut nodes = Vec::new();
+        while *i < len {
+            if tp::is_cfml_comment_open(chars, *i, len) {
+                // Comments nest and are dropped, as Lucee drops them.
+                let mut d = 0usize;
+                while *i < len {
+                    if tp::is_cfml_comment_open(chars, *i, len) {
+                        d += 1;
+                        *i += 5;
+                    } else if chars[*i..].starts_with(&['-', '-', '>']) {
+                        d -= 1;
+                        *i += 3;
+                        if d == 0 {
+                            break;
+                        }
+                    } else {
+                        *i += 1;
+                    }
+                }
+                continue;
+            }
+            if out && chars[*i] == '#' && *i + 1 < len && chars[*i + 1] != '#' {
+                let Some(end) = tp::find_closing_hash(chars, *i + 1, len) else {
+                    return Err("unterminated # expression".to_string());
+                };
+                let text: String = chars[*i + 1..end].iter().collect();
+                let arg = self.expression(&text, *i + 1)?;
+                let mut cast = ValueMap::default();
+                self.put_range(&mut cast, *i, end + 1);
+                cast.insert("type".to_string(), s("CastExpression"));
+                cast.insert("typeAnnotation".to_string(), s("string"));
+                cast.insert("argument".to_string(), arg);
+                let mut st = ValueMap::default();
+                self.put_range(&mut st, *i, end + 1);
+                st.insert("type".to_string(), s("ExpressionStatement"));
+                st.insert("expression".to_string(), CfmlValue::strukt(cast));
+                nodes.push(CfmlValue::strukt(st));
+                *i = end + 1;
+                continue;
+            }
+            if chars[*i] == '<' && tp::is_cf_tag_start(chars, *i, len) {
+                let start = *i;
+                let closing = chars.get(start + 1) == Some(&'/');
+                let name_start = start + if closing { 2 } else { 1 };
+                let mut name_end = name_start;
+                while name_end < len && (chars[name_end].is_alphanumeric() || chars[name_end] == '_') {
+                    name_end += 1;
+                }
+                let full: String = chars[name_start..name_end].iter().collect::<String>().to_lowercase();
+                if closing {
+                    if stop == Some(full.as_str()) {
+                        return Ok(nodes);
+                    }
+                    // A stray closing tag.
+                    return Err(format!("unexpected </{full}>"));
+                }
+                nodes.push(self.tag(i, start, name_end, &full, out, depth)?);
+                continue;
+            }
+            let start = *i;
+            while *i < len
+                && !(chars[*i] == '<' && tp::is_cf_tag_start(chars, *i, len))
+                && !tp::is_cfml_comment_open(chars, *i, len)
+                && !(out && chars[*i] == '#' && *i + 1 < len && chars[*i + 1] != '#')
+            {
+                *i += if out && chars[*i] == '#' { 2 } else { 1 };
+                *i = (*i).min(len);
+            }
+            let text: String = chars[start..*i].iter().collect();
+            nodes.push(self.string_literal(&if out { text.replace("##", "#") } else { text }, start, *i));
+        }
+        if stop.is_some() {
+            return Err(format!("No matching end tag found for tag [{}]", stop.unwrap()));
+        }
+        Ok(nodes)
+    }
+
+    fn tag(&self, i: &mut usize, start: usize, name_end: usize, full: &str, out: bool, depth: usize) -> Result<CfmlValue, String> {
+        let (chars, len) = (&self.chars, self.chars.len());
+        let (builtin, name, appendix) = if let Some(rest) = full.strip_prefix("cf_") {
+            (false, "_".to_string(), Some(rest.to_string()))
+        } else {
+            (true, full.strip_prefix("cf").unwrap_or(full).to_string(), None)
+        };
+        let expr_tag = matches!(full, "cfset" | "cfif" | "cfelseif" | "cfreturn");
+        let mut attributes = Vec::new();
+        let tag_end;
+        if expr_tag {
+            tag_end = tp::find_tag_end(chars, name_end, len);
+            let mut body_end = tag_end.saturating_sub(1).max(name_end);
+            if body_end > name_end && chars[body_end - 1] == '/' {
+                body_end -= 1;
+            }
+            let text: String = chars[name_end..body_end].iter().collect();
+            let lead = text.len() - text.trim_start().len();
+            let value = self.expression(text.trim(), name_end + text[..lead].chars().count())?;
+            let attr_name = if matches!(full, "cfif" | "cfelseif") { "condition" } else { "noname" };
+            attributes.push(self.attribute(attr_name, value));
+        } else {
+            let (attrs, quoted, order, end) = tp::parse_tag_attributes_ordered(chars, name_end, len);
+            tag_end = end;
+            for key in order {
+                let raw = attrs.get(&key).cloned().unwrap_or_default();
+                let value = if quoted.contains(&key) {
+                    match tp::single_hash_expr(&raw) {
+                        Some(expr) => self.expression(&expr, start)?,
+                        None => self.attr_string(&raw, true),
+                    }
+                } else {
+                    self.attr_string(&raw, false)
+                };
+                attributes.push(self.attribute(&key, value));
+            }
+        }
+        // Body: up to the closing tag, when there is one.
+        *i = tag_end;
+        let self_closing = tp::is_self_closing_tag(chars, tag_end);
+        let mut body = None;
+        let mut end = tag_end;
+        if !self_closing && !matches!(full, "cfelse" | "cfelseif" | "cfset" | "cfreturn" | "cfinclude" | "cfabort") {
+            if let Some(close) = tp::find_closing_tag(chars, tag_end, len, full) {
+                let inner = if full == "cfscript" {
+                    self.script_body(tag_end, close)?
+                } else {
+                    let mut j = tag_end;
+                    let b = self.nodes(&mut j, Some(full), out || full == "cfoutput", depth + 1)?;
+                    if j != close {
+                        return Err(format!("<{full}> body did not end at its close tag"));
+                    }
+                    b
+                };
+                end = tp::find_tag_end(chars, close, len);
+                *i = end;
+                let mut blk = ValueMap::default();
+                blk.insert("type".to_string(), s("BlockStatement"));
+                blk.insert("body".to_string(), arr(inner));
+                body = Some(CfmlValue::strukt(blk));
+            } else if matches!(
+                full,
+                "cfif" | "cftry" | "cfswitch" | "cfscript" | "cfcomponent" | "cffunction" | "cfsilent"
+                    | "cfsavecontent" | "cflock" | "cfoutput"
+            ) {
+                // Lucee: "no matching end tag".
+                return Err(format!("No matching end tag found for tag [{full}]"));
+            }
+        }
+        let mut m = ValueMap::default();
+        self.put_range(&mut m, start, end);
+        m.insert("type".to_string(), s("CFMLTag"));
+        if builtin {
+            m.insert("isBuiltIn".to_string(), CfmlValue::Bool(true));
+        }
+        m.insert("name".to_string(), s(&name));
+        m.insert("nameSpace".to_string(), s("cf"));
+        m.insert("nameSpaceSeparator".to_string(), s(""));
+        if let Some(a) = appendix {
+            m.insert("appendix".to_string(), s(&a));
+        }
+        m.insert("fullname".to_string(), s(full));
+        m.insert("attributes".to_string(), arr(attributes));
+        if let Some(b) = body {
+            m.insert("body".to_string(), b);
+        }
+        Ok(CfmlValue::strukt(m))
+    }
+
+    fn attribute(&self, name: &str, value: CfmlValue) -> CfmlValue {
+        let mut m = ValueMap::default();
+        m.insert("name".to_string(), s(name));
+        m.insert("type".to_string(), s("Attribute"));
+        m.insert("separator".to_string(), s("="));
+        m.insert("value".to_string(), value);
+        CfmlValue::strukt(m)
+    }
+
+    fn attr_string(&self, raw: &str, quoted: bool) -> CfmlValue {
+        let mut m = ValueMap::default();
+        m.insert("type".to_string(), s("StringLiteral"));
+        m.insert("value".to_string(), s(raw));
+        m.insert("raw".to_string(), s(&format!("\"{}\"", raw.replace('"', "\"\""))));
+        if quoted {
+            m.insert("quoteChar".to_string(), s("\""));
+        }
+        CfmlValue::strukt(m)
+    }
+
+    /// A `<cfscript>` body: script statements positioned in the template.
+    fn script_body(&self, from: usize, to: usize) -> Result<Vec<CfmlValue>, String> {
+        let pad: String = self.chars[..from].iter().map(|&c| if c == '\n' { '\n' } else { ' ' }).collect();
+        let body: String = self.chars[from..to].iter().collect();
+        let program = crate::parser::Parser::new(format!("{pad}{body}")).parse().map_err(|e| e.message)?;
+        Ok(program
+            .statements
+            .iter()
+            .map(|n| match n {
+                // Lucee lists a `<cfscript>` body's expression statements as the
+                // bare expression (no `ExpressionStatement` around it).
+                CfmlNode::Statement(st) => match self.av.stmt(st) {
+                    CfmlValue::Struct(m) if m.get("type").map(|t| t.as_string()) == Some("ExpressionStatement".to_string()) => {
+                        m.get("expression").unwrap_or_else(|| CfmlValue::Struct(m.clone()))
+                    }
+                    other => other,
+                },
+                CfmlNode::Expression(e) => self.av.expr(e),
+            })
+            .collect())
+    }
+}

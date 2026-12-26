@@ -804,7 +804,7 @@ tests/qoq/test_queryexecute_maxrows_list.cfm	b830d0102c6b6bbd	7eed5527df1a5747
 tests/qoq/test_queryexecute_returntype_result.cfm	9129f7a1a793e882	cb3fe2e8e1d7a686
 tests/repro/deserializejson/adjacent_numbers.cfm	245939b869519bab	8a51ad72d86fa055
 tests/run_cap_eviction.cfm	47f84bc52a250974	81cb0a2687de4950
-tests/runner.cfm	a7a44728adcbe698	c744f37733b29fc4
+tests/runner.cfm	a0de0d22eeb5bf11	db4cd66db2f6580d
 tests/runtest.cfm	51b127f4217c562f	c71706d5b5c175b1
 tests/s3/test_s3_app_config.cfm	2c0894ad604a0235	ce6ff6f7ee25e17d
 tests/s3/test_s3_functions.cfm	610930a1b55428ea	b8fa6e31dee00814
@@ -839,6 +839,7 @@ tests/stdlib/test_arrayfind_closure.cfm	4540c246d0964f1a	cecb6f7fc61335ac
 tests/stdlib/test_arraysort_callback.cfm	28d12d0eacd6b35c	ee9e62f7a85fbbfa
 tests/stdlib/test_arraysort_callback_reverse.cfm	4a2457cdd73a047f	6db6aaf90f372bcf
 tests/stdlib/test_arraysort_left_right_keys.cfm	e7bc2a6f99806ce1	463ac54e4b1377bd
+tests/stdlib/test_ast_functions.cfm	e19c7fc62d1b1e0f	c769d32a6ff00311
 tests/stdlib/test_base64_hex_codec.cfm	538cb2ca53f27a24	37d3c32642e930e0
 tests/stdlib/test_bcrypt.cfm	331be052edc37019	ec0da261e57dc957
 tests/stdlib/test_binary_as_array.cfm	4a62dfb3567baaca	b41d8db1f81f7d02

@@ -177,7 +177,11 @@ impl CfmlVirtualMachine {
             return None;
         }
         let canonical = policy_name(name);
-        self.disallowed_functions.contains(&canonical).then(|| {
+        // `astFromPath` reads a file the way `fileRead` does and returns its
+        // content in the tree, so disallowing `fileRead` disallows it as well.
+        let refused = self.disallowed_functions.contains(&canonical)
+            || (canonical == "astfrompath" && self.disallowed_functions.contains("fileread"));
+        refused.then(|| {
             CfmlError::new(
                 format!("Function '{}' is disallowed by security policy", name),
                 CfmlErrorType::Custom("security".to_string()),

@@ -30,6 +30,21 @@ thread_local! {
     /// A relative `<cfimport taglib=...>` is resolved against it, like the
     /// runtime resolves the emitted custom-tag path.
     static SOURCE_DIR: RefCell<Option<std::path::PathBuf>> = RefCell::new(None);
+    /// Set while a source is parsed only to be described (`astFromString`/`astFromPath`):
+    /// `<cfimport>` then records its prefix but never opens the taglib directory.
+    static NO_TAGLIB_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with `<cfimport taglib=...>` unable to read the taglib's `.tld` files from disk.
+///
+/// A parse that only describes a source must not touch the file system: the taglib path comes from
+/// the source, and the read goes through `std::fs`, outside the sandbox and the virtual file system
+/// the engine's own file functions honour. Tags of an imported prefix are then described by name.
+pub fn without_taglib_reads<T>(f: impl FnOnce() -> T) -> T {
+    let prev = NO_TAGLIB_READS.with(|c| c.replace(true));
+    let out = f();
+    NO_TAGLIB_READS.with(|c| c.set(prev));
+    out
 }
 
 /// Parse a .tld file and return tag-name → file-name mapping.
@@ -425,7 +440,7 @@ pub fn is_cf_tag_start(chars: &[char], pos: usize, len: usize) -> bool {
     })
 }
 
-pub(crate) fn find_closing_hash(chars: &[char], start: usize, len: usize) -> Option<usize> {
+pub fn find_closing_hash(chars: &[char], start: usize, len: usize) -> Option<usize> {
     let mut i = start;
     let mut depth = 0;
     while i < len {
@@ -487,7 +502,7 @@ pub(crate) fn extension_tag_name(tag_lower: &str) -> Option<&str> {
         .then_some(bare)
 }
 
-pub(crate) fn find_tag_end(chars: &[char], start: usize, len: usize) -> usize {
+pub fn find_tag_end(chars: &[char], start: usize, len: usize) -> usize {
     let mut i = start;
     // Bracket depth, so a `>` belonging to an expression rather than to the tag
     // does not end the tag. Two shapes need this, both from tag-mode
@@ -595,7 +610,7 @@ fn skip_interpolation(chars: &[char], start: usize, len: usize) -> usize {
     len
 }
 
-pub(crate) fn is_self_closing_tag(chars: &[char], tag_end: usize) -> bool {
+pub fn is_self_closing_tag(chars: &[char], tag_end: usize) -> bool {
     let mut i = tag_end.saturating_sub(1);
     while i > 0 {
         i -= 1;
@@ -1125,7 +1140,7 @@ pub(crate) fn strip_hashes(s: &str) -> String {
     result
 }
 
-pub(crate) fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_name: &str) -> Option<usize> {
+pub fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_name: &str) -> Option<usize> {
     if tag_name.eq_ignore_ascii_case("cfthread") {
         // `<cfthread action="join" name="a"> … </cfthread>` can hold a body that
         // its own end tag closes (Lucee skips the body), or be bodyless with
@@ -1276,7 +1291,7 @@ fn skip_cfscript_body(chars: &[char], i: usize, len: usize) -> Option<usize> {
 }
 
 /// True when `<!---` (a CFML comment) starts at `i`.
-pub(crate) fn is_cfml_comment_open(chars: &[char], i: usize, len: usize) -> bool {
+pub fn is_cfml_comment_open(chars: &[char], i: usize, len: usize) -> bool {
     i + 4 < len && chars[i] == '<' && chars[i + 1] == '!'
         && chars[i + 2] == '-' && chars[i + 3] == '-' && chars[i + 4] == '-'
 }
@@ -3159,6 +3174,9 @@ pub(crate) fn register_cfimport(
         TLD_CACHE.with(|cache| {
             cache.borrow_mut().remove(&prefix_lower);
         });
+        if NO_TAGLIB_READS.with(|c| c.get()) {
+            return Ok(());
+        }
         if let Ok(entries) = std::fs::read_dir(&taglib_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();

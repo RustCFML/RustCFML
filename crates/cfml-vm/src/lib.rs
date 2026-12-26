@@ -45,6 +45,7 @@ mod intercepts_upload;
 mod intercepts_varpath;
 mod intercepts_paths;
 mod intercepts_queryscope;
+mod intercepts_ast;
 mod intercepts_otel;
 mod intercepts_pagepool;
 mod intercepts_output;
@@ -20263,6 +20264,14 @@ impl CfmlVirtualMachine {
 
             if intercepts_queryscope::handles(&name_lower) {
                 return self.dispatch_query_scope(&name_lower, args);
+            }
+
+            if intercepts_ast::handles(&name_lower) {
+                // As with `otelTraceContext`: an application's own polyfill wins.
+                if let Some(user_func) = self.user_defined_override(parent_locals, &name_lower) {
+                    return self.execute_function_with_args(&user_func, args, Some(parent_locals));
+                }
+                return self.dispatch_ast(&name_lower, &args);
             }
 
             if intercepts_pagepool::handles(&name_lower) {
