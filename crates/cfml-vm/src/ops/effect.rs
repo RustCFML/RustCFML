@@ -292,6 +292,13 @@ pub(crate) fn op_abandon_tag_pairs(vm: &mut CfmlVirtualMachine, n: usize) {
     vm.abandon_tag_pairs(n);
 }
 
+/// A `break`/`continue` is jumping out of `n` output-capture bodies whose
+/// `__cfsavecontent_end()` will never run.
+#[inline]
+pub(crate) fn op_abandon_capture(vm: &mut CfmlVirtualMachine, n: usize) {
+    vm.abandon_captures(n);
+}
+
 /// Null-coalescing jump: peek, and jump when the top of stack is not null
 /// (leaving the value in place either way).
 #[inline]
