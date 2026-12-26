@@ -511,6 +511,14 @@ pub fn load_all(dirs: &[PathBuf], cfg: &ExtensionsCfg) -> (Vec<Extension>, Vec<S
         // `enabled`/`disabled` from `.cfconfig.json`. Filtered here, BEFORE the
         // library is opened: a disabled extension must not get to run its
         // `on_load`, and on macOS must not even be dlopen'd.
+        if cfg.refused_by_sandbox(&c.name) {
+            problems.push(format!(
+                "extension [{}] was not loaded: sandbox mode refuses extensions, which are native code the \
+                 sandbox cannot confine (allow it with security.sandboxAllowExtensions)",
+                c.name
+            ));
+            continue;
+        }
         if !cfg.allows(&c.name) {
             continue;
         }
@@ -660,5 +668,19 @@ mod tests {
     #[test]
     fn a_manifest_without_a_name_is_refused() {
         assert!(Manifest::parse("{}", Path::new("t")).is_err());
+    }
+
+    #[test]
+    fn sandbox_mode_loads_no_extension_unless_it_is_allowed_by_name() {
+        let dir = std::env::temp_dir().join(format!("rcx-sandbox-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_rcx(&dir, "plain", &[]);
+        let cfg = cfml_config::schema::ExtensionsCfg { sandbox: true, ..Default::default() };
+        let (loaded, problems) = load_all(&[dir.clone()], &cfg);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(loaded.is_empty());
+        let why = problems.iter().find(|p| p.contains("[plain]")).unwrap_or_else(|| panic!("{problems:?}"));
+        assert!(why.contains("sandbox mode") && why.contains("sandboxAllowExtensions"), "{why}");
     }
 }

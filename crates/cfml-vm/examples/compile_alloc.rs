@@ -33,18 +33,23 @@ fn main() {
         let src = std::fs::read_to_string(&path).expect("read");
         let n = src.len();
         let s = snap();
-        let converted = if cfml_compiler::tag_parser::has_cfml_tags(&src) || path.ends_with(".cfm") {
-            cfml_compiler::tag_parser::tags_to_script_checked_at(&src, &path).expect("tags")
-        } else { src.clone() };
-        let t_tags = d(s);
-        let s = snap();
-        let toks = cfml_compiler::lexer::Lexer::new(converted.clone()).tokenize();
-        let t_lex = d(s);
-        let ntok = toks.len();
-        drop(toks);
-        let s = snap();
-        let ast = cfml_compiler::parser::Parser::new(converted).parse().expect("parse");
-        let t_parse = d(s);
+        // Templates are built straight from their tags: that phase replaces
+        // conversion, lexing and parsing (reported as "tags"; lex and parse stay 0).
+        let is_template = cfml_compiler::tag_parser::has_cfml_tags(&src) || path.ends_with(".cfm");
+        let (ast, ntok, t_tags, t_lex, t_parse) = if is_template {
+            let ast = cfml_compiler::tag_ast::program_from_source(&src, &path).expect("tags");
+            (ast, 0, d(s), d(snap()), d(snap()))
+        } else {
+            let t_tags = d(s);
+            let s = snap();
+            let toks = cfml_compiler::lexer::Lexer::new(src.clone()).tokenize();
+            let t_lex = d(s);
+            let ntok = toks.len();
+            drop(toks);
+            let s = snap();
+            let ast = cfml_compiler::parser::Parser::new(src.clone()).parse().expect("parse");
+            (ast, ntok, t_tags, t_lex, d(s))
+        };
         let s = snap();
         let program = cfml_codegen::compiler::CfmlCompiler::new().with_source_file(Some(path.clone())).compile(ast);
         let t_cg = d(s);

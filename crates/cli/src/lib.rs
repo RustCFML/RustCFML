@@ -504,6 +504,7 @@ fn bind_extension_datasource(
     };
     match ExtensionDatasource::build(*driver, vec![cfg]) {
         Ok(d) => {
+            cfml_vm::foreign::register_extension_datasource(name, driver.module);
             cfml_stdlib::register_dynamic_datasource(name, std::sync::Arc::new(d));
             true
         }
@@ -570,7 +571,10 @@ pub fn load_extensions(
                 *driver,
                 vec![cfml_common::dynamic::CfmlValue::strukt(Default::default())],
             ) {
-                Ok(d) => cfml_stdlib::register_dynamic_datasource(kind, std::sync::Arc::new(d)),
+                Ok(d) => {
+                    cfml_vm::foreign::register_extension_datasource(kind, driver.module);
+                    cfml_stdlib::register_dynamic_datasource(kind, std::sync::Arc::new(d))
+                }
                 Err(e) => eprintln!(
                     "Extension warning: {} could not initialise driver '{}': {}",
                     ext.name, kind, e.message
@@ -587,6 +591,19 @@ pub fn load_extensions(
     // `driver = "duckdb"` entry was dropped unbound, and one carrying a
     // `connectionString` was opened as a SQLite file named after the string.
     cfml_vm::set_extension_datasource_binder(bind_app_datasource_to_extension);
+    // In sandbox mode the extensions that did load were named by the operator in
+    // `security.sandboxAllowExtensions`. Say so every time: their code is not
+    // confined by the sandbox.
+    if cfg.sandbox {
+        cfml_common::host_policy::allow_extensions_in_sandbox(&cfg.sandbox_allow);
+        for ext in &loaded {
+            eprintln!(
+                "Sandbox mode: extension [{}] loaded because security.sandboxAllowExtensions names it. \
+                 Extensions are native code; the sandbox does not confine them.",
+                ext.name
+            );
+        }
+    }
     if verbose && !loaded.is_empty() {
         for ext in &loaded {
             println!(
@@ -625,6 +642,12 @@ fn server_extensions_cfg(args: &Args) -> cfml_config::schema::ExtensionsCfg {
             let mut search: Vec<PathBuf> = Vec::new();
             if let Some(ref doc_root) = args.serve {
                 search.push(PathBuf::from(doc_root));
+            } else if !args.file.is_empty() {
+                // The same list `load_cli_cfconfig` reads the run's own configuration from: a script
+                // folder's `.cfconfig.json` that turns the sandbox on must also stop extensions loading.
+                if let Some(parent) = Path::new(&args.file).parent() {
+                    search.push(parent.to_path_buf());
+                }
             }
             if let Ok(cwd) = std::env::current_dir() {
                 search.push(cwd);
@@ -635,7 +658,17 @@ fn server_extensions_cfg(args: &Args) -> cfml_config::schema::ExtensionsCfg {
             RustCfmlConfig::load(&search).ok()
         }
     };
-    cfg.map(|c| c.extensions.cfg()).unwrap_or_default()
+    // Sandbox mode is decided by the same server-level file (the flag-only
+    // `--sandbox` belongs to self-contained binaries, which fill these in
+    // themselves). Extensions are native code the sandbox cannot confine, so in
+    // sandbox mode only the ones `security.sandboxAllowExtensions` names load.
+    cfg.map(|c| {
+        let mut ext = c.extensions.cfg();
+        ext.sandbox = c.security.sandbox;
+        ext.sandbox_allow = c.security.sandbox_allow_extensions.clone();
+        ext
+    })
+    .unwrap_or_default()
 }
 
 /// Convenience wrapper: install the registrar and then enter the standard
@@ -1352,7 +1385,17 @@ fn configure_cfml_logging(cfconfig: &mut RustCfmlConfig, webroot: Option<&std::p
     cfconfig.logging.logs_directory = resolved.to_string_lossy().to_string();
 }
 
+/// What `System.exit` finishes before it ends the process: the same things a normal CLI run does
+/// right after the script returns (buffered `<cflog>` lines, upload temp files).
+fn cli_exit_finalizer() {
+    logging::flush_all();
+    cfml_vm::upload_temp::remove_outstanding_upload_temp_files();
+}
+
 fn execute_code_with_file(source: &str, debug: bool, source_file: Option<String>, bytecode_cache_dir: Option<PathBuf>) {
+    // One-shot script run: `System.exit(code)` is allowed here (and refused under --serve).
+    cfml_common::host_policy::enter_cli_script_mode();
+    cfml_common::host_policy::set_exit_finalizer(cli_exit_finalizer);
     // CLI mode: load .cfconfig.json once, attach via a minimal ServerState so
     // the VM picks up runtime knobs, datasource registry, and security flags.
     // Without this, CFML tests can't observe cfconfig effects.
@@ -1882,27 +1925,13 @@ fn compile_and_run(
             source
         };
 
-        // Pre-process: convert CFML tags to script if needed
-        let source = if tag_parser::has_cfml_tags(source) {
-            let converted = match source_file.as_deref() {
-                Some(f) => tag_parser::tags_to_script_checked_at(source, f),
-                None => tag_parser::tags_to_script_checked(source),
-            }
-            .map_err(|msg| CfmlRunError { output: String::new(), message: msg })?;
-            if debug {
-                println!("=== TAG CONVERSION ===");
-                println!("{}", converted);
-                println!();
-            }
-            converted
-        } else {
-            source.to_string()
-        };
-        let source = source.as_str();
+        // A tag template is built into the tree straight from its tags.
+        let is_template = tag_parser::has_cfml_tags(source);
+        let source = source;
 
         // The token dump is debug-only: the parser lexes the source itself, so
         // tokenizing here unconditionally lexed every script twice.
-        if debug {
+        if debug && !is_template {
             let tokens = lexer::tokenize(source.to_string());
             println!("=== TOKENS ===");
             for (i, tok) in tokens.iter().enumerate() {
@@ -1912,14 +1941,22 @@ fn compile_and_run(
         }
 
         // Parse to AST
-        let mut parser = CfmlParser::new(source.to_string());
-        let ast = match parser.parse() {
-            Ok(ast) => ast,
-            Err(e) => {
-                return Err(CfmlRunError {
-                    output: String::new(),
-                    message: format!("Parse Error [line {}, col {}]: {}", e.line, e.column, e.message),
-                });
+        let ast = if is_template {
+            cfml_compiler::tag_ast::program_from_source(source, source_file.as_deref().unwrap_or("inline.cfm"))
+                .map_err(|message| CfmlRunError { output: String::new(), message })?
+        } else if source.contains(cfml_compiler::tag_parser::FENCE) {
+            cfml_compiler::tag_ast::program_from_source(source, source_file.as_deref().unwrap_or("inline.cfm"))
+                .map_err(|message| CfmlRunError { output: String::new(), message })?
+        } else {
+            let mut parser = CfmlParser::new(source.to_string());
+            match parser.parse() {
+                Ok(ast) => ast,
+                Err(e) => {
+                    return Err(CfmlRunError {
+                        output: String::new(),
+                        message: format!("Parse Error [line {}, col {}]: {}", e.line, e.column, e.message),
+                    });
+                }
             }
         };
 
@@ -5671,25 +5708,21 @@ mod cfconfig_block_tests {
 /// Compile a single REPL line through the full pipeline (tag preprocess → lex →
 /// parse → bytecode), returning a runnable program or a human-readable error.
 fn compile_repl_line(source: &str, debug: bool) -> Result<cfml_codegen::BytecodeProgram, String> {
-    let source = if tag_parser::has_cfml_tags(source) {
-        tag_parser::tags_to_script_checked(source)?
-    } else {
-        source.to_string()
-    };
-    if debug {
-        let tokens = lexer::tokenize(source.clone());
+    if debug && !tag_parser::has_cfml_tags(source) {
+        let tokens = lexer::tokenize(source.to_string());
         eprintln!("=== TOKENS ===");
         for (i, tok) in tokens.iter().enumerate() {
             eprintln!("{:3}: {:?}", i, tok.token);
         }
     }
-    let ast = CfmlParser::new(source)
-        .parse()
-        .map_err(|e| format!("Parse Error [line {}, col {}]: {}", e.line, e.column, e.message))?;
+    let ast = cfml_compiler::tag_ast::program_from_source(source, "repl.cfm")?;
     Ok(CfmlCompiler::new().compile(ast))
 }
 
 fn run_repl(debug: bool) {
+    // `System.exit(code)` ends the session, as it ends a script run.
+    cfml_common::host_policy::enter_cli_script_mode();
+    cfml_common::host_policy::set_exit_finalizer(cli_exit_finalizer);
     println!("RustCFML REPL v{}", env!("CARGO_PKG_VERSION"));
     println!("Type 'exit' or 'quit' to exit\n");
 
@@ -6335,7 +6368,8 @@ fn run_embedded_app(mut files: std::collections::HashMap<String, Vec<u8>>) {
     // itself, from the user's directory, or from `extensions/` in the working
     // directory. This path never sees the CLI flags (it returns before they are
     // parsed), so the search list is the default one.
-    load_extensions(None, std::env::current_dir().ok().as_deref(), &Default::default(), false);
+    // (Loaded below, once sandbox mode is known: in sandbox mode an extension is
+    // native code the sandbox cannot confine, so only allowed ones may load.)
 
     let (mode, entry) = parse_embedded_meta(&files);
 
@@ -6361,8 +6395,16 @@ fn run_embedded_app(mut files: std::collections::HashMap<String, Vec<u8>>) {
         RealFs,
         false,
     ));
-    let sandbox = std::env::args().skip(1).any(|a| a == "--sandbox")
-        || load_embedded_cfconfig(fallback.as_ref(), &base_dir).security.sandbox;
+    let embedded_cfg = load_embedded_cfconfig(fallback.as_ref(), &base_dir);
+    let sandbox = std::env::args().skip(1).any(|a| a == "--sandbox") || embedded_cfg.security.sandbox;
+    {
+        let ext_cfg = cfml_config::schema::ExtensionsCfg {
+            sandbox,
+            sandbox_allow: embedded_cfg.security.sandbox_allow_extensions.clone(),
+            ..Default::default()
+        };
+        load_extensions(None, std::env::current_dir().ok().as_deref(), &ext_cfg, false);
+    }
     if sandbox {
         fallback.enable_sandbox();
         cfml_common::host_policy::enable_sandbox();
@@ -6478,6 +6520,10 @@ fn run_embedded_cli(vfs: Arc<dyn Vfs>, base_dir: &str, entry: &str, file_count: 
 
     let mut extra_globals = ValueMap::default();
     extra_globals.insert("cli".to_string(), CfmlValue::strukt(cli_scope));
+
+    // A bundled CLI app is a one-shot script run too: `System.exit(code)` is allowed.
+    cfml_common::host_policy::enter_cli_script_mode();
+    cfml_common::host_policy::set_exit_finalizer(cli_exit_finalizer);
 
     // Execute
     match compile_and_run(
@@ -6819,4 +6865,25 @@ fn lossy_body(s: String) -> String {
         std::borrow::Cow::Owned(o) => Some(o),
     };
     owned.unwrap_or(s)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod extension_sandbox_config_tests {
+    use super::*;
+
+    /// A sandbox decided by the `.cfconfig.json` beside the script being run must also decide whether
+    /// extensions load: that is the file the run's own configuration is read from.
+    #[test]
+    fn a_script_folders_sandbox_config_reaches_the_extension_filter() {
+        let dir = std::env::temp_dir().join(format!("rcfml-extcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".cfconfig.json"), r#"{"security":{"sandbox":true}}"#).unwrap();
+        let script = dir.join("a.cfm");
+        std::fs::write(&script, "x").unwrap();
+        let args = Args::parse_from(["rustcfml", script.to_str().unwrap()]);
+        let cfg = server_extensions_cfg(&args);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(cfg.sandbox, "the script folder's sandbox setting was not seen by the extension loader");
+    }
 }

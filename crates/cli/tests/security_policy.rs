@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-mod common;
+use crate::common;
 
 struct Server {
     proc: common::ServerProc,

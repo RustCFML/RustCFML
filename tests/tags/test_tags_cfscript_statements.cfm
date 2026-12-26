@@ -231,8 +231,18 @@ if (fileExists("/bin/echo")) {
 
     // errorVariable takes stderr while variable takes stdout.
     if (fileExists("/bin/sh")) {
-        execute name="/bin/sh" arguments='-c "echo to-err 1>&2"' timeout=10
-                variable="execOut2" errorVariable="execErr2";
+        // Lucee reads the child's stderr on a separate thread and can return before it has
+        // delivered errorVariable (measured: about one call in ten leaves it undefined, in
+        // short bursts, so immediate retries tend to hit the same burst). On Lucee only the
+        // call is repeated, with a growing pause, until the variable exists. RustCFML runs it
+        // once and asserts strictly.
+        execTries = isRustCFML() ? 1 : 8;
+        for (execTry = 1; execTry <= execTries; execTry++) {
+            execute name="/bin/sh" arguments='-c "echo to-err 1>&2"' timeout=10
+                    variable="execOut2" errorVariable="execErr2";
+            if (isDefined("execErr2") && len(trim(execErr2))) break;
+            sleep(50 * execTry);
+        }
         assert("execute variable is stdout only", trim(execOut2), "");
         assert("execute errorVariable is stderr", trim(execErr2), "to-err");
     }

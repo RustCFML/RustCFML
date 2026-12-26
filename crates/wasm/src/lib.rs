@@ -2,8 +2,6 @@
 
 use cfml_codegen::compiler::CfmlCompiler;
 use cfml_common::VERSION;
-use cfml_compiler::parser::Parser;
-use cfml_compiler::tag_parser;
 use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
 use cfml_vm::CfmlVirtualMachine;
 use wasm_bindgen::prelude::*;
@@ -29,18 +27,9 @@ impl CfmlEngine {
 
     #[wasm_bindgen]
     pub fn execute(&mut self, code: &str) -> Result<String, JsValue> {
-        // Pre-process: convert CFML tags to script if needed
-        let source = if tag_parser::has_cfml_tags(code) {
-            tag_parser::tags_to_script(code)
-        } else {
-            code.to_string()
-        };
-
-        // Parse
-        let mut parser = Parser::new(source);
-        let ast = parser.parse().map_err(|e| {
-            JsValue::from_str(&format!("Parse Error [line {}, col {}]: {}", e.line, e.column, e.message))
-        })?;
+        // Parse (tag templates through the tag front-end)
+        let ast = cfml_compiler::tag_ast::program_from_source(code, "snippet.cfm")
+            .map_err(|e| JsValue::from_str(&format!("Parse Error {e}")))?;
 
         // Compile
         let compiler = CfmlCompiler::new();

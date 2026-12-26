@@ -148,6 +148,35 @@ impl Drop for VmScope {
     }
 }
 
+/// Whether the VM that is running extension code on this thread (see [`VmScope`]) is sandboxed
+/// without being allowed `module`: what a callback that only knows its module (a query-of-queries
+/// function) asks. `None` when no VM is published, which is not a sandboxed call.
+pub fn sandbox_refusal_for_current_vm(module: &str) -> Option<CfmlError> {
+    let (vm, _) = current_vm();
+    if vm.is_null() {
+        return None;
+    }
+    // SAFETY: `VmScope` publishes the pointer for exactly the span in which the VM does not
+    // touch itself while the extension runs, and only `sandbox` state is read here.
+    unsafe { (*vm).extension_sandbox_refusal(module) }
+}
+
+/// Datasources an extension's driver backs, by lowercase name, with the module that provides them.
+/// Filled by the host that binds them (the CLI); read by a sandboxed VM before a query runs.
+static EXTENSION_DATASOURCES: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
+
+/// Record that datasource `name` is served by extension `module`.
+pub fn register_extension_datasource(name: &str, module: &'static str) {
+    let mut g = EXTENSION_DATASOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).insert(name.to_lowercase(), module);
+}
+
+/// The extension that serves datasource `name`, if one does.
+pub fn extension_datasource_module(name: &str) -> Option<&'static str> {
+    let g = EXTENSION_DATASOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().and_then(|m| m.get(&name.to_lowercase()).copied())
+}
+
 fn current_vm() -> (*mut crate::CfmlVirtualMachine, *const ValueMap) {
     CURRENT_VM.with(|c| *c.borrow())
 }
@@ -1067,6 +1096,9 @@ impl ForeignBuiltin {
 pub struct ForeignClass {
     pub ctor: abi::ClassCtorFn,
     pub vtable: *const NativeClassVtable,
+    /// The extension that provides it (leaked at load, like [`ForeignBuiltin::module`]), so a
+    /// sandboxed VM can refuse to construct it.
+    pub module: &'static str,
 }
 
 unsafe impl Send for ForeignClass {}
@@ -1653,7 +1685,7 @@ pub unsafe fn adopt(
             let c = &*d.classes.add(i);
             classes.push((
                 c.name.as_str().to_string(),
-                ForeignClass { ctor: c.ctor, vtable: c.vtable },
+                ForeignClass { ctor: c.ctor, vtable: c.vtable, module: leak(&name_str) },
             ));
         }
     }
@@ -1786,6 +1818,9 @@ pub unsafe fn adopt(
             });
         }
     }
+    // The script forms of a tag need its name at parse time, and compiled code
+    // depends on it (the disk cache key folds the set in).
+    cfml_compiler::ext_tags::register(tags.iter().map(|t| t.name));
     // A parent must be one of this module's own tags: a child recorded on
     // another extension's tag would couple the two in ways neither declared.
     for t in &tags {

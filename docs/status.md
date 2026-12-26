@@ -30,7 +30,7 @@ Tag preprocessor converts CFML tags to CFScript. Supports: cfset, cfoutput, cfif
 - **Security**: encrypt/decrypt (AES/DES/DESEDE/Blowfish/CFMX_COMPAT), hmac, generateSecretKey, hash (MD5/SHA family), createUUID, createGUID, encodeForHTML/URL/CSS/JavaScript, generatePBKDFKey, generateBCryptHash/verifyBCryptHash, generateSCryptHash/verifySCryptHash, generateArgon2Hash/argon2CheckHash, csrfGenerateToken/csrfVerifyToken
 - **Encoding/Decoding**: charsetDecode, charsetEncode, encodeForHTMLAttribute, encodeForXML, encodeForXMLAttribute, encodeFor, decodeForHTML, decodeFromURL, urlEncode, canonicalize
 - **Locale (13)**: lsDateFormat, lsTimeFormat, lsDateTimeFormat, lsCurrencyFormat, lsEuroCurrencyFormat, lsIsDate, lsIsNumeric, lsIsCurrency, lsParseCurrency, lsParseDateTime, lsNumberFormat, lsWeek, lsDayOfWeek
-- **Error Handling**: cfcatch.tagContext (stack trace array with template, line, id, raw_trace, column), exceptionKeyExists
+- **Error Handling**: cfcatch.tagContext (stack trace array with template, line, id, type, raw_trace, column, codePrintPlain, codePrintHTML; one frame per template entered by cfinclude/cfmodule/a custom tag, then its call site), exceptionKeyExists
 - **XML/HTML (11+)**: xmlParse, xmlSearch, isXML, xmlNew, xmlElemNew, xmlChildPos, xmlGetNodeType, xmlHasChild, isXMLDoc/Elem/Node/Root/Attribute, htmlParse
 - **Markdown (5 + tag)**: markdown, htmlToMarkdown, markdownEscape, MarkdownDocument (fluent, editable tree: build, insert/move by id, position or heading, sections, tables from queries, struct/JSON form), isMarkdownDocument, `<cfmarkdown>`. CommonMark 0.31 + GFM, safe by default. See [markdown.md](markdown.md)
 - **Caching (8)**: cachePut, cacheGet, cacheDelete, cacheClear, cacheKeyExists, cacheCount, cacheGetAll, cacheGetAllIds
@@ -152,9 +152,9 @@ Believed feature-complete. cgi.remote_addr, cgi.server_name (from Host header), 
 ## Architecture
 
 ```
-CFML Source → Tag Preprocessor (tag_parser.rs) → CFScript
-  → Lexer (lexer.rs) → Tokens
-  → Parser (parser.rs) → AST (ast.rs)
+CFML tags    → Tag front-end (tag_ast.rs) ─────────────────┐
+CFScript     → Lexer (lexer.rs) → Parser (parser.rs) ──────┴→ AST (ast.rs)
+                 (both build declarations through decl.rs)
   → Compiler (compiler.rs) → Bytecode
   → VM (lib.rs) → Execution
 ```
@@ -162,7 +162,11 @@ CFML Source → Tag Preprocessor (tag_parser.rs) → CFScript
 ```
 crates/
 ├── cfml-common/     # CfmlValue, CfmlError, Position
-├── cfml-compiler/   # Lexer, Parser, AST, Tag Preprocessor
+├── cfml-source/     # Positions, lowering names, source scanners
+├── cfml-ast/        # The syntax tree
+├── cfml-script/     # CFScript front end: token, lexer, parser
+├── cfml-tags/       # Tag front end: tag templates and tag islands → AST
+├── cfml-compiler/   # Facade over the four above (+ AST-to-value conversion)
 ├── cfml-codegen/    # AST → BytecodeOp
 ├── cfml-vm/         # Stack-based VM
 ├── cfml-stdlib/     # 400+ built-in functions

@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-mod common;
+use crate::common;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

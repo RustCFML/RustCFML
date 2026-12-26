@@ -8,7 +8,7 @@
 //! and listed.
 
 use cfml_compiler::parser::Parser;
-use cfml_compiler::tag_parser;
+use cfml_compiler::tag_ast::program_from_source;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const SAMPLES: &[&str] = &[
@@ -51,7 +51,7 @@ const SAMPLES: &[&str] = &[
 
 fn run(src: &str) -> Result<(), String> {
     catch_unwind(AssertUnwindSafe(|| {
-        let _ = tag_parser::tags_to_script_checked(src);
+        let _ = program_from_source(src, "t.cfm");
         let _ = Parser::new(src.to_string()).parse();
     }))
     .map_err(|e| {
@@ -149,15 +149,16 @@ fn truncation_sweep_over_a_directory() {
 
 /// A cftransaction with no datasource takes the first cfquery's. Lowering the
 /// body changes its byte length for some characters (`İ` grows, `ẞ` shrinks),
-/// so the offset found in the lowered copy must not be applied to the original.
+/// so the offset found in the lowered copy must not be applied to the original:
+/// it used to land inside a character and panic.
 #[test]
 fn transaction_datasource_found_after_characters_that_change_length_when_lowered() {
     let many = "İ".repeat(60);
-    for lead in ["", many.as_str(), "ẞẞẞ ẞ", "é"] {
+    for lead in ["", many.as_str(), "ẞẞẞ ẞ", "ẞ", "é", "İ"] {
         let src = format!(
             "<cftransaction>{lead}<cfquery name=\"q\" datasource=\"thedsn\">select 1</cfquery></cftransaction>"
         );
-        let out = tag_parser::tags_to_script_checked(&src).expect("converts");
-        assert!(out.contains("\"thedsn\""), "lead {lead:?}: {out}");
+        let prog = program_from_source(&src, "t.cfm").expect("converts");
+        assert!(format!("{prog:?}").contains("thedsn"), "lead {lead:?}");
     }
 }

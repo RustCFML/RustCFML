@@ -19,13 +19,15 @@ use std::path::Path;
 
 /// (path under `crates/`, number of mutation / exec call sites).
 const BASELINE: &[(&str, usize)] = &[
+    ("cfml-vm/src/code_print.rs", 4), // all in one unit test: it writes and removes its own temp file
+    ("cfml-vm/src/coverage_provider.rs", 3), // the embedded component is written to the temp dir; refused in sandbox by `available()`
     ("cfml-vm/src/disk_cache.rs", 7),
     ("cfml-vm/src/ehcache_shim.rs", 7),
     ("cfml-vm/src/intercepts_output.rs", 1),
     ("cfml-vm/src/intercepts_upload.rs", 2), // -1: a saved upload's temp file is kept until the request ends (Lucee)
     ("cfml-vm/src/io_csv_shim.rs", 3),
     ("cfml-vm/src/java_shims.rs", 16),
-    ("cfml-vm/src/lib.rs", 2),
+    ("cfml-vm/src/lib.rs", 3), // +1: cfexecute kills a timed-out child's process group with `kill`; the call is past `host_exec_guard`
     ("cfml-vm/src/upload_temp.rs", 10),
     ("cfml-vm/src/web.rs", 12), // +2: the multi-file registry and empty-file-input unit tests clean up their temp paths
     ("cfml-vm/src/mcp/client.rs", 1),

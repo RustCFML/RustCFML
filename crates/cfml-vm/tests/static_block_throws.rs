@@ -10,23 +10,17 @@
 
 use cfml_codegen::{compiler::CfmlCompiler, BytecodeProgram};
 use cfml_common::dynamic::{CfmlValue, ValueMap};
-use cfml_compiler::{parser::Parser, tag_parser};
 use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
 use cfml_vm::{CfmlVirtualMachine, ServerState};
 
-fn compile_page(source: &str) -> BytecodeProgram {
-    let processed = if tag_parser::has_cfml_tags(source) {
-        tag_parser::tags_to_script(source)
-    } else {
-        source.to_string()
-    };
-    let ast = Parser::new(processed).parse().expect("parse");
+fn compile_page(source: &str, path: &str) -> BytecodeProgram {
+    let ast = cfml_compiler::tag_ast::program_from_source(source, path).expect("parse");
     CfmlCompiler::new().compile(ast)
 }
 
 /// One "request": a fresh VM sharing `ss`, exactly as the serve loop builds one.
 fn run_request(ss: &ServerState, page_path: &str, source: &str) -> String {
-    let mut vm = CfmlVirtualMachine::new(compile_page(source));
+    let mut vm = CfmlVirtualMachine::new(compile_page(source, page_path));
     vm.source_file = Some(std::sync::Arc::from(page_path));
     vm.base_template_path = Some(page_path.to_string());
     for (name, value) in get_builtins() {
