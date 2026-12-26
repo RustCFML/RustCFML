@@ -9953,6 +9953,18 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// Abandon the innermost `n` open output captures: discard each captured
+    /// buffer and restore the enclosing one. A `break`/`continue` jumping out of a `<cfsavecontent>` /
+    /// `<cfsilent>` / query or mail body never reaches its end call, so without
+    /// this the buffer stays open and swallows every later write. The body's
+    /// text is dropped and its `variable=` is never assigned, as in Lucee.
+    pub(crate) fn abandon_captures(&mut self, n: usize) {
+        for _ in 0..n {
+            let Some(outer) = self.saved_output_buffers.pop() else { break };
+            self.output_buffer = outer;
+        }
+    }
+
     /// Frame-exit backstop: drop any custom-tag pair this frame left open, and
     /// the body buffer that went with it. Only unwinds buffers pushed at or
     /// above `entry_buffers_depth`, so a legitimately nested capture belonging
@@ -18730,6 +18742,7 @@ impl CfmlVirtualMachine {
                     ops::effect::op_tag_loop_back(self, &mut stack, &mut ip, *body_start);
                 }
                 BytecodeOp::AbandonTagPairs(n) => { ops::effect::op_abandon_tag_pairs(self, *n); }
+                BytecodeOp::AbandonCapture(n) => { ops::effect::op_abandon_capture(self, *n); }
                 BytecodeOp::LineInfo(line, col) => { ops::locals::op_line_info(self, *line, *col); }
 
                 BytecodeOp::CallRustSuperCtor(arg_count) => { ops::locals::op_call_rust_super_ctor(self, &mut stack, &mut locals, *arg_count)?; }
@@ -50232,6 +50245,7 @@ fn stack_effect(op: &BytecodeOp) -> (usize, usize) {
         // Stands in for the trailing `Pop` of the end call it follows.
         BytecodeOp::TagLoopBack(_) => (0, 1),
         BytecodeOp::AbandonTagPairs(_) => (0, 0),
+        BytecodeOp::AbandonCapture(_) => (0, 0),
     }
 }
 
