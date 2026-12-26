@@ -80,10 +80,10 @@ Not copied from Lucee: a `<cfbreak>` out of a `<cftransaction>` leaves
 `CFTRANSACTION` listed for the rest of the request there, a leak. Here the
 `finally` that ends the block removes it.
 
-A `break` or `continue` out of a `<cflock>` or `<cfsavecontent>` body inside a
-loop leaves its entry until the enclosing function returns, as the capture
-buffer of a `<cfsavecontent>` already does; the entry carries no data and costs
-one vector slot.
+A `break` or `continue` out of a `<cflock>`, `<cftransaction>` or output-capture
+body (`<cfsavecontent>`, `<cfsilent>`, a query or mail body) closes it: a lock or
+transaction by its `finally`, a capture by the `AbandonCapture` op that codegen
+emits for the jump, which discards the buffer and the capture's entry here.
 
 ## Still open
 

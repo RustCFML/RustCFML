@@ -33,6 +33,7 @@ mod application_start_retry;
 mod application_stop;
 mod builtin_name_casing;
 mod builtin_tables;
+mod capture_unwind;
 mod cfconfig_context_mappings;
 mod cfcontent_binary_file;
 mod cfcookie_expires;

@@ -4868,7 +4868,7 @@ for a leading `identifier =` or `key:`; `[:]` and `[=]` are the empty ordered st
   Code that runs on Lucee never contains these, so only the error is missing.
 - A dotted key (`[a.b=1]`) is not recognised as a key and still parses as an assignment.
 
-## 128. Leaving an open output capture: `break`/`continue`/`return`/exception match Lucee; a page-level `cfexit` does not 🏗
+## 128. Leaving an open output capture: `break`/`continue`/`return`/exception match Lucee; `cfabort` too; a page-level `cfexit` does not 🏗
 
 An output capture (`<cfsavecontent>`, `<cfsilent>`, a query or mail body) is closed whichever way its body is left, and
 what the body wrote is dropped with its `variable=` left unassigned, all as Lucee 7.1.2.191 does (probed):
@@ -4877,6 +4877,8 @@ what the body wrote is dropped with its `variable=` left unassigned, all as Luce
   before the jump (`crates/cfml-codegen`, test `tests/tags/test_capture_break_continue.cfm`). A `finally` opened inside the
   capture runs first, its output going with the dropped body; one opened outside runs after.
 - `return`, and an exception caught outside the capture: the VM unwinds the buffers (frame exit, `restore_capture_state`).
+- `cfabort`: the page text is kept and every open capture is flushed into its enclosing buffer, innermost first, so
+  `before|<cfsavecontent>a<cfabort>…` prints `before|a`. A `<cfsilent>` body is dropped. (`crates/cfml-vm/tests/capture_unwind.rs`)
 - A `<cfexit method="exittemplate">` inside an `<cfinclude>`d page ends just that include, as in Lucee.
 
 Still different: a `<cfexit method="exittemplate">` at page level inside an open capture. Lucee prints what the capture had

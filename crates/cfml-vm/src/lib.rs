@@ -3388,6 +3388,10 @@ pub struct CfmlVirtualMachine {
     /// between their start and end ops — the ancestry must also include
     /// self-closing tags and cfmodule invocations while their template runs.
     base_tag_stack: Vec<BaseTagEntry>,
+    /// `saved_output_buffers` depths holding the throwaway buffer of an
+    /// `output="false"` function body: like a `<cfsilent>` body, its text is
+    /// never kept, `cfabort` included.
+    suppress_capture_depths: Vec<usize>,
     /// Number of data-carrying `base_tag_stack` entries (custom, `cfmodule` and
     /// extension tags; see [`Self::data_base_tag_count`]) at the moment the
     /// running cfthread seeded its own `attributes` scope (see `run_thread_body`).
@@ -6168,6 +6172,7 @@ impl CfmlVirtualMachine {
             app_local_mode_modern: false,
             custom_tag_stack: Vec::new(),
             base_tag_stack: Vec::new(),
+            suppress_capture_depths: Vec::new(),
             thread_attrs_tag_depth: 0,
             pending_exit: None,
             last_exit_method: None,
@@ -10068,6 +10073,28 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// `cfabort` inside an open output capture: fold every capture buffer into
+    /// the one that encloses it, innermost first, so the response is the page
+    /// text followed by what each capture had collected (Lucee prints
+    /// `before|o1|i1|` for a `before|` page with two nested captures). A
+    /// `<cfsilent>` body, and the output of an `output="false"` function, is
+    /// dropped, as in Lucee. Their `getBaseTagList()
+    /// entries go with them.
+    pub(crate) fn flush_open_captures_into_page(&mut self) {
+        while !self.saved_output_buffers.is_empty() {
+            let depth = self.saved_output_buffers.len();
+            let outer = self.saved_output_buffers.pop().unwrap_or_default();
+            // A `<cfsilent>` body is the one capture whose text is never kept.
+            let silent = self.base_tag_stack.iter().any(|e| e.capture_depth == depth && e.name == "CFSILENT")
+                || self.suppress_capture_depths.contains(&depth);
+            let inner = std::mem::replace(&mut self.output_buffer, outer);
+            if !silent {
+                self.output_buffer.push_str(&inner);
+            }
+        }
+        self.base_tag_stack.retain(|e| e.capture_depth == 0);
+    }
+
     /// Frame-exit backstop: drop any custom-tag pair this frame left open, and
     /// the body buffer that went with it. Only unwinds buffers pushed at or
     /// above `entry_buffers_depth`, so a legitimately nested capture belonging
@@ -10480,6 +10507,7 @@ impl CfmlVirtualMachine {
         if suppress_body_output {
             self.saved_output_buffers
                 .push(std::mem::take(&mut self.output_buffer));
+            self.suppress_capture_depths.push(self.saved_output_buffers.len());
         }
 
         // Function enter/exit hook (Phase 3 — OTel spans). Fired from the call
@@ -10525,6 +10553,9 @@ impl CfmlVirtualMachine {
         self.local_watch = local_watch_before;
         self.try_stack.truncate(try_depth_before);
         self.query_scope.truncate(query_scope_before);
+        if suppress_body_output {
+            self.suppress_capture_depths.retain(|d| *d <= saved_buffers_before);
+        }
         // Reclaim output-capture buffers orphaned by an early `return` out of a
         // `cfsilent`/`cfsavecontent` block inside this function (e.g. Preside's
         // `<cfsilent><cfreturn …></cfsilent>` helpers — booleanUtils `isTrue`,
@@ -23948,6 +23979,15 @@ impl CfmlVirtualMachine {
                         if !m.is_empty() {
                             return Err(CfmlError::runtime(m));
                         }
+                    }
+                    // Lucee keeps the page text and flushes what every open
+                    // `<cfsavecontent>`/`<cfsilent>` body wrote so far, outermost
+                    // first. The unwind that follows only hands the innermost
+                    // buffer to the response, so the text before the capture
+                    // would be lost. (A `cfthread` body has its own capture and
+                    // is left alone.)
+                    if self.in_thread_body == 0 {
+                        self.flush_open_captures_into_page();
                     }
                     return Err(CfmlError::new(
                         "__cfabort".to_string(),
