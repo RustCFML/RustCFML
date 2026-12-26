@@ -906,6 +906,17 @@ lands in is finished, as on Lucee (`endrow="2"` over groups at rows 1-3 and 4-6
 visits rows 1-3). `tests/tags/test_loop_group.cfm` and
 `test_loop_group_mixed.cfm` pin all of this against Lucee.
 
+The script form `loop query=q group="dept" { … }` (and `cfloop( query=q,
+group="dept" ) { … }`) is the same control break, with `groupCaseSensitive`,
+`startrow`, `endrow` and `maxrows` (an ungrouped script `loop query=` honours
+the window too). Its detail block is a bare `loop { }` (or `loop group="team" { }`
+for the next level) anywhere in the group's body, however deep inside an `if`,
+`try` or another loop; statements before and after it run once per group. A bare
+or group-only `loop` with no grouped loop to walk runs its body **once**, as on
+Lucee (it used to be an infinite loop, so a bare `loop { loop { } }` inside a
+grouped loop hung). `tests/tags/test_loop_group_script.cfm` pins this against
+Lucee 7.1.2.
+
 **Bare names (GH #544).** Inside any query loop a bare column, `currentRow`,
 `recordCount` or `columnList` reads the looping query's current row, as on
 Lucee 7.1. The engine keeps Lucee's query stack for the request: a bare name is
@@ -940,6 +951,14 @@ Known edges:
 | Multiple sibling detail blocks | Only the **first** nested block of the grouped tag's own kind at a given group level is the detail loop; later siblings render once. |
 | Grouped `<cfoutput>` and `<cfloop>` in each other | Lucee walks a group with the nested tag of the **same kind** as the grouped tag. A `<cfloop>` with no loop form (bare, or with only `group=`) inside a grouped `<cfoutput>` runs its body **once**; a `<cfoutput group=>` without `query=` inside a grouped `<cfloop>` is plain output. RustCFML does the same (this was an error, `has no recognised loop form` or the misleading `No matching end tag found`, before). The results look odd (`<cfoutput query group>` containing `<cfloop group="team">` shows only the first team) but are Lucee's. |
 | Bare `<cfloop>` | Runs its body once (Lucee). One Lucee quirk is **not** copied: a bare `<cfloop>` inside an ungrouped `<cfloop query>` iterates the query rows from the current row on there. Here it runs once. |
+| Script `loop` group: detail block inside the detail block | Lucee resolves the group when the inner loop runs, so a bare `loop { }` (or `loop group="team" { }`) inside the detail walks the group again from the CURRENT row to the group's end. Here it runs **once**: the script form knows its group while the body is parsed, and a block nested in the detail has none of its own to walk. A function or closure body inside a grouped loop is the same (once). |
+| Script `loop` group: `continue` in the group body | `continue` in the group body (outside the detail loop) ends the whole loop on Lucee, after the groups before it. Here it moves to the next group. In the detail loop `continue` and `break` behave as on Lucee. |
+| Script `loop` group with `index=` / `item=` | Lucee refuses the combination at compile time (`Invalid combination of Attributes`). Here `group` is ignored and the query is walked row by row (as before). |
+| Script `loop` group: several detail loops | Every bare loop in the group body walks the group (Lucee), unlike the tag form, where only the first nested block does. |
+| Script `loop` group: `groupCaseSensitive` | Must be a literal (`true`, `"yes"`, `1`, …): a value computed at run time is a parse error. |
+| Script `loop` group: `maxrows` below 0 | `maxrows=-1` means "no limit" here (as on the tag form); Lucee runs no group. `startrow=0` is clamped to 1 here, Lucee throws. |
+| Script `loop query= startrow=` with `index=` / `item=` | The row window is not applied when the loop binds a row variable (it walks the whole query). |
+| `<cfloop group=>` holding a `<cfscript>` | A bare or group-only script `loop` in a `<cfscript>` directly in the group's body is the detail block (as on Lucee). The reverse (a tag island inside a script group loop) is not handled. |
 | `group="dept,team"` | A list is not two columns. Both engines throw (RustCFML: `Column [dept,team] not found`). Nest one group per column instead. |
 | Query of queries table names | Lucee resolves an UNSCOPED table name in a query of queries through the same lookup, so inside a loop whose query has a column of that name it finds the column's string and the query of queries throws. RustCFML resolves the table name as before and finds the query. Left as is: matching it would only turn working code into an error. A scoped name (`variables.t`) behaves the same on both engines. |
 

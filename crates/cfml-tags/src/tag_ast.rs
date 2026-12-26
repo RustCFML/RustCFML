@@ -141,6 +141,10 @@ struct Template {
     /// tag, by the offset of its open tag, with where its closer ends: the walk of
     /// the grouped body puts them where that tag stands (see `group_level`).
     detail_slots: std::cell::RefCell<std::collections::HashMap<usize, (Vec<Statement>, usize)>>,
+    /// The grouped tags the body being built stands in, innermost last, as the
+    /// script parser reads them (see `Parser::with_group_ctx`): a `<cfscript>` in
+    /// the body holds the bare `loop { }` that walks the group.
+    group_ctx: std::cell::RefCell<Vec<Option<(String, String)>>>,
 }
 
 /// Why `nodes` stopped.
@@ -166,6 +170,7 @@ impl Template {
             properties: Default::default(),
             static_body: Default::default(),
             detail_slots: Default::default(),
+            group_ctx: Default::default(),
         }
     }
 
@@ -183,7 +188,7 @@ impl Template {
     }
 
     fn parse_script(&self, script: String) -> Result<Vec<Statement>, Fallback> {
-        let program = Parser::new(script).parse_unresolved().map_err(|e| parse_failure(&e))?;
+        let program = Parser::new(script).with_group_ctx(self.group_ctx.borrow().clone()).parse_unresolved().map_err(|e| parse_failure(&e))?;
         Ok(program
             .statements
             .into_iter()

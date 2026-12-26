@@ -3,8 +3,10 @@
 use cfml_ast::ast::*;
 use cfml_ast::decl::*;
 use crate::lexer::{Lexer, TokenWithLoc};
+use cfml_ast::tag_build as build;
 use crate::token::Token;
 use cfml_source::position::{Position, SourceLocation};
+use std::convert::TryFrom;
 
 pub struct Parser {
     tokens: Vec<TokenWithLoc>,
@@ -26,6 +28,19 @@ pub struct Parser {
     /// How many function/closure bodies enclose the current position. A class
     /// may not be declared inside one (BoxLang's rule for template classes).
     fn_body_depth: usize,
+    /// The grouped query loops (`loop query=q group="g" { … }`) the loop being
+    /// parsed stands in, innermost last. `Some` is a level a bare or group-only
+    /// `loop` inside it walks; `None` is a block that has no group to walk
+    /// (the detail block itself). A function body starts with none.
+    group_ctx: Vec<Option<GroupLevel>>,
+}
+
+/// One level of a grouped script `loop`: the query temporary and the suffix of
+/// the control break's temporaries (see `tag_build::ControlBreak`).
+#[derive(Clone)]
+struct GroupLevel {
+    q: String,
+    sfx: String,
 }
 
 /// Maximum expression nesting depth. Deeply nested untrusted source would
@@ -150,7 +165,16 @@ impl Parser {
             expr_depth: 0,
             stmt_depth: 0,
             fn_body_depth: 0,
+            group_ctx: Vec::new(),
         }
+    }
+
+    /// Start with the grouped loops of an enclosing template tag already open
+    /// (`(query, suffix)` per level, `None` for a block with no group to walk), so a
+    /// bare `loop { }` in a `<cfscript>` inside `<cfloop group=>` walks the group.
+    pub fn with_group_ctx(mut self, ctx: Vec<Option<(String, String)>>) -> Self {
+        self.group_ctx = ctx.into_iter().map(|l| l.map(|(q, sfx)| GroupLevel { q, sfx })).collect();
+        self
     }
 
     /// Parse `source` as one expression (the condition of an `<cfif>`, say).
@@ -2947,7 +2971,79 @@ impl Parser {
             }
         }
 
-        let body = self.parse_block()?;
+        // Grouped query loops. `loop query=q group="g" { … }` breaks the rows of q on
+        // `g`; the bare `loop { }` (or `loop group="h" { }`, one break deeper) inside
+        // it is the detail block that walks the group. Lucee finds that block when
+        // it runs, through the nearest enclosing grouped loop, so an `if`, a `for`
+        // or a loop of another kind between the two does not hide it; here the
+        // enclosing loop is known while the body is parsed, so the block is lowered
+        // as it is met. A bare loop with no group to walk runs once (Lucee 7.1.2).
+        let has = |name: &str| attrs.iter().any(|(k, _)| k == name);
+        let attr = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let grouped_root = has("query") && has("group") && !has("index") && !has("item");
+        let group_only = !has("query") && attrs.iter().all(|(k, _)| k == "group" || k == "groupcasesensitive");
+        let uniq_at_start = self.current;
+        let case_sensitive = match attr("groupcasesensitive") {
+            None => false,
+            Some(e) => match &e {
+                Expression::Literal(Literal { value: LiteralValue::Bool(b), .. }) => *b,
+                Expression::Literal(Literal { value: LiteralValue::Int(n), .. }) => *n != 0,
+                Expression::Literal(Literal { value: LiteralValue::String(s), .. }) => {
+                    !matches!(s.trim().to_lowercase().as_str(), "false" | "no" | "0")
+                }
+                _ => {
+                    return Err(ParseError {
+                        message: "loop groupCaseSensitive must be a literal (true or false)".to_string(),
+                        line: loc.start.line as usize,
+                        column: loc.start.column as usize,
+                    })
+                }
+            },
+        };
+        let compare = if case_sensitive { "compare" } else { "compareNoCase" };
+        let parent = if group_only { self.group_ctx.last().cloned().flatten() } else { None };
+        let level_sfx = format!("{uniq_at_start}_0");
+        let sub_sfx = format!("{uniq_at_start}_1");
+        let qnames = build::QueryNames::new("cfloopq", uniq_at_start);
+        if grouped_root {
+            self.group_ctx.push(Some(GroupLevel { q: qnames.q.clone(), sfx: level_sfx.clone() }));
+        } else if group_only && parent.is_some() {
+            if has("group") {
+                self.group_ctx.push(Some(GroupLevel { q: parent.as_ref().unwrap().q.clone(), sfx: sub_sfx.clone() }));
+            } else {
+                // The detail block: a loop inside it has no further group to walk.
+                self.group_ctx.push(None);
+            }
+        }
+        let body = self.parse_block();
+        if grouped_root || (group_only && parent.is_some()) {
+            self.group_ctx.pop();
+        }
+        let body = body?;
+
+        if group_only {
+            return Ok(match parent {
+                // One level deeper: a control break of the parent's group rows.
+                Some(parent) if has("group") => {
+                    let rows = format!("__cfg_sub_{}", parent.sfx);
+                    let brk = build::ControlBreak {
+                        rows: &rows,
+                        q: &parent.q,
+                        column: attr("group").expect("checked above"),
+                        compare,
+                        sfx: &sub_sfx,
+                    };
+                    self.once_block(brk.build(body, vec![], vec![], loc), loc)
+                }
+                // The detail block: every row of the parent's group.
+                Some(parent) => {
+                    let mut walk = build::rows_of_group(&parent.q, &parent.sfx, body, loc);
+                    CfmlNode::Statement(walk.pop().expect("one statement"))
+                }
+                // No grouped loop to walk: the body runs once.
+                None => self.once_block(body, loc),
+            });
+        }
 
         // --- attribute helpers ----------------------------------------------
         let get = |name: &str| -> Option<Expression> {
@@ -3252,6 +3348,52 @@ impl Parser {
                 }
                 _ => query,
             };
+            if grouped_root {
+                // The tag's walk (`tag_ast::loops::grouped_loop`): the row window, the
+                // row numbers in it, then the control break over them. Grouping applies
+                // after the window, and `endrow` / `maxrows` finish the group they end in.
+                let opt = |name: &str, default: Expression| attr(name).unwrap_or(default);
+                let window = build::row_window(
+                    &qnames,
+                    query,
+                    opt("startrow", build::int(1, loc)),
+                    Some(opt("endrow", build::minus_one(loc))),
+                    opt("maxrows", build::minus_one(loc)),
+                    loc,
+                );
+                let group = attr("group").expect("a grouped loop has its group");
+                let rows = format!("__cfloopq_rows_{}", uniq_at_start);
+                let mut prelude = window;
+                if has("endrow") || has("maxrows") {
+                    prelude.extend(build::finish_group(&qnames, &qnames.q, group.clone(), compare, loc));
+                }
+                prelude.extend(build::collect_rows(
+                    &rows,
+                    &qnames.i,
+                    build::ident(&qnames.sr, loc),
+                    build::ident(&qnames.er, loc),
+                    vec![],
+                    loc,
+                ));
+                let brk = build::ControlBreak { rows: &rows, q: &qnames.q, column: group, compare, sfx: &level_sfx };
+                let level = brk.build(body, vec![], vec![], loc);
+                let stmts = build::grouped_query(prelude, &qnames.cur, &qnames.q, &qnames.depth, level, loc);
+                return Ok(self.once_block(stmts, loc));
+            }
+            // A row window (`startrow`, `endrow`, `maxrows`) on the cursor loop is the
+            // tag's own walk (`<cfloop query= startrow=>`): the window, then each row in it.
+            if (has("startrow") || has("endrow") || has("maxrows")) && index.is_none() && item.is_none() {
+                let opt = |name: &str, default: Expression| attr(name).unwrap_or(default);
+                let window = build::row_window(
+                    &qnames,
+                    query,
+                    opt("startrow", build::int(1, loc)),
+                    Some(opt("endrow", build::minus_one(loc))),
+                    opt("maxrows", build::minus_one(loc)),
+                    loc,
+                );
+                return Ok(self.once_block(build::query_loop(&qnames, window, body, loc), loc));
+            }
             if let Some(binding) = index.clone().or(item.clone()) {
                 let name = var_name(&binding).unwrap_or_else(|| "row".to_string());
                 return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
@@ -3397,6 +3539,21 @@ impl Parser {
     fn reparse_expr_string(src: &str) -> Option<Expression> {
         let mut sub = Parser::new(src.to_string());
         sub.parse_expression().ok()
+    }
+
+    /// `body` run exactly once, as a one-pass `for` (so `break` and `continue`
+    /// leave it as they leave a loop). The `for` is scaffolding: the statements
+    /// inside it are the construct's own.
+    fn once_block(&self, body: Vec<Statement>, loc: SourceLocation) -> CfmlNode {
+        let g = loc.generated();
+        let once = format!("__cfloop_once_{}", self.current);
+        CfmlNode::Statement(build::counted(
+            build::var(&once, build::int(0, loc), g),
+            build::bin(build::ident(&once, loc), BinaryOpType::Less, build::int(1, loc), loc),
+            build::bump(&once, loc),
+            body,
+            g,
+        ))
     }
 
     /// Emit a synthesized loop that needs preamble statements (e.g. hoisting an
@@ -6378,7 +6535,10 @@ impl Parser {
     /// body counts towards `fn_body_depth`, which forbids class declarations.
     fn parse_fn_body_block(&mut self) -> Result<Vec<Statement>, ParseError> {
         self.fn_body_depth += 1;
+        // A group is walked by the loops of its own body, not by a function's.
+        let outer_groups = std::mem::take(&mut self.group_ctx);
         let result = self.parse_block();
+        self.group_ctx = outer_groups;
         self.fn_body_depth -= 1;
         result
     }

@@ -109,7 +109,7 @@ pub fn assign(target: Expression, value: Expression, loc: SourceLocation) -> Sta
 }
 
 /// `name = name + 1` as an expression.
-fn bump(name: &str, loc: SourceLocation) -> Expression {
+pub fn bump(name: &str, loc: SourceLocation) -> Expression {
     assign_expr(ident(name, loc), bin(ident(name, loc), BinaryOpType::Add, int(1, loc), loc), loc)
 }
 
@@ -126,7 +126,7 @@ fn guard(condition: Expression, then: Vec<Statement>, loc: SourceLocation) -> St
     }))
 }
 
-fn counted(init: Statement, condition: Expression, increment: Expression, body: Vec<Statement>, loc: SourceLocation) -> Statement {
+pub fn counted(init: Statement, condition: Expression, increment: Expression, body: Vec<Statement>, loc: SourceLocation) -> Statement {
     Statement::For(Box::new(For { init: Some(Box::new(init)), condition: Some(condition), increment: Some(Box::new(increment)), body, location: loc }))
 }
 
@@ -448,18 +448,24 @@ impl ControlBreak<'_> {
 
     /// The innermost detail block: every row of the current group, the cursor on each.
     pub fn rows_of_group(&self, body: Vec<Statement>, loc: SourceLocation) -> Vec<Statement> {
-        let ri = format!("__cfg_ri_{}", self.sfx);
-        let sub = self.sub();
-        let mut inner = vec![call_statement("__querySetRow", vec![ident(self.q, loc), at(ident(&sub, loc), ident(&ri, loc), loc)], loc)];
-        inner.extend(body);
-        inner.push(Statement::Expression(ExpressionStatement { expr: bump(&ri, loc), location: loc }));
-        vec![
-            var(&ri, int(1, loc), loc),
-            Statement::While(While {
-                condition: bin(ident(&ri, loc), BinaryOpType::LessEqual, call("arrayLen", vec![ident(&sub, loc)], loc), loc),
-                body: inner,
-                location: loc,
-            }),
-        ]
+        rows_of_group(self.q, self.sfx, body, loc)
     }
+}
+
+/// The detail block of the control break level `sfx` over the query in `q`: every
+/// row of the group it is in, the cursor on each. A counted `for`, so a `continue`
+/// in the body still moves on to the next row.
+pub fn rows_of_group(q: &str, sfx: &str, body: Vec<Statement>, loc: SourceLocation) -> Vec<Statement> {
+    let ri = format!("__cfg_ri_{sfx}");
+    let sub = format!("__cfg_sub_{sfx}");
+    let g = loc.generated();
+    let mut inner = vec![call_statement("__querySetRow", vec![ident(q, loc), at(ident(&sub, loc), ident(&ri, loc), loc)], g)];
+    inner.extend(body);
+    vec![counted(
+        var(&ri, int(1, loc), g),
+        bin(ident(&ri, loc), BinaryOpType::LessEqual, call("arrayLen", vec![ident(&sub, loc)], loc), loc),
+        bump(&ri, loc),
+        inner,
+        loc,
+    )]
 }
