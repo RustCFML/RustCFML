@@ -1820,7 +1820,7 @@ pub unsafe fn adopt(
     }
     // The script forms of a tag need its name at parse time, and compiled code
     // depends on it (the disk cache key folds the set in).
-    cfml_compiler::ext_tags::register(tags.iter().map(|t| t.name));
+    cfml_compiler::ext_tags::register(&name_str, tags.iter().map(|t| t.name));
     // A parent must be one of this module's own tags: a child recorded on
     // another extension's tag would couple the two in ways neither declared.
     for t in &tags {

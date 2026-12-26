@@ -81,6 +81,7 @@ pub struct FunctionSpec {
     pub is_static: bool,
     pub params: Vec<ParamSpec>,
     pub metadata: Vec<(String, String)>,
+    pub source_attributes: Vec<SourceAttribute>,
     pub body: Vec<Statement>,
     pub location: SourceLocation,
 }
@@ -94,6 +95,7 @@ impl FunctionSpec {
             is_static: false,
             params: Vec::new(),
             metadata: Vec::new(),
+            source_attributes: Vec::new(),
             body: Vec::new(),
             location,
         }
@@ -126,6 +128,7 @@ impl FunctionSpec {
             body: self.body,
             location: self.location,
             metadata: self.metadata,
+            source_attributes: self.source_attributes,
         }
     }
 }
@@ -163,12 +166,13 @@ pub struct PropertySpec {
     pub default: Option<Expression>,
     pub required: bool,
     pub attributes: Vec<(String, String)>,
+    pub source_attributes: Vec<SourceAttribute>,
     pub location: SourceLocation,
 }
 
 impl PropertySpec {
     pub fn new(location: SourceLocation) -> Self {
-        PropertySpec { name: String::new(), prop_type: None, default: None, required: false, attributes: Vec::new(), location }
+        PropertySpec { name: String::new(), prop_type: None, default: None, required: false, attributes: Vec::new(), source_attributes: Vec::new(), location }
     }
 
     /// `key=value`. `name` and `type` have fields; `required="false"` is KEPT as
@@ -199,6 +203,7 @@ impl PropertySpec {
             default: self.default,
             required: self.required,
             attributes: self.attributes,
+            source_attributes: self.source_attributes,
             location: self.location,
         }
     }
@@ -211,6 +216,7 @@ pub struct ComponentSpec {
     pub extends: Option<String>,
     pub implements: Vec<String>,
     pub metadata: Vec<(String, String)>,
+    pub source_attributes: Vec<SourceAttribute>,
     pub properties: Vec<Property>,
     pub functions: Vec<Function>,
     pub body: Vec<Statement>,
@@ -229,6 +235,7 @@ impl ComponentSpec {
             extends: None,
             implements: Vec::new(),
             metadata: Vec::new(),
+            source_attributes: Vec::new(),
             properties: Vec::new(),
             functions: Vec::new(),
             body: Vec::new(),
@@ -277,6 +284,7 @@ impl ComponentSpec {
             static_body: self.static_body,
             location: self.location,
             metadata: self.metadata,
+            source_attributes: self.source_attributes,
             accessors,
             leading_bare_name: self.leading_bare_name,
             is_template_class: false,

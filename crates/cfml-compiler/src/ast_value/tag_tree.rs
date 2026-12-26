@@ -6,7 +6,7 @@
 //! source. Expression-valued tags (`cfset`, `cfif`, `cfelseif`, `cfreturn`) carry
 //! their expression as the one attribute (`noname` / `condition`).
 //!
-//! What it does not reproduce (known-issues §124): Lucee types some attribute
+//! What it does not reproduce (known-issues §134): Lucee types some attribute
 //! values by the tag's definition (`from="1"` is a `NumberLiteral` there; here a
 //! `StringLiteral`), attribute nodes carry no `start` / `end`, and a tag that
 //! takes a body but is written without one (`<cfparam>`) has no `body` here.
@@ -158,12 +158,12 @@ impl<'a> TagTree<'a> {
                 let text: String = chars[*i + 1..end].iter().collect();
                 let arg = self.expression(&text, *i + 1)?;
                 let mut cast = ValueMap::default();
-                self.put_range(&mut cast, *i, end + 1);
+                self.put_range(&mut cast, *i + 1, end); // Lucee: the text between the hashes
                 cast.insert("type".to_string(), s("CastExpression"));
                 cast.insert("typeAnnotation".to_string(), s("string"));
                 cast.insert("argument".to_string(), arg);
                 let mut st = ValueMap::default();
-                self.put_range(&mut st, *i, end + 1);
+                self.put_range(&mut st, *i + 1, end);
                 st.insert("type".to_string(), s("ExpressionStatement"));
                 st.insert("expression".to_string(), CfmlValue::strukt(cast));
                 nodes.push(CfmlValue::strukt(st));
@@ -288,7 +288,13 @@ impl<'a> TagTree<'a> {
         self.put_range(&mut m, start, end);
         m.insert("type".to_string(), s("CFMLTag"));
         if builtin {
+            // Every `cf` tag reads as built in, as on Lucee (whose own `cfpdf` is
+            // an extension tag too). RustCFML adds which loaded extension
+            // provides this one, the answer the front-end resolves it by.
             m.insert("isBuiltIn".to_string(), CfmlValue::Bool(true));
+            if let Some(module) = crate::ext_tags::provider(&name) {
+                m.insert("extension".to_string(), s(&module));
+            }
         }
         m.insert("name".to_string(), s(&name));
         m.insert("nameSpace".to_string(), s("cf"));
@@ -337,19 +343,15 @@ impl<'a> TagTree<'a> {
     fn script_body(&self, from: usize, to: usize) -> Result<Vec<CfmlValue>, String> {
         let pad: String = self.chars[..from].iter().map(|&c| if c == '\n' { '\n' } else { ' ' }).collect();
         let body: String = self.chars[from..to].iter().collect();
-        let program = crate::parser::Parser::new(format!("{pad}{body}")).parse().map_err(|e| e.message)?;
+        let (program, tags) = crate::script_tag::collect(|| crate::parser::Parser::new(format!("{pad}{body}")).parse().map_err(|e| e.message));
+        let program = program?;
+        self.av.add_script_tags(tags);
         Ok(program
             .statements
             .iter()
             .map(|n| match n {
-                // Lucee lists a `<cfscript>` body's expression statements as the
-                // bare expression (no `ExpressionStatement` around it).
-                CfmlNode::Statement(st) => match self.av.stmt(st) {
-                    CfmlValue::Struct(m) if m.get("type").map(|t| t.as_string()) == Some("ExpressionStatement".to_string()) => {
-                        m.get("expression").unwrap_or_else(|| CfmlValue::Struct(m.clone()))
-                    }
-                    other => other,
-                },
+                // A script expression statement is already the bare expression (`AstValue::stmt`).
+                CfmlNode::Statement(st) => self.av.stmt(st),
                 CfmlNode::Expression(e) => self.av.expr(e),
             })
             .collect())

@@ -674,6 +674,9 @@ fn i6_no_ancestor_is_left_behind_by_a_throw_or_a_missing_tag() {
     assert!(r.contains("can't find base tag with name [cfdocument]"), "{r}");
 }
 
+/// GAP-10, decided: `isBuiltIn` stays `true` for every `cf` tag, as on Lucee (its
+/// own `cfpdf` is an extension tag and reads `true` there); a tag a loaded
+/// extension provides additionally names that extension in `extension`.
 #[test]
 fn i8_built_in_and_extension_tags_share_one_ancestry() {
     // Lucee puts every runtime tag object on one stack: an extension tag inside
@@ -728,6 +731,26 @@ fn i11_break_and_continue_out_of_a_lock_or_transaction_leave_nothing_listed() {
     for src in cases {
         assert_eq!(out(&format!("{src}<cfoutput>[#getBaseTagList()#]</cfoutput>")), "[]", "{src}");
     }
+}
+
+#[test]
+fn i2_ast_from_string_tag_mode_names_the_extension_that_provides_the_tag() {
+    let r = out(r##"<cfscript>a = astFromString('<cfpdf action="merge"></cfpdf>', "tag"); writeOutput(serializeJson(a));</cfscript>"##);
+    assert!(r.contains("\"isBuiltIn\":true"), "{r}");
+    assert!(r.contains("\"extension\":\"tagpoc\""), "{r}");
+}
+
+#[test]
+fn i7_a_tag_no_extension_provides_names_no_extension() {
+    let r = out(r##"<cfscript>a = astFromString('<cfset x=1><cfoutput>1</cfoutput><cf_custom a="1">', "tag"); writeOutput(serializeJson(a));</cfscript>"##);
+    assert!(!r.contains("\"extension\""), "{r}");
+    assert!(r.contains("\"isBuiltIn\":true"), "{r}");
+}
+
+#[test]
+fn i3_the_ast_names_a_tag_the_engine_does_not_list() {
+    let r = out(r##"<cfscript>a = astFromString('<cfgauge value="1">', "tag"); writeOutput(serializeJson(a));</cfscript>"##);
+    assert!(r.to_lowercase().contains("gauge"), "{r}");
 }
 
 // ===========================================================================

@@ -20,4 +20,5 @@
 
 pub mod lexer;
 pub mod parser;
+pub mod script_tag;
 pub mod token;

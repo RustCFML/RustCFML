@@ -88,6 +88,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 | [127](#127) | Abstract/`final` functions and interface signatures are enforced at instantiation, with a few differences from Lucee | 🏗 edges |
 | [122](#122) | A page-level closure called on a later request has lost the page's `variables` | 🏗 open |
 | [123](#123) | A closure kept in a function local loses its captures when an inner closure calls it | ✅ resolved (v0.752.1) |
+| [134](#134) | `astFromString` / `astFromPath`: Lucee's contract, not yet its tag nodes or field names | 🏗 open |
 | [125](#125) | `nullSupport` — real null values when on; the default is unchanged | 🏗 open |
 | [118](#118) | Markdown: safe by default (unlike BoxLang), reference links resolved | 🏗 by design |
 
@@ -4924,26 +4925,95 @@ attributes that become metadata, now follow the tag's source order for every att
 attributes in `HashMap` order, so two runs could differ). A `<cffunction>` / `<cfargument>` attribute whose value held
 `##` or a `#expr#` reaches the metadata as written for a function (`hint="a ## b"` stays `a ## b`) and with `##` read as
 one `#` for a component, interface, property or argument annotation, as the generated script's string literal made it.
-## 134. `astFromString` / `astFromPath`: Lucee's contract, not its node shapes 🏗
+## 134. `astFromString` / `astFromPath`: Lucee's contract, not yet its tag nodes or field names 🏗
 
 Both functions exist and follow Lucee 7.1's contract: a `Program` struct with `type`, `sourceType`
 (`"tag"` or `"script"`), a `body` array, `start` / `end` of `{ line, column, offset }` (line 1-based,
-column 0-based, offset in UTF-16 units), and a string `type` on every node. `astFromString`'s `mode`
-defaults to `"tag"` and an unknown mode is an error, as in Lucee.
+column 0-based, offset in **code points**, see below), and a string `type` on every node. `astFromString`'s `mode`
+defaults to `"tag"` and an unknown mode is an error, as in Lucee. Identifier names are upper-cased and
+`dotNotationUpperCase` is `true`, as Lucee reports them.
 
-What differs, because Lucee's tree comes from its own compiler front-end:
+What still differs:
 
-- **Tag mode is statement-shaped.** Lucee returns `CFMLTag` nodes (`name`, `attributes`, `body`). RustCFML
-  builds an `IfStatement` / `TryStatement` / loop tree from the tags, so `<cfif>` is an `IfStatement`.
-  Tags it cannot express as statements are lowered to calls; the generated statements have no
-  `start` / `end`.
-- **Names keep their case.** Lucee upper-cases identifiers (`dotNotationUpperCase: true`); here the flag is
-  `false` and `Identifier.name` is as written.
-- **Field names and operator names** other than the shared contract are RustCFML's (`PLUS`, `LTE`, `GT`
-  match Lucee; the rest are best-effort). Positions mark where a node's source begins: an `IfStatement`
-  starts at `if` (Lucee: at the condition), an `else if` arm at its `else`.
+- **Tag mode returns `CFMLTag` nodes**, from a parse-only pass over the tag stream (not from the lowering that
+  compiles the template): `name`, `nameSpace`, `fullname`, ordered `attributes` and a `body` block holding the
+  nested tags and text, with positions. Shapes were probed on Lucee 7.1.2.191 and are asserted on both engines.
+  What differs: Lucee types some attribute values by the tag's definition (`from="1"` is a `NumberLiteral`
+  there, a `StringLiteral` here); attribute nodes carry no `start` / `end`; a tag that takes a body but is
+  written without one (`<cfparam>`) has an empty `body` in Lucee and none here; `cfif` / `cfelseif` conditions
+  are not wrapped in a boolean `CastExpression` the way Lucee wraps a bare identifier; a mixed
+  `"text #expr# text"` attribute value is one `StringLiteral` (Lucee builds a concatenation); the engine's
+  statement tree for a template (what `parse_template` builds for compilation) is not exposed.
+- **Field names** beyond the shared contract are RustCFML's. The node types and fields probed on Lucee
+  7.1.2.191 (`IfStatement.test/consequent/alternate`, `CallExpression.callee/arguments`,
+  `AssignmentExpression.left/right/operator`, `TryStatement.handlers/finalizer`, ...) follow Lucee; the rest
+  (`CastExpression` wrappers around conditions and operands, `isBuiltIn`, parameter and function-declaration
+  extras) are best-effort.
+- **Operators and literals follow Lucee** (verified on 7.1.2.191, asserted on both engines in
+  `tests/stdlib/test_ast_functions.cfm`): `&&`/`and`, `||`/`or`, `xor`, `eqv`, `imp` and `?:` are
+  `BinaryExpression` (operators `AND` `OR` `XOR` `EQV` `IMP` `ELVIS`; there is no `LogicalExpression` or
+  `ElvisExpression`); operators are spelled `MULTIPLY` `DIVIDE` `MODULUS` `EXPONENT` `STRICT_EQ` `STRICT_NEQ`
+  `CONTAINS` `NOT_CONTAINS`, unary minus is `NEGATE`. `NumberLiteral` has `raw` and `value`; `StringLiteral` has
+  `value`, `raw` and `quoteChar`; `BooleanLiteral` / `NullLiteral` have no `raw`. Lucee's `raw` is NOT the source
+  slice: a number's is the source with `e` lower-cased and a leading `0` supplied (`.5` is `0.5`, `1E3` is `1e3`;
+  `007`, `1.50`, `1e+3` unchanged), a string's is always double-quoted with `"` doubled (`'s'` is `"s"`; the
+  original quote is in `quoteChar`). RustCFML reproduces that. Still different: Lucee wraps operands of `&&`,
+  `!`, `?:` tests and `if`/`while` conditions in a boolean `CastExpression`, and `-a` / `+a` operands in a
+  number cast (not done here); folds `!true` to a literal (here a `UnaryExpression`); a minus written directly against a number (`-3600`, `a - -3`) is ONE `NumberLiteral` over `-3600` here too (`value` negative, `raw` `"-3600"`; `- 3600`, `-(3600)` and `-x` stay a `UnaryExpression`, the value layer only: bytecode and coverage are unchanged); spells compound assignment in expression position `PLUS_ASSIGN` / `MINUS_ASSIGN` / ... (here it is lowered to
+  `ASSIGN` of a `BinaryExpression`), and optional chaining `optional: true` (here `nullSafe`). `0x1F` does not parse in Lucee 7.1.2.191, so its `raw` is unknown.
+- **Start positions:** an `IfStatement` starts at `if` (Lucee: at the condition); an `else if` arm at its
+  `else`.
+- **Offsets and columns are code points**, not UTF-16 units. Strings count UTF-16 units since §124 (`len()` / `mid()`
+  like Lucee), so after a character past U+FFFF (an emoji: one code point, two units) an AST offset is smaller than
+  `mid()`'s index, and smaller than Lucee's own offset, which is in UTF-16 units: a documented difference, exposed as
+  `capabilities().offsetUnit == "codepoint"` by the coverage provider. `mid(src, start.offset + 1, ...)` is the
+  node's text only for sources without such characters; otherwise convert the offset to a unit index first. A leading BOM is not counted (the coverage CRC-32 is of the raw bytes, BOM included).
+- **Extents are the construct's own** (`crates/cfml-ast/src/ast.rs` has the rules; the test
+  `crates/cfml-compiler/tests/ast_extents.rs` walks every node of the repository's templates and components):
+  `end` is exclusive; whether a statement includes its trailing `;` is per kind, as Lucee 7.1.2.191's
+  `astFromString` has it (probed kind by kind, `Parser::statement_span`): an expression statement (a call, an
+  assignment, `x++`, `var x = 1;`) ends BEFORE the `;`, and is its expression, BARE in the body (no `ExpressionStatement`
+  around a script statement, as Lucee lists it: Lucee wraps only output text and `#..#`, which a template tree here wraps
+  too). The statement's extent is the expression's, except for a parenthesised statement (`(foo());`), whose wider
+  extent is kept on the node as `statementStart` / `statementEnd`;
+  `return`, `break`, `continue`, `throw`, `include`, `import`, `var x;` (no initialiser), `param`, `abort`,
+  `exit`, a script-form tag (`location url="x";`, a bare `CallExpression` whose extent includes the `;`) and a property keep the `;`; a block ends at its `}` and a
+  `;` after it is not part of it. Still different from Lucee: its `end` runs on over whitespace and comments
+  that precede the `;` (`x = 1 /* c */ ;` ends at the `;`; here at `1`) and, when there is NO `;`, over the
+  rest of the line (`x = 1` + newline ends after the newline; here at `1`); its `do { } while (x);` has no
+  `start` and ends before the `)`, here it spans `do` through the `;`; `cfhttp(url="x");` (the call spelling of
+  a tag) is a CFMLTag that keeps the `;`, here a plain call that does not; `#...#` delimiters and grouping
+  parentheses are not part of the expression inside them; a binary, ternary, call, member or postfix node
+  starts where its leftmost operand starts; a `Program` covers the whole source. Where it still falls short:
+  an `else if` arm spans through the end of its chain (it is the `alternate` of the arm before it); a unary
+  plus (`+x`) is a `UnaryExpression` at the `+` with operator `UNARY_PLUS` (Lucee 7.1 / 8.0 position it too; its operator
+  spelling is not probed: `PLUS` here is the binary operator), compiled to its operand alone; the method name of `a.b()` has no
+  extent of its own; a node a script-form tag
+  (`transaction {}`, `mail … {}`, `query … {}`, `http`, `zip`, `invoke`, `storedproc`, `loop`) lowers to (`param`, `lock`,
+  `savecontent`, `setting`, `thread`, `abort`, `exit`, `location`, `header`, `content` and the other call-shaped tag
+  statements are `CFMLTag` nodes with positioned `Attribute` children, as Lucee reports them), and the expressions the tag front-end parses from a tag's
+  attributes (`<cfloop to="#n#">` in a template with ```` ``` ```` islands, a tag in a `<cfscript>` island), carry
+  the extent of the whole statement or opening tag they stand for, and a node the engine invented has
+  `generated: true` (`if`, `try`) or no `start`/`end` at all.
+- **Position quirks (`capabilities().astQuirks`, contract v2 3.7 / 4.4 last note, "Lucee's AST quirks"):** of the
+  thirteen contract words three are true of this tree and emitted: `ast-node-without-position` (a `BlockStatement`, a
+  callee `MemberExpression` and its method name, a `catch` parameter, a tag `Attribute` and the value of a bare
+  declaration attribute have no `start` / `end`), `ast-else-if-spans-chain` (the nested `IfStatement` of an `else if`
+  starts at its `else`) and `ast-lowered-tag-shares-extent` (for the script-form tags still lowered, listed in
+  coverage.md "Script-form tags as `CFMLTag`"). The other ten describe Lucee's tree and do not apply
+  (`ast-unary-plus-without-node` is false since a unary plus is a node). Per-word evidence is in
+  [coverage.md](coverage.md#ast-quirks-capabilitiesastquirks).
 - `astFromPath` reads the file like `include` does and picks the mode like the compiler (`.cfm`, or any
   file containing CFML tags, is a template). Lucee requires the path to map to a mapping.
+- `astFromPath` is a file read: `security.disallowedFunctions` containing `fileRead` refuses it too, and
+  `--sandbox` serves it from the virtual filesystem like `fileRead`.
+- **`<cfimport>` is refused** (`<cfimport> is not supported when parsing to an AST`). Lucee resolves the
+  taglib against its own mappings at parse time and fails on any other path (probed on 7.1.2.191: a missing
+  directory, an existing directory with no tags and a `.jar` all fail the same way); RustCFML's preprocessor
+  reads the host directory, which a parse must not do. A template that imports a taglib the way Lucee
+  accepts it cannot be parsed here.
+- Sources over 8 MiB are refused; tag nesting past 64 is refused (as the preprocessor does).
 
 Cross-engine tests assert the shared contract only; the rest is `isRustCFML()`-guarded in
 `tests/stdlib/test_ast_functions.cfm`.
+

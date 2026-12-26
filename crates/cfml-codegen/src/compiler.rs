@@ -6521,6 +6521,9 @@ impl CfmlCompiler {
                             instructions.push(BytecodeOp::Add);
                         }
                     }
+                    // `+x` is the identity: the operand and nothing else (as before the
+                    // parser kept the node), so the bytecode is that of `x`.
+                    UnaryOpType::Plus => self.compile_expression(&unary.operand, instructions),
                     _ => {
                         self.compile_expression(&unary.operand, instructions);
                         let op = match unary.operator {

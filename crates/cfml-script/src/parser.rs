@@ -6,7 +6,19 @@ use crate::lexer::{Lexer, TokenWithLoc};
 use cfml_ast::tag_build as build;
 use crate::token::Token;
 use cfml_source::position::{Position, SourceLocation};
+use crate::script_tag::{self, Lowering, ScriptTag};
 use std::convert::TryFrom;
+
+/// A script-form tag noted by the statement that lowered it, before the statement's
+/// extent is known.
+struct PendingTag {
+    name: String,
+    /// Offset of the statement's first token (guards against a stale note).
+    stmt_offset: u32,
+    extent_start: Position,
+    attributes: Vec<SourceAttribute>,
+    lowering: Lowering,
+}
 
 pub struct Parser {
     tokens: Vec<TokenWithLoc>,
@@ -27,6 +39,11 @@ pub struct Parser {
     stmt_depth: usize,
     /// Where the statement being parsed starts (its first token).
     stmt_start: SourceLocation,
+    /// Index of the token the statement being parsed starts at.
+    stmt_start_tok: usize,
+    /// A script-form tag the statement being parsed lowered, as written (see
+    /// `crate::script_tag`); recorded by `parse_statement` once the extent is known.
+    pending_tag: Option<PendingTag>,
     /// Set by the statement being parsed when it is an expression statement
     /// (a call, an assignment, `x++`, `var x = 1;`), whose extent ends BEFORE its
     /// trailing `;` as Lucee's does. See [`Parser::statement_span`].
@@ -171,6 +188,8 @@ impl Parser {
             expr_depth: 0,
             stmt_depth: 0,
             stmt_start: SourceLocation::default(),
+            stmt_start_tok: 0,
+            pending_tag: None,
             stmt_ends_before_semicolon: false,
             fn_body_depth: 0,
             group_ctx: Vec::new(),
@@ -364,7 +383,7 @@ impl Parser {
 
     /// [`Self::span_from`] for a whole statement. Whether the extent includes the
     /// trailing `;` is a per-kind rule, matching Lucee 7.1's AST (probed with
-    /// `astFromString`, see known-issues section 124):
+    /// `astFromString`, see known-issues section 134):
     ///
     /// * an EXPRESSION statement (`save( a );`, `x = 1;`, `x += 2;`, `x++;`, `var x = 1;`)
     ///   ends BEFORE the `;`, so it has the extent of the expression it holds;
@@ -489,10 +508,12 @@ impl Parser {
         let start = self.current_location();
         let depth = self.stmt_depth;
         let outer_start = std::mem::replace(&mut self.stmt_start, start);
+        let outer_tok = std::mem::replace(&mut self.stmt_start_tok, self.current);
         let outer_flag = std::mem::replace(&mut self.stmt_ends_before_semicolon, false);
         let mut result = self.parse_statement_body();
         let before_semicolon = std::mem::replace(&mut self.stmt_ends_before_semicolon, outer_flag);
         self.stmt_start = outer_start;
+        self.stmt_start_tok = outer_tok;
         self.stmt_depth -= 1;
         // The statement's extent: from its first token through its last (and its
         // `;`). The parse stamped the nodes it made from the statement's own
@@ -510,8 +531,99 @@ impl Parser {
             if !st.location().is_uncounted() {
                 st.set_location(span);
             }
+            if let Some(tag) = self.pending_tag.take() {
+                if tag.stmt_offset == start.start.offset {
+                    script_tag::record(ScriptTag {
+                        name: tag.name,
+                        statement: (span.start.offset, span.end.offset),
+                        extent: SourceLocation::new(tag.extent_start, span.end),
+                        attributes: tag.attributes,
+                        lowering: tag.lowering,
+                    });
+                }
+            }
         }
+        self.pending_tag = None;
         result
+    }
+
+    /// The tag keyword the statement being parsed starts with, lower-case, without `cf`.
+    fn stmt_keyword(&self) -> String {
+        match self.tokens.get(self.stmt_start_tok).map(|t| &t.token) {
+            Some(Token::Identifier(s)) => {
+                let l = s.to_lowercase();
+                l.strip_prefix("cf").map(str::to_string).unwrap_or(l)
+            }
+            Some(Token::Param) => "param".to_string(),
+            Some(Token::Lock) => "lock".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// Notes that the statement being parsed is the script-form tag `name`, written with
+    /// `attrs` (a no-op unless the value layer is recording). The tag's extent starts at the
+    /// first attribute when `from_attrs` (and there is one), else at the statement's keyword.
+    /// `attrs` are in source order, starting at token `first_tok`.
+    fn note_tag(&mut self, name: &str, lowering: Lowering, first_tok: usize, attrs: &[(String, Expression)], from_attrs: bool) {
+        if !script_tag::recording() {
+            return;
+        }
+        let attributes = self.source_attrs_from(first_tok, attrs);
+        let extent_start = match attributes.first() {
+            Some(a) if from_attrs && !a.location.is_synthetic() => a.location.start,
+            _ => self.stmt_start.start,
+        };
+        self.pending_tag = Some(PendingTag { name: name.to_string(), stmt_offset: self.stmt_start.start.offset, extent_start, attributes, lowering });
+    }
+
+    /// [`Self::note_tag`] with the attributes and the extent's start given by the caller
+    /// (`abort;` is its `;`, `param x = 1;` has its own attribute shape).
+    fn note_tag_at(&mut self, name: &str, lowering: Lowering, extent_start: Position, attributes: Vec<SourceAttribute>) {
+        if !script_tag::recording() {
+            return;
+        }
+        self.pending_tag = Some(PendingTag { name: name.to_string(), stmt_offset: self.stmt_start.start.offset, extent_start, attributes, lowering });
+    }
+
+    /// The `key = value` attributes parsed from token `first_tok` on, as written: each
+    /// from its key through its value (and the parentheses around it). `attrs` are in
+    /// source order; commas and the opening `(` of a call form between them are skipped.
+    fn source_attrs_from(&self, first_tok: usize, attrs: &[(String, Expression)]) -> Vec<SourceAttribute> {
+        let mut out = Vec::with_capacity(attrs.len());
+        let mut i = first_tok;
+        let n = self.tokens.len();
+        for (name, value) in attrs {
+            while i < n && matches!(self.tokens[i].token, Token::Comma | Token::LParen) {
+                i += 1;
+            }
+            let vloc = value.location();
+            if i >= n || vloc.is_synthetic() {
+                out.push(SourceAttribute { name: name.to_lowercase(), location: SourceLocation::SYNTHETIC, value: Some(value.clone()) });
+                continue;
+            }
+            let key_start = self.tokens[i].location.start;
+            // `(`s between the key and the value open parentheses the value's extent leaves out.
+            let mut opens = 0;
+            let mut j = i;
+            while j < n && self.tokens[j].location.start.offset < vloc.start.offset {
+                if matches!(self.tokens[j].token, Token::LParen) {
+                    opens += 1;
+                }
+                j += 1;
+            }
+            while j < n && self.tokens[j].location.start.offset < vloc.end.offset {
+                j += 1;
+            }
+            let mut end = if j > i { self.tokens[j - 1].location.end } else { vloc.end };
+            while opens > 0 && j < n && matches!(self.tokens[j].token, Token::RParen) {
+                end = self.tokens[j].location.end;
+                j += 1;
+                opens -= 1;
+            }
+            out.push(SourceAttribute { name: name.to_lowercase(), location: SourceLocation::new(key_start, end), value: Some(value.clone()) });
+            i = j;
+        }
+        out
     }
 
     /// The end a statement's location carries while the statement is parsed. No
@@ -603,6 +715,7 @@ impl Parser {
 
                 self.consume(&Token::RParen)?;
                 self.match_token(&Token::Semicolon);
+                self.stmt_ends_before_semicolon = true; // Lucee: the call ends at `)`
 
                 return Ok(self.build_throw_call(arguments, stmt_loc));
             }
@@ -646,6 +759,7 @@ impl Parser {
             let arguments = self.parse_throw_call_arguments(stmt_loc)?;
             self.consume(&Token::RParen)?;
             self.match_token(&Token::Semicolon);
+            self.stmt_ends_before_semicolon = true; // Lucee: the call ends at `)`
             return Ok(self.build_throw_call(arguments, stmt_loc));
         }
 
@@ -1359,13 +1473,14 @@ impl Parser {
                     self.advance(); // (
                     match self.parse_tag_call_attrs() {
                         Ok(attrs) if self.match_token(&Token::RParen) => {
-                            let attrs = attrs.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+                            let attrs: Vec<(String, Expression)> = attrs.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
                             let body = if self.check(&Token::LBrace) {
                                 Some(self.parse_block()?)
                             } else {
                                 self.match_token(&Token::Semicolon);
                                 None
                             };
+                            self.note_tag(&bare, Lowering::Extension { has_body: body.is_some() }, self.stmt_start_tok + 1, &attrs, true);
                             return Ok(Self::ext_tag_statement(&bare, attrs, body, stmt_loc));
                         }
                         _ => self.current = saved,
@@ -1533,9 +1648,14 @@ impl Parser {
                             self.match_token(&Token::Semicolon);
                             None
                         };
+                        self.note_tag(&bare, Lowering::Extension { has_body: body.is_some() }, self.stmt_start_tok + 1, &attrs, false);
                         return Ok(Self::ext_tag_statement(&bare, attrs, body, stmt_loc));
                     }
                     self.match_token(&Token::Semicolon);
+                    if script_tag::recording() {
+                        let tag = self.stmt_keyword();
+                        self.note_tag(&tag, Lowering::Bodyless, self.stmt_start_tok + 1, &attrs, false);
+                    }
 
                     let (func_name, arguments) = match strategy {
                         TagStmt::Extension(_) => unreachable!("handled above"),
@@ -1676,6 +1796,7 @@ impl Parser {
                 "run" => {
                     // Parse body block
                     let body = self.parse_block()?;
+                    self.note_tag("thread", Lowering::ThreadRun, self.stmt_start_tok + 1, &attrs, thread_paren_form);
                     // → __cfthread_run(name, function() { body } [, {custom attrs}])
                     let closure = Expression::Closure(Box::new(Closure {
                         params: vec![],
@@ -1736,6 +1857,7 @@ impl Parser {
                 }
                 "join" => {
                     self.match_token(&Token::Semicolon);
+                    self.note_tag("thread", Lowering::Bodyless, self.stmt_start_tok + 1, &attrs, thread_paren_form);
                     let timeout = attrs.iter()
                         .find(|(k, _)| k == "timeout")
                         .map(|(_, v)| v.clone())
@@ -1758,6 +1880,7 @@ impl Parser {
                 }
                 "terminate" => {
                     self.match_token(&Token::Semicolon);
+                    self.note_tag("thread", Lowering::Bodyless, self.stmt_start_tok + 1, &attrs, thread_paren_form);
                     let call = Expression::FunctionCall(Box::new(FunctionCall {
                         name: Box::new(Expression::Identifier(Identifier {
                             name: "__cfthread_terminate".to_string(),
@@ -1788,12 +1911,16 @@ impl Parser {
             // (`Statement::Var`), never an unscoped name that lands in a shared
             // component's `variables` (GH #493 audit).
             let mut explicit_target = false;
+            let mut written: Vec<(String, Expression)> = Vec::new();
             while !self.check(&Token::LBrace) && !self.is_at_end() {
                 if self.is_identifier_like() && matches!(self.peek(1), Token::Equal) {
                     let attr_name = self.extract_identifier()?;
                     self.advance(); // consume =
                     let attr_value = self.parse_expression()?;
                     self.skip_attr_comma();
+                    if script_tag::recording() {
+                        written.push((attr_name.clone(), attr_value.clone()));
+                    }
                     if attr_name.to_lowercase() == "variable" {
                         explicit_target = true;
                         // The variable= target may be unqualified ("cap"), scope-
@@ -1817,6 +1944,7 @@ impl Parser {
             }
             // Parse body block
             let body = self.parse_block()?;
+            self.note_tag("savecontent", Lowering::Savecontent, self.stmt_start_tok + 1, &written, false);
             // Convert to: __cfsavecontent_start(); body; varname = __cfsavecontent_end();
             let mut stmts = Vec::new();
             stmts.push(Statement::Expression(ExpressionStatement {
@@ -1977,6 +2105,11 @@ impl Parser {
                     // generic statement paths see exactly what they saw before.
                     if self.current != saved && self.check(&Token::LBrace) {
                         let body = self.parse_block()?;
+                        match canonical {
+                            "cflock" => self.note_tag("lock", Lowering::Lock, self.stmt_start_tok + 1, &attrs, paren_form),
+                            "cfsavecontent" => self.note_tag("savecontent", Lowering::Savecontent, self.stmt_start_tok + 1, &attrs, paren_form),
+                            _ => {}
+                        }
                         return Ok(self.lower_script_body_tag(canonical, attrs, body, stmt_loc));
                     }
                     self.current = saved;
@@ -2438,7 +2571,10 @@ impl Parser {
             )
         {
             self.advance(); // consume 'abort'
-            self.match_token(&Token::Semicolon);
+            let semi = self.match_token(&Token::Semicolon);
+            // Lucee's extent for `abort;` is the `;` alone (no attributes to start at).
+            let at = if semi { self.previous().location.start } else { self.stmt_start.start };
+            self.note_tag_at("abort", Lowering::Bodyless, at, Vec::new());
             // Build a function call expression to __cfabort()
             let abort_call = Expression::FunctionCall(Box::new(FunctionCall {
                 name: Box::new(Expression::Identifier(Identifier {
@@ -2464,7 +2600,9 @@ impl Parser {
             && matches!(self.peek(1), Token::Semicolon | Token::RBrace | Token::Eof)
         {
             self.advance(); // consume 'exit'
-            self.match_token(&Token::Semicolon);
+            let semi = self.match_token(&Token::Semicolon);
+            let at = if semi { self.previous().location.start } else { self.stmt_start.start };
+            self.note_tag_at("exit", Lowering::Bodyless, at, Vec::new());
             let exit_call = Expression::FunctionCall(Box::new(FunctionCall {
                 name: Box::new(Expression::Identifier(Identifier {
                     name: "__cfexit".to_string(),
@@ -4085,12 +4223,16 @@ impl Parser {
             let mut min_expr: Option<Expression> = None;
             let mut max_expr: Option<Expression> = None;
             let mut pattern_expr: Option<Expression> = None;
+            let mut written: Vec<(String, Expression)> = Vec::new();
             while (self.is_identifier_like() || matches!(self.peek(0), Token::Identifier(_)))
                 && matches!(self.peek(1), Token::Equal) {
                 let attr_name = self.extract_identifier()?.to_lowercase();
                 self.advance(); // consume =
                 let attr_value = self.parse_expression()?;
                 self.skip_attr_comma();
+                if script_tag::recording() {
+                    written.push((attr_name.clone(), attr_value.clone()));
+                }
                 match attr_name.as_str() {
                     "name" => name_expr = Some(attr_value),
                     "default" => default_expr = Some(attr_value),
@@ -4120,6 +4262,7 @@ impl Parser {
                 self.consume(&Token::RParen)?;
             }
             self.match_token(&Token::Semicolon);
+            self.note_tag("param", Lowering::Bodyless, self.stmt_start_tok + 1, &written, true);
 
             let name_val = name_expr.unwrap_or(Expression::Literal(Literal {
                 value: LiteralValue::String(String::new()),
@@ -4193,9 +4336,11 @@ impl Parser {
         // this is why the old `peek(1) != Equal|Semicolon` heuristic wrongly
         // consumed `arguments` as a type and then choked on the `.`.
         let mut type_name: Option<String> = None;
+        let type_tok = self.current;
         if self.is_identifier_like_at(0) && self.is_identifier_like_at(1) {
             type_name = Some(self.extract_identifier()?); // the declared type
         }
+        let var_tok = self.current;
 
         // Parse the (possibly dotted) lvalue path into a string, e.g.
         // "arguments.target.$wbDelegateMap". Segments after a dot use
@@ -4214,6 +4359,27 @@ impl Parser {
                 location: loc,
             })
         };
+        if script_tag::recording() {
+            // `param type x = 1;` as attributes: `type` (the word) and `x` (through its default).
+            let written_default = self.tokens[var_tok..self.current].iter().any(|t| matches!(t.token, Token::Equal));
+            let end = self.previous().location.end;
+            let mut attributes = Vec::new();
+            if let Some(ty) = &type_name {
+                let tl = self.tokens[type_tok].location;
+                attributes.push(SourceAttribute {
+                    name: "type".to_string(),
+                    location: tl,
+                    value: Some(Expression::Literal(Literal { value: LiteralValue::String(ty.clone()), location: tl })),
+                });
+            }
+            attributes.push(SourceAttribute {
+                name: var_name.clone(),
+                location: SourceLocation::new(self.tokens[var_tok].location.start, end),
+                value: if written_default { Some(default_value.clone()) } else { None },
+            });
+            let at = attributes[0].location.start;
+            self.note_tag_at("param", Lowering::Bodyless, at, attributes);
+        }
         self.match_token(&Token::Semicolon);
 
         let base = self.lower_param_default(&var_name, default_value, loc);
@@ -5604,6 +5770,7 @@ impl Parser {
 
         // Parse the block body
         let body = self.parse_block()?;
+        self.note_tag("lock", Lowering::Lock, self.stmt_start_tok + 1, &attrs, false);
 
         // Build struct literal for __cflock_start argument
         let struct_pairs: Vec<(Expression, Expression)> = attrs.iter().map(|(k, v)| {
@@ -5859,6 +6026,7 @@ impl Parser {
         // Parse function metadata attributes (e.g., httpmethod="GET" restpath="/users",
         // output="false", hint="..."). Accepts both identifiers and keyword tokens as keys.
         let mut metadata = Vec::new();
+        let mut source_attributes = Vec::new();
         loop {
             let head_is_keyish = matches!(self.peek(0), Token::Identifier(_))
                 || self.token_as_string(&self.peek(0).clone()).is_some();
@@ -5877,6 +6045,7 @@ impl Parser {
             if !is_attr_key && !is_bare_bool {
                 break;
             }
+            let key_start = self.current_location();
             let key = if let Token::Identifier(ref s) = self.peek(0) {
                 let s = s.clone();
                 self.advance();
@@ -5888,16 +6057,18 @@ impl Parser {
                 break;
             };
             if is_bare_bool {
+                source_attributes.push(self.source_attribute(&key, key_start, None));
                 metadata.push((key, "true".to_string()));
                 continue;
             }
             self.consume(&Token::Equal)?;
             // Attribute values may be quoted OR unquoted (e.g. `output=true`),
             // matching component/interface headers.
-            let val = match self.parse_decl_attr_value() {
+            let (val, lit) = match self.parse_decl_attr_literal() {
                 Some(v) => v,
                 None => break,
             };
+            source_attributes.push(self.source_attribute(&key, key_start, Some(lit)));
             metadata.push((key, val));
         }
 
@@ -5916,6 +6087,7 @@ impl Parser {
             body,
             location: loc,
             metadata,
+            source_attributes,
         })
     }
 
@@ -6034,19 +6206,26 @@ impl Parser {
             && self.peek(0).to_string() == "name"
             && matches!(self.peek(1), Token::Equal)
         {
+            let key_start = self.current_location();
             self.advance(); // consume "name"
             self.consume(&Token::Equal)?;
             if let Token::String(val) = self.peek(0).clone() {
+                let value_start = self.current_location();
                 self.advance();
                 spec.name = val.clone();
+                let lit = self.string_literal_since(value_start, &val);
+                spec.source_attributes.push(self.source_attribute("name", key_start, Some(lit)));
             }
         }
 
+        let extends_start = self.current_location();
         if self.match_token(&Token::Extends) {
             // Handle `extends Animal`, `extends="Animal"`, and the unquoted
             // dotted form `extends=testbox.system.BaseSpec` (TestBox specs use
             // this; Lucee/ACF/BoxLang accept an unquoted dotted path here).
-            if self.match_token(&Token::Equal) {
+            let has_eq = self.match_token(&Token::Equal);
+            let value_start = self.current_location();
+            if has_eq {
                 if let Token::String(val) = self.peek(0).clone() {
                     self.advance();
                     spec.extends = Some(val);
@@ -6056,11 +6235,19 @@ impl Parser {
             } else {
                 spec.extends = self.extract_dotted_identifier().ok();
             }
+            if let Some(v) = spec.extends.clone() {
+                let lit = self.string_literal_since(value_start, &v);
+                spec.source_attributes.push(self.source_attribute("extends", extends_start, Some(lit)));
+            }
         }
 
+        let implements_start = self.current_location();
         if self.match_token(&Token::Implements) {
             // Handle both `implements IFoo` and `implements="IFoo"` syntax
-            if self.match_token(&Token::Equal) {
+            let has_eq = self.match_token(&Token::Equal);
+            let value_start = self.current_location();
+            let before = spec.implements.len();
+            if has_eq {
                 if let Token::String(val) = self.peek(0).clone() {
                     self.advance();
                     // May be comma-separated: "IFoo,IBar"
@@ -6087,6 +6274,11 @@ impl Parser {
                         break;
                     }
                 }
+            }
+            if spec.implements.len() > before {
+                let text = spec.implements[before..].join(",");
+                let lit = self.string_literal_since(value_start, &text);
+                spec.source_attributes.push(self.source_attribute("implements", implements_start, Some(lit)));
             }
         }
 
@@ -6129,6 +6321,7 @@ impl Parser {
             if !is_simple && !is_namespaced && !is_bare_bool {
                 break;
             }
+            let key_start = self.current_location();
             if is_bare_bool {
                 let at_header_start = self.current == header_start;
                 let key = match self.peek(0).clone() {
@@ -6148,6 +6341,8 @@ impl Parser {
                         }
                     }
                 };
+                let sa = self.source_attribute(&key, key_start, None);
+                spec.source_attributes.push(sa);
                 spec.metadata.push((key, "true".to_string()));
                 continue;
             }
@@ -6189,10 +6384,12 @@ impl Parser {
             }
             self.consume(&Token::Equal)?;
             // The value may be quoted OR unquoted (e.g. `output=false`).
-            let val = match self.parse_decl_attr_value() {
+            let (val, lit) = match self.parse_decl_attr_literal() {
                 Some(v) => v,
                 None => break,
             };
+            let sa = self.source_attribute(&key, key_start, Some(lit));
+            spec.source_attributes.push(sa);
             spec.attribute(key, val);
         }
 
@@ -6275,6 +6472,11 @@ impl Parser {
                     func_spec.metadata.push(("modifier".to_string(), m.to_string()));
                 }
                 func_spec.location = self.span_from(member_loc);
+                // A function declared without a body (`abstract function f();`) owns its `;`:
+                // it is not a statement of the pseudo-constructor.
+                if !matches!(self.previous().token, Token::RBrace) {
+                    self.match_token(&Token::Semicolon);
+                }
                 let mut func = func_spec.build();
                 self.apply_doc_to_function(member_start, &mut func);
                 spec.functions.push(func);
@@ -6513,7 +6715,7 @@ impl Parser {
 
         self.match_token(&Token::Semicolon);
 
-        Ok(PropertySpec { name, prop_type, default, required, attributes: Vec::new(), location: loc }.build())
+        Ok(PropertySpec { name, prop_type, default, required, attributes: Vec::new(), source_attributes: Vec::new(), location: loc }.build())
     }
 
     /// Parse key-value property syntax: property name="x" type="string" inject="Service" default="val";
@@ -6537,6 +6739,7 @@ impl Parser {
                 break;
             };
 
+            let key_start = self.current_location();
             if next_is_eq {
                 self.advance(); // consume key
                 self.advance(); // consume =
@@ -6544,6 +6747,7 @@ impl Parser {
                 // For "default", parse as an expression (number, string, boolean, …).
                 if key.eq_ignore_ascii_case("default") {
                     let expr = self.parse_expression()?;
+                    spec.source_attributes.push(self.source_attribute(&key, key_start, Some(expr.clone())));
                     spec.default = Some(expr);
                 } else {
                     // name, type, inject="X", delegateSuffix="disk", … — string value.
@@ -6551,33 +6755,36 @@ impl Parser {
                     // (e.g. `required=false`, `maxlength=100`, `ondelete=cascade`); these
                     // must NOT terminate the attribute list, or every later attribute
                     // (e.g. a trailing `feature="…"`) is silently dropped.
-                    let val = match self.peek(0).clone() {
+                    let value_start = self.current_location();
+                    let (val, value) = match self.peek(0).clone() {
                         Token::String(v) => {
                             self.advance();
-                            v
+                            (v.clone(), LiteralValue::String(v))
                         }
                         Token::Integer(i) => {
                             self.advance();
-                            i.to_string()
+                            (i.to_string(), LiteralValue::Int(i))
                         }
                         Token::Double(d) => {
                             self.advance();
-                            d.to_string()
+                            (d.to_string(), LiteralValue::Double(d))
                         }
                         Token::True => {
                             self.advance();
-                            "true".to_string()
+                            ("true".to_string(), LiteralValue::Bool(true))
                         }
                         Token::False => {
                             self.advance();
-                            "false".to_string()
+                            ("false".to_string(), LiteralValue::Bool(false))
                         }
                         Token::Identifier(s) => {
                             self.advance();
-                            s
+                            (s.clone(), LiteralValue::String(s))
                         }
                         _ => break,
                     };
+                    let lit = Expression::Literal(Literal { value, location: self.span_from(value_start) });
+                    spec.source_attributes.push(self.source_attribute(&key, key_start, Some(lit)));
 
                     spec.attribute(&key, val);
                 }
@@ -6586,6 +6793,7 @@ impl Parser {
                 // Lucee records these with an empty-string value; parsing MUST continue
                 // past them so following annotations aren't dropped.
                 self.advance(); // consume key
+                spec.source_attributes.push(self.source_attribute(&key, key_start, None));
                 spec.flag(&key);
             }
         }
@@ -7160,30 +7368,53 @@ impl Parser {
     /// Lucee/Adobe CF/BoxLang. Returns the value rendered as a string, or None if
     /// the next token cannot begin a value.
     fn parse_decl_attr_value(&mut self) -> Option<String> {
-        match self.peek(0).clone() {
+        self.parse_decl_attr_literal().map(|(text, _)| text)
+    }
+
+    /// [`Self::parse_decl_attr_value`] that also returns the value as the literal it was
+    /// written as, with its own extent (`SourceAttribute::value`): a quoted string, a
+    /// boolean, a number, and an unquoted (dotted) word as a string literal.
+    fn parse_decl_attr_literal(&mut self) -> Option<(String, Expression)> {
+        let start = self.current_location();
+        let (text, value) = match self.peek(0).clone() {
             Token::String(s) => {
                 self.advance();
-                Some(s)
+                (s.clone(), LiteralValue::String(s))
             }
             Token::True => {
                 self.advance();
-                Some("true".to_string())
+                ("true".to_string(), LiteralValue::Bool(true))
             }
             Token::False => {
                 self.advance();
-                Some("false".to_string())
+                ("false".to_string(), LiteralValue::Bool(false))
             }
             Token::Integer(n) => {
                 self.advance();
-                Some(n.to_string())
+                (n.to_string(), LiteralValue::Int(n))
             }
             Token::Double(d) => {
                 self.advance();
-                Some(d.to_string())
+                (d.to_string(), LiteralValue::Double(d))
             }
-            Token::Identifier(_) => self.extract_dotted_identifier().ok(),
-            _ => None,
-        }
+            Token::Identifier(_) => {
+                let w = self.extract_dotted_identifier().ok()?;
+                (w.clone(), LiteralValue::String(w))
+            }
+            _ => return None,
+        };
+        let location = self.span_from(start);
+        Some((text, Expression::Literal(Literal { value, location })))
+    }
+
+    /// A header attribute as written: from `key_start` through the last token consumed.
+    fn source_attribute(&self, name: &str, key_start: SourceLocation, value: Option<Expression>) -> SourceAttribute {
+        SourceAttribute { name: name.to_string(), location: self.span_from(key_start), value }
+    }
+
+    /// A string literal over the tokens consumed since `start`.
+    fn string_literal_since(&self, start: SourceLocation, text: &str) -> Expression {
+        Expression::Literal(Literal { value: LiteralValue::String(text.to_string()), location: self.span_from(start) })
     }
 
     /// Convert a keyword token to its string representation for use as metadata keys.
@@ -7899,14 +8130,19 @@ impl Parser {
             })));
         }
 
-        // Unary plus (`+1`, `+x`, `3 + +1`) is a numeric-identity prefix in CFML —
-        // parse and return the operand unchanged. Lucee/ACF accept it; we previously
-        // only handled unary `-`, so a leading `+` failed with "Expected RParen".
+        // Unary plus (`+1`, `+x`, `3 + +1`) is a numeric-identity prefix in CFML (Lucee/ACF
+        // accept it). It is a node (`UnaryOpType::Plus`, positioned at the `+`) that
+        // compiles to its operand alone, so the value is unchanged and the tree keeps the `+`.
         if self.match_token(&Token::Plus) {
             self.enter_expr_depth()?;
             let inner = self.parse_unary();
             self.expr_depth -= 1;
-            return inner;
+            let operand = Box::new(inner?);
+            return Ok(Expression::UnaryOp(Box::new(UnaryOp {
+                operator: UnaryOpType::Plus,
+                operand,
+                location: self.span_from(start),
+            })));
         }
 
         // Prefix ++ / --

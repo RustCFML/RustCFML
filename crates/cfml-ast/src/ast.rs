@@ -44,6 +44,22 @@ pub struct Program {
     pub location: SourceLocation,
 }
 
+/// An attribute of a component header, a `property` or a function header, as written
+/// (`accessors=true`, `hint="x"`, `singleton`): kept next to the `metadata` /
+/// `attributes` string pairs, which stay what the compiler reads, so the value layer
+/// (`astFromString`) can report each one with its source location. Not read by codegen.
+#[derive(Debug, Clone)]
+pub struct SourceAttribute {
+    pub name: String,
+    /// From the first character of the name through the end of the value
+    /// (`accessors=true`); the name alone for a bare attribute.
+    pub location: SourceLocation,
+    /// The value as the literal it was written as, with its own tight extent
+    /// (`true`, `"x"`, `1`; an unquoted word such as `cascade` is a string literal).
+    /// `None` for a bare attribute (`singleton`, `inject`), which has no value text.
+    pub value: Option<Expression>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Component {
     pub name: String,
@@ -57,6 +73,8 @@ pub struct Component {
     pub static_body: Vec<Statement>,
     pub location: SourceLocation,
     pub metadata: Vec<(String, String)>,
+    /// The header attributes with their locations (see [`SourceAttribute`]).
+    pub source_attributes: Vec<SourceAttribute>,
     pub accessors: bool,
     /// The bare word straight after `component`/`class` when nothing else
     /// claimed it as a name (`component Dog {`). In a CFC file that word is a
@@ -92,6 +110,8 @@ pub struct Property {
     pub default: Option<Expression>,
     pub required: bool,
     pub attributes: Vec<(String, String)>,
+    /// The attributes as written, with their locations (see [`SourceAttribute`]).
+    pub source_attributes: Vec<SourceAttribute>,
     pub location: SourceLocation,
 }
 
@@ -106,6 +126,8 @@ pub struct Function {
     pub body: Vec<Statement>,
     pub location: SourceLocation,
     pub metadata: Vec<(String, String)>,
+    /// The header attributes with their locations (see [`SourceAttribute`]).
+    pub source_attributes: Vec<SourceAttribute>,
 }
 
 #[derive(Debug, Clone)]
@@ -878,6 +900,10 @@ pub struct UnaryOp {
 
 #[derive(Debug, Clone, Copy)]
 pub enum UnaryOpType {
+    /// `+x`: the numeric identity prefix. Compiles to its operand alone (no opcode), so
+    /// the value is exactly what it was when the parser discarded the `+`; the node
+    /// exists so the tree keeps where the `+` was (`astFromString`'s `UNARY_PLUS`).
+    Plus,
     Minus,
     Not,
     PrefixIncrement,

@@ -48,6 +48,10 @@ t = astFromString("hi <cfoutput>x ##a## y</cfoutput>");
 assert("text before a tag is a StringLiteral statement", t.body[1].expression.type, "StringLiteral");
 assert("cfoutput: a CFMLTag", t.body[2].fullname, "cfoutput");
 assert("cfoutput: ##a## is a string cast", t.body[2].body.body[2].expression.type, "CastExpression");
+t = astFromString("<cfoutput>##arrayLen( items )##</cfoutput>");
+istm = t.body[1].body.body[1];
+assert("interpolation: the statement spans the text between the hashes", mid("<cfoutput>##arrayLen( items )##</cfoutput>", istm.start.offset + 1, istm.end.offset - istm.start.offset), "arrayLen( items )");
+assert("interpolation: the cast spans the same", mid("<cfoutput>##arrayLen( items )##</cfoutput>", istm.expression.start.offset + 1, istm.expression.end.offset - istm.expression.start.offset), "arrayLen( items )");
 
 t = astFromString("<!--- gone ---><cfset a=1>");
 assert("comments are dropped", arrayLen(t.body) & "," & t.body[1].fullname, "1,cfset");
@@ -129,6 +133,8 @@ assert("end: bare return", astStmtText("return;"), "return;");
 assert("end: break", astStmtText("break;"), "break;");
 assert("end: continue", astStmtText("continue;"), "continue;");
 assert("end: throw", astStmtText("throw ""x"";"), "throw ""x"";");
+assert("end: throw( ) call ends at the paren", astStmtText("throw( a=1, b=2 );"), "throw( a=1, b=2 )");
+assert("end: cfthrow( ) call ends at the paren", astStmtText("cfthrow( message=""m"" );"), "cfthrow( message=""m"" )");
 assert("end: include", astStmtText("include ""f"";"), "include ""f"";");
 assert("end: abort", astStmtText("abort;"), "abort;");
 assert("end: exit", astStmtText("exit;"), "exit;");
@@ -141,10 +147,13 @@ assert("end: try", astStmtText("try { a(); } catch (any e) { b(); };"), "try { a
 assert("end: switch", astStmtText("switch (a) { case 1: b(); break; };"), "switch (a) { case 1: b(); break; }");
 assert("end: function declaration", astStmtText("function f() { return 1; };"), "function f() { return 1; }");
 if (isRustCFML()) {
-	// the statement node itself is the call's extent: the property a mutation tester relies on
+	// a script expression statement is its expression, bare in the body (as Lucee lists it): no ExpressionStatement,
+	// and the node is the call's own extent: the property a mutation tester relies on
 	n = astFromString("save( a ); b();", "script").body[1];
-	assert("ExpressionStatement extent == its expression's", n.type & ":" & n.end.offset & ":" & n.start.offset, "ExpressionStatement:9:0");
-	assert("ExpressionStatement extent == its expression's (expression)", n.expression.end.offset & ":" & n.expression.start.offset, "9:0");
+	assert("script statement is the bare expression", n.type & ":" & n.end.offset & ":" & n.start.offset, "CallExpression:9:0");
+	assert("x = 1; is a bare AssignmentExpression", astFromString("x = 1;", "script").body[1].type, "AssignmentExpression");
+	assert("x++; is a bare UpdateExpression", astFromString("x++;", "script").body[1].type, "UpdateExpression");
+	assert("a parenthesised statement keeps its wider extent", astFromString("(foo());", "script").body[1].statementEnd.offset, 7);
 }
 
 // Operator and literal shapes, verified against Lucee 7.1.2.191: && / || / and / or / xor /
@@ -152,8 +161,6 @@ if (isRustCFML()) {
 // operators are spelled MULTIPLY / DIVIDE / MODULUS / EXPONENT / STRICT_EQ / CONTAINS ...
 function astExprOf(src) {
 	var e = astFromString(src & ";", "script").body[1];
-	// RustCFML wraps an expression statement in ExpressionStatement; Lucee does not.
-	if (e.type == "ExpressionStatement") e = e.expression;
 	return structKeyExists(e, "right") && e.type == "AssignmentExpression" ? e.right : e;
 }
 function astOpOf(src) {
@@ -185,10 +192,36 @@ assert("a ? b : c", astExprOf("x = a ? b : c").type, "ConditionalExpression");
 assert("!a", astExprOf("x = !a").operator, "NOT");
 assert("not a", astExprOf("x = not a").operator, "NOT");
 assert("-a", astExprOf("x = -a").operator, "NEGATE");
+// A minus written against a number is ONE negative NumberLiteral (cfernobyl repro 05), as Lucee reports it.
+n = astExprOf("x = -3600");
+assert("-3600: type", n.type, "NumberLiteral"); assert("-3600: raw", n.raw, "-3600"); assert("-3600: value", n.value, -3600);
+assert("-3600: extent", n.end.offset - n.start.offset, 5);
+if (isRustCFML()) {
+	n = astExprOf("x = -1.50"); assert("-1.50: raw keeps the digits", n.raw, "-1.50"); assert("-1.50: value", n.value, -1.5);
+	assert("2 - -3: right is the literal -3", astExprOf("x = 2 - -3").right.value, -3);
+	assert("-(3600) stays a unary minus", astExprOf("x = -(3600)").type, "UnaryExpression");
+	assert("-(3600): the literal is positive", astExprOf("x = -(3600)").argument.value, 3600);
+	// a blank between the sign and the number is not an adjacent literal (Lucee's answer for it is not probed)
+	n = astExprOf("x = - 3600");
+	assert("- 3600 stays a unary minus", n.type, "UnaryExpression");
+	assert("- 3600: the literal is positive", n.argument.value, 3600);
+}
 // precedence: (a && b) || c
 precE = astExprOf("x = a && b || c");
 assert("precedence: top is OR", precE.operator, "OR");
 assert("precedence: left is AND", precE.left.operator, "AND");
+
+// Declaration attributes are positioned Attribute nodes (component, property, function) with a positioned literal value.
+if (isRustCFML()) {
+	src = 'component accessors=true singleton { property name="p" default=0; function f() output=false { } }';
+	cd = astFromString(src, "script").body[1];
+	assert("component attributes", arrayToList(arrayMap(cd.attributes, function(a) { return a.name; })), "accessors,singleton");
+	assert("accessors=true: value type", cd.attributes[1].value.type, "BooleanLiteral");
+	assert("accessors=true: literal offsets", cd.attributes[1].value.start.offset, find("true", src) - 1);
+	assertTrue("singleton is bare", cd.attributes[2].bare);
+	assert("property attributes", arrayToList(arrayMap(cd.properties[1].attributes, function(a) { return a.name; })), "name,default");
+	assert("function attributes", cd.functions[1].attributes[1].name, "output");
+}
 
 // Literals: NumberLiteral and StringLiteral carry `raw`; BooleanLiteral and NullLiteral do not.
 function astLitOf(src) { return astExprOf("x = " & src); }
@@ -206,6 +239,47 @@ s1 = astLitOf("'s'");  assert("single-quoted: raw is double-quoted", s1.raw, '"s
 s1 = astLitOf("'a""b'"); assert("embedded quote is doubled in raw", s1.raw, '"a""b"');
 b = astLitOf("true");  assert("true: type", b.type, "BooleanLiteral"); assert("true: value", b.value, true); assert("true: no raw", structKeyExists(b, "raw"), false);
 b = astLitOf("null");  assert("null: type", b.type, "NullLiteral");
+
+// A script-form tag is the CFMLTag Lucee reports, not the if / try / __cf* call it is lowered to (cfernobyl repro 07:
+// `<cfscript> param name="url.page" default="1";`: extent from the first attribute through the `;`, two Attributes
+// with positioned StringLiterals, no IfStatement). Lucee 7.0.4: extent 18-46 in that sample.
+function astTagNodes(root, type) {
+	var out = []; var stack = [root];
+	while (arrayLen(stack)) {
+		var v = stack[arrayLen(stack)]; arrayDeleteAt(stack, arrayLen(stack));
+		if (isArray(v)) { for (var i = arrayLen(v); i >= 1; i--) arrayAppend(stack, v[i]); }
+		else if (isStruct(v)) {
+			if (structKeyExists(v, "type") && isSimpleValue(v.type) && v.type == type) arrayAppend(out, v);
+			for (var k in v) if (isStruct(v[k]) || isArray(v[k])) arrayAppend(stack, v[k]);
+		}
+	}
+	return out;
+}
+function astTagText(src, n) { return mid(src, n.start.offset + 1, n.end.offset - n.start.offset); }
+tsrc = "<cfscript>" & chr(10) & chr(9) & "param name=""url.page"" default=""1"";" & chr(10) & chr(9) & "n = 2;" & chr(10) & "</cfscript>";
+tast = astFromString(tsrc, "tag");
+tparams = astTagNodes(tast, "CFMLTag").filter(function(n) { return n.name == "param"; });
+assert("07: one CFMLTag named param", arrayLen(tparams), 1);
+assert("07: no IfStatement in the file", arrayLen(astTagNodes(tast, "IfStatement")), 0);
+assert("07: no UnaryExpression (no lowered !isDefined)", arrayLen(astTagNodes(tast, "UnaryExpression")), 0);
+assert("07: extent from the first attribute through the semicolon", astTagText(tsrc, tparams[1]), "name=""url.page"" default=""1"";");
+tlits = astTagNodes(tparams[1], "StringLiteral");
+assert("07: two StringLiteral values under the tag", arrayLen(tlits), 2);
+assert("07: their extents are the two quoted strings", astTagText(tsrc, tlits[1]) & "," & astTagText(tsrc, tlits[2]), """url.page"",""1""");
+assert("07: Attribute children are positioned", astTagText(tsrc, tparams[1].attributes[2]), "default=""1""");
+// script mode: lock keeps its body, thread keeps action=, setting / abort / exit / location are tags
+function astTagOf(src) { return astFromString(src, "script").body[1]; }
+t1 = astTagOf("lock name=""l"" timeout=5 { x = 1; }");
+assert("lock: CFMLTag with its attributes in source order", t1.type & ":" & t1.attributes[1].name & "," & t1.attributes[2].name, "CFMLTag:name,timeout");
+assert("lock: body is a BlockStatement holding the statement", t1.body.type & ":" & arrayLen(t1.body.body) & ":" & t1.body.body[1].type, "BlockStatement:1:AssignmentExpression");
+t1 = astTagOf("thread name=""t"" action=""run"" { x = 1; }");
+assert("thread: action= is kept", t1.attributes[2].name & "=" & t1.attributes[2].value.value, "action=run");
+assert("thread: body", t1.body.body[1].type, "AssignmentExpression");
+assert("setting: CFMLTag", astTagOf("setting requesttimeout=60;").name, "setting");
+assert("abort: CFMLTag", astTagOf("abort;").name, "abort");
+assert("exit: CFMLTag", astTagOf("exit;").name, "exit");
+assert("location: CFMLTag", astTagOf("location url=""x"";").name, "location");
+assert("savecontent: CFMLTag", astTagOf("savecontent variable=""s"" { x = 1; }").name, "savecontent");
 
 suiteEnd();
 </cfscript>

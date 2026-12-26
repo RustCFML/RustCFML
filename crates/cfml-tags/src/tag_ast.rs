@@ -249,7 +249,8 @@ impl Template {
                         return fb("unterminated # expression");
                     };
                     let expr: String = chars[*i + 1..end].iter().collect();
-                    let mark = tp::mark_abs('F', *i);
+                    // Keyed at the expression, not the `#` (as Lucee's agent does).
+                    let mark = tp::mark_abs('F', *i + 1);
                     let script = match tp::current_encode_for() {
                         Some(kind) => format!("{mark}writeOutput(encodeFor(\"{kind}\", {expr}));"),
                         None => format!("{mark}writeOutput({expr});"),
