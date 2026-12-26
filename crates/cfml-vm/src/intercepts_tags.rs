@@ -109,6 +109,9 @@ impl CfmlVirtualMachine {
         {
             return Err(e);
         }
+        if let Some(e) = self.extension_sandbox_refusal(tag.module) {
+            return Err(e);
+        }
         match (tag.body, has_body) {
             (foreign::TagBody::None, true) => {
                 return Err(CfmlError::runtime(format!(

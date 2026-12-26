@@ -70,11 +70,29 @@ pub struct ExtensionsCfg {
     /// Per-extension settings, handed to that extension's `on_load` as an
     /// ordinary CFML struct. Keyed by declared extension name.
     pub settings: IndexMap<String, serde_json::Value>,
+    /// Whether the process runs in sandbox mode. NOT read from the
+    /// `extensions` key: the loader fills it from `--sandbox` / `security.sandbox`
+    /// (an extension is native code the sandbox cannot confine, so in sandbox
+    /// mode none loads unless it is named in `sandbox_allow`).
+    #[serde(skip)]
+    pub sandbox: bool,
+    /// `security.sandboxAllowExtensions`: the extensions a sandboxed process may
+    /// still load, by declared name. Filled by the loader, like `sandbox`.
+    #[serde(skip)]
+    pub sandbox_allow: Vec<String>,
 }
 
 impl ExtensionsCfg {
+    /// Whether sandbox mode alone keeps `name` from loading.
+    pub fn refused_by_sandbox(&self, name: &str) -> bool {
+        self.sandbox && !self.sandbox_allow.iter().any(|a| a.eq_ignore_ascii_case(name))
+    }
+
     /// Whether `name` should be loaded.
     pub fn allows(&self, name: &str) -> bool {
+        if self.refused_by_sandbox(name) {
+            return false;
+        }
         if self.disabled.iter().any(|d| d.eq_ignore_ascii_case(name)) {
             return false;
         }
@@ -1543,6 +1561,11 @@ pub struct SecurityCfg {
     pub disallowed_functions: Vec<String>,
     #[serde(rename = "disallowedImports")]
     pub disallowed_imports: Vec<String>,
+    /// Extensions (`.rcx`, native code) a sandboxed process may still load, by
+    /// declared name. With `sandbox` on and nothing listed here, no extension
+    /// loads. Server-level only: extensions load once per process.
+    #[serde(rename = "sandboxAllowExtensions")]
+    pub sandbox_allow_extensions: Vec<String>,
     #[serde(rename = "blockedPaths")]
     pub blocked_paths: Vec<String>,
     #[serde(rename = "csrfEnabled")]
@@ -1567,6 +1590,7 @@ impl Default for SecurityCfg {
             sandbox: false,
             disallowed_functions: Vec::new(),
             disallowed_imports: Vec::new(),
+            sandbox_allow_extensions: Vec::new(),
             blocked_paths: vec![
                 "*.cfm.bak".into(),
                 "*.cfm~".into(),
@@ -1954,6 +1978,30 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sandbox_refuses_every_extension_that_is_not_allowed_by_name() {
+        let mut cfg = ExtensionsCfg::default();
+        assert!(cfg.allows("pdf"), "without sandbox mode nothing changes");
+        cfg.sandbox = true;
+        assert!(!cfg.allows("pdf"), "sandbox mode with an empty allow list loads none");
+        cfg.sandbox_allow = vec!["PDF".into()];
+        assert!(cfg.allows("pdf"), "the allow list matches by declared name, case-insensitively");
+        assert!(!cfg.allows("chart"));
+        cfg.disabled = vec!["pdf".into()];
+        assert!(!cfg.allows("pdf"), "`disabled` still wins over the sandbox allow list");
+        cfg.disabled.clear();
+        cfg.enabled = vec!["chart".into()];
+        assert!(!cfg.allows("pdf"), "`enabled` still narrows the allow list");
+    }
+
+    #[test]
+    fn the_sandbox_allow_list_is_read_from_the_security_section() {
+        let cfg: RustCfmlConfig =
+            serde_json::from_str(r#"{"security": {"sandbox": true, "sandboxAllowExtensions": ["pdf"]}}"#).unwrap();
+        assert!(cfg.security.sandbox);
+        assert_eq!(cfg.security.sandbox_allow_extensions, vec!["pdf".to_string()]);
+    }
+
     #[test]
     fn connection_string_takes_separate_credentials() {
         let mut ds = DatasourceCfg::default();

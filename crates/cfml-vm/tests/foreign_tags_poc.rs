@@ -110,10 +110,37 @@ fn gauge_tag<'a>(ctx: &'a Ctx, attributes: Value<'a>, _b: Option<Value<'a>>, _c:
     Ok(ctx.null())
 }
 
+fn poc_echo<'a>(ctx: &'a Ctx, args: &[Value<'a>]) -> Result<Value<'a>> {
+    Ok(args.first().copied().unwrap_or_else(|| ctx.null()))
+}
+
+/// A class the fixture extension provides, so the sandbox's reach over classes can be tested.
+struct PocBox;
+
+impl rustcfml_module::NativeClass for PocBox {
+    const CLASS_NAME: &'static str = "PocBox";
+    fn new(_ctx: &Ctx, _args: &[Value]) -> Result<Self> {
+        Ok(PocBox)
+    }
+    fn call<'a>(&self, ctx: &'a Ctx, _method: &str, _args: &[Value<'a>]) -> Result<Value<'a>> {
+        Ok(ctx.null())
+    }
+}
+
+/// An SQL function the fixture extension provides (identity).
+fn poc_qoq_id<'a>(ctx: &'a Ctx, args: &[Value<'a>]) -> Result<Value<'a>> {
+    Ok(args.first().copied().unwrap_or_else(|| ctx.null()))
+}
+
 module! {
     name: "tagpoc",
     version: "1.0.0",
     tier: rustcfml_module::abi::tier::EXECUTION,
+    bifs: {
+        "pocEcho" => poc_echo,
+    },
+    classes: { PocBox },
+    qoq_scalars: { "pocQoqId" => poc_qoq_id },
     tags: {
         "pdf"             => pdf_tag { writeback: ["name", "result", "variable"] },
         "pdfparam"        => noop_tag { parent: "pdf", body: None },
@@ -126,6 +153,75 @@ module! {
         "echo"            => echo_tag { },
         "gauge"           => gauge_tag { body: None, writeback: ["name"] },
     },
+}
+
+/// `security.disallowedFunctions` must refuse an extension BIF as it refuses a
+/// built-in one: by name, in every case, and through a member-style call too.
+#[test]
+fn p2_disallowed_functions_refuses_an_extension_bif_by_name() {
+    let m = load();
+    let source = r##"<cfscript>try { writeOutput(pocEcho("ran")); } catch(any e) { writeOutput(e.message); }</cfscript>"##;
+    let mut vm = vm_for(compile(source), source, Some(&m));
+    vm.execute_with_lifecycle().unwrap();
+    assert_eq!(vm.output_buffer.trim(), "ran", "the BIF works when nothing disallows it");
+    for banned in ["pocecho", "POCECHO"] {
+        let mut vm = vm_for(compile(source), source, Some(&m));
+        vm.disallowed_functions.insert(banned.to_ascii_lowercase());
+        vm.execute_with_lifecycle().unwrap();
+        assert!(vm.output_buffer.contains("disallowed by security policy"), "{banned}: {}", vm.output_buffer);
+    }
+}
+
+/// An extension is loaded once per process, but a sandbox can be decided per
+/// application: a sandboxed VM refuses a call into an extension (BIF or tag)
+/// unless that application's `security.sandboxAllowExtensions` names it.
+#[test]
+fn p3_a_sandboxed_vm_calls_an_extension_only_when_it_is_allowed() {
+    let m = load();
+    let source = r##"<cfscript>
+try { writeOutput(pocEcho("bif-ran")); } catch(any e) { writeOutput(e.message); }
+writeOutput("|");
+try { pdf action="read" name="o"; writeOutput("tag-ran"); } catch(any e) { writeOutput(e.message); }
+</cfscript>"##;
+    let run_with = |sandbox: bool, allow: &[&str]| {
+        let mut vm = vm_for(compile(source), source, Some(&m));
+        vm.sandbox = sandbox;
+        vm.sandbox_allow_extensions = allow.iter().map(|s| s.to_string()).collect();
+        vm.execute_with_lifecycle().unwrap();
+        vm.output_buffer.trim().to_string()
+    };
+    assert_eq!(run_with(false, &[]), "bif-ran|tag-ran", "no sandbox: nothing changes");
+    let refused = run_with(true, &[]);
+    assert_eq!(refused.matches("Extension [tagpoc] is not allowed in sandbox mode").count(), 2, "{refused}");
+    assert!(refused.contains("sandboxAllowExtensions"), "{refused}");
+    assert_eq!(run_with(true, &["tagpoc"]), "bif-ran|tag-ran", "named in this application's list");
+}
+
+/// The sandbox's per-call check covers everything an extension provides, not only its BIFs and tags:
+/// its classes (`createObject("rust", …)` and `extends="rust:…"`) and its SQL functions.
+#[test]
+fn p4_a_sandboxed_vm_refuses_an_extension_class_and_sql_function_unless_allowed() {
+    let m = load();
+    let source = r##"<cfscript>
+try { createObject("rust", "PocBox"); writeOutput("class-ran"); } catch(any e) { writeOutput(e.message); }
+writeOutput("|");
+try {
+    q = queryNew("a", "integer", [[1]]);
+    r = queryExecute("SELECT pocQoqId(a) AS b FROM q", [], { dbtype: "query" });
+    writeOutput("qoq-ran");
+} catch(any e) { writeOutput(e.message); }
+</cfscript>"##;
+    let run_with = |sandbox: bool, allow: &[&str]| {
+        let mut vm = vm_for(compile(source), source, Some(&m));
+        vm.sandbox = sandbox;
+        vm.sandbox_allow_extensions = allow.iter().map(|s| s.to_string()).collect();
+        vm.execute_with_lifecycle().unwrap();
+        vm.output_buffer.trim().to_string()
+    };
+    assert_eq!(run_with(false, &[]), "class-ran|qoq-ran", "no sandbox: nothing changes");
+    let refused = run_with(true, &[]);
+    assert_eq!(refused.matches("Extension [tagpoc] is not allowed in sandbox mode").count(), 2, "{refused}");
+    assert_eq!(run_with(true, &["tagpoc"]), "class-ran|qoq-ran", "named in this application's list");
 }
 
 // ---------------------------------------------------------------------------

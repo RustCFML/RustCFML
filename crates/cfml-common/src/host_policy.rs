@@ -57,6 +57,27 @@ pub fn is_cli_script_mode() -> bool {
     CLI_SCRIPT.load(Ordering::Acquire)
 }
 
+static SANDBOX_ALLOWED_EXTENSIONS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Record the extensions a sandboxed PROCESS was allowed to load
+/// (`security.sandboxAllowExtensions` of the server-level or embedded config).
+/// A request VM that is sandboxed by that same process-level decision may call
+/// them; one sandboxed only by its application's config needs the extension in
+/// that config's list too.
+pub fn allow_extensions_in_sandbox(names: &[String]) {
+    if let Ok(mut w) = SANDBOX_ALLOWED_EXTENSIONS.write() {
+        *w = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    }
+}
+
+/// Whether the process-level sandbox allowed extension `name`.
+pub fn extension_allowed_in_sandbox(name: &str) -> bool {
+    SANDBOX_ALLOWED_EXTENSIONS
+        .read()
+        .map(|r| r.iter().any(|a| a.eq_ignore_ascii_case(name)))
+        .unwrap_or(false)
+}
+
 /// Refuse host writes and process execution for the rest of the process.
 pub fn enable_sandbox() {
     SANDBOX.store(true, Ordering::Release);
