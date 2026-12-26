@@ -21,6 +21,8 @@ pub(super) struct TagTree<'a> {
     chars: Vec<char>,
     /// Char offset of each line's start.
     lines: Vec<usize>,
+    /// How many `<cftransaction>` bodies the tag being read is inside.
+    txn_depth: std::cell::Cell<usize>,
 }
 
 impl<'a> TagTree<'a> {
@@ -32,7 +34,7 @@ impl<'a> TagTree<'a> {
                 lines.push(i + 1);
             }
         }
-        TagTree { av, chars, lines }
+        TagTree { av, chars, lines, txn_depth: std::cell::Cell::new(0) }
     }
 
     fn pos(&self, at: usize) -> CfmlValue {
@@ -83,7 +85,8 @@ impl<'a> TagTree<'a> {
     /// assignment with `declaration: "var"`, its target a `LOCAL.x` member
     /// expression of `origin: "var"`.
     fn set_expression(&self, text: &str, at: usize) -> Result<CfmlValue, String> {
-        let is_var = text.len() > 3 && text[..3].eq_ignore_ascii_case("var") && text[3..].starts_with(char::is_whitespace);
+        // `get`, not `[..3]`: the third byte may sit inside a multi-byte character (`prénom`).
+        let is_var = text.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("var")) && text[3..].starts_with(char::is_whitespace);
         if !is_var {
             return self.expression(text, at);
         }
@@ -133,22 +136,9 @@ impl<'a> TagTree<'a> {
         let mut nodes = Vec::new();
         while *i < len {
             if tp::is_cfml_comment_open(chars, *i, len) {
-                // Comments nest and are dropped, as Lucee drops them.
-                let mut d = 0usize;
-                while *i < len {
-                    if tp::is_cfml_comment_open(chars, *i, len) {
-                        d += 1;
-                        *i += 5;
-                    } else if chars[*i..].starts_with(&['-', '-', '>']) {
-                        d -= 1;
-                        *i += 3;
-                        if d == 0 {
-                            break;
-                        }
-                    } else {
-                        *i += 1;
-                    }
-                }
+                // Comments nest and are dropped, as Lucee drops them. One scanner for all:
+                // a comment ends at `--->`, never at a bare `-->`.
+                *i = tp::skip_cfml_comment(chars, *i, len);
                 continue;
             }
             if out && chars[*i] == '#' && *i + 1 < len && chars[*i + 1] != '#' {
@@ -214,7 +204,16 @@ impl<'a> TagTree<'a> {
         } else {
             (true, full.strip_prefix("cf").unwrap_or(full).to_string(), None)
         };
+        // A tag only: `<cfimport` in a comment or a string is text. Describing a source never reads
+        // the file system, so an import is refused (a taglib's directory may lie outside the sandbox).
+        if full == "cfimport" {
+            return Err("<cfimport> is not supported when parsing to an AST".to_string());
+        }
         let expr_tag = matches!(full, "cfset" | "cfif" | "cfelseif" | "cfreturn");
+        // Where `#expr#` in the body is interpolated: <cfoutput>, <cfquery>, <cfmail>, and a
+        // function or component written `output="true"`. Anywhere else the text stays as written.
+        let mut has_action = false;
+        let mut interpolates = out || matches!(full, "cfoutput" | "cfquery" | "cfmail");
         let mut attributes = Vec::new();
         let tag_end;
         if expr_tag {
@@ -226,28 +225,31 @@ impl<'a> TagTree<'a> {
             let text: String = chars[name_end..body_end].iter().collect();
             let lead = text.len() - text.trim_start().len();
             let at = name_end + text[..lead].chars().count();
-            let value = if full == "cfset" { self.set_expression(text.trim(), at)? } else { self.expression(text.trim(), at)? };
+            let value = if full == "cfreturn" && text.trim().is_empty() {
+                // `<cfreturn>` returns nothing: Lucee's one attribute holds a NullLiteral.
+                let mut nul = ValueMap::default();
+                nul.insert("type".to_string(), s("NullLiteral"));
+                CfmlValue::strukt(nul)
+            } else if full == "cfset" { self.set_expression(text.trim(), at)? } else { self.expression(text.trim(), at)? };
             let attr_name = if matches!(full, "cfif" | "cfelseif") { "condition" } else { "noname" };
             attributes.push(self.attribute(attr_name, value));
         } else {
-            let (attrs, quoted, order, end) = tp::parse_tag_attributes_ordered(chars, name_end, len);
+            let (attrs, quoted, order, end, value_at) = tp::parse_tag_attributes_spans(chars, name_end, len);
             tag_end = end;
-            // Where the next attribute expression can start: attributes are in source order.
-            let mut cursor = name_end;
+            has_action = attrs.contains_key("action");
+            if matches!(full, "cffunction" | "cfcomponent") {
+                interpolates |= attrs.get("output").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes"));
+            }
             for key in order {
                 let raw = attrs.get(&key).cloned().unwrap_or_default();
-                let value = if quoted.contains(&key) {
-                    match tp::single_hash_expr(&raw) {
-                        Some(expr) => {
-                            // The expression sits between the `#`s of the value; when the
-                            // text cannot be found as written, the tag's start stands in.
-                            let at = self.find_text(&expr, cursor, tag_end).inspect(|&f| cursor = f + expr.chars().count()).unwrap_or(start);
-                            self.expression(&expr, at)?
-                        }
-                        None => self.attr_string(&raw, true),
-                    }
-                } else {
-                    self.attr_string(&raw, false)
+                let is_quoted = quoted.contains(&key);
+                // The expression of a value that is one `#expr#` sits just inside its `#`.
+                let value = match tp::single_hash_expr(&raw) {
+                    Some(expr) => match value_at.get(&key) {
+                        Some(&at) => self.expression(&expr, at + 1)?,
+                        None => self.expression(&expr, start)?,
+                    },
+                    None => self.attr_string(&raw, is_quoted),
                 };
                 attributes.push(self.attribute(&key, value));
             }
@@ -257,7 +259,9 @@ impl<'a> TagTree<'a> {
         let self_closing = tp::is_self_closing_tag(chars, tag_end);
         let mut body = None;
         let mut end = tag_end;
-        if !self_closing && !matches!(full, "cfelse" | "cfelseif" | "cfset" | "cfreturn" | "cfinclude" | "cfabort") {
+        // Lucee's rule: a `<cftransaction action=…>` inside another transaction is bodyless.
+        let bodyless_txn = full == "cftransaction" && has_action && self.txn_depth.get() > 0;
+        if !self_closing && !bodyless_txn && !matches!(full, "cfelse" | "cfelseif" | "cfset" | "cfreturn" | "cfinclude" | "cfabort") {
             // A `<cfscript>` closes where the front end says, not at the first
             // `</cfscript>` of a string or a tag island.
             let close = if full == "cfscript" {
@@ -270,7 +274,15 @@ impl<'a> TagTree<'a> {
                     self.script_body(tag_end, close)?
                 } else {
                     let mut j = tag_end;
-                    let b = self.nodes(&mut j, Some(full), out || full == "cfoutput", depth + 1)?;
+                    let in_txn = full == "cftransaction";
+                    if in_txn {
+                        self.txn_depth.set(self.txn_depth.get() + 1);
+                    }
+                    let walked = self.nodes(&mut j, Some(full), interpolates, depth + 1);
+                    if in_txn {
+                        self.txn_depth.set(self.txn_depth.get() - 1);
+                    }
+                    let b = walked?;
                     if j != close {
                         return Err(format!("<{full}> body did not end at its close tag"));
                     }
@@ -285,7 +297,7 @@ impl<'a> TagTree<'a> {
             } else if matches!(
                 full,
                 "cfif" | "cftry" | "cfswitch" | "cfscript" | "cfcomponent" | "cffunction" | "cfsilent"
-                    | "cfsavecontent" | "cflock" | "cfoutput"
+                    | "cfsavecontent" | "cflock" | "cfoutput" | "cfloop" | "cfmail" | "cftransaction"
             ) {
                 // Lucee: "no matching end tag".
                 return Err(format!("No matching end tag found for tag [{full}]"));
@@ -317,15 +329,6 @@ impl<'a> TagTree<'a> {
         Ok(CfmlValue::strukt(m))
     }
 
-    /// The offset of the first occurrence of `text` in `from..to`.
-    fn find_text(&self, text: &str, from: usize, to: usize) -> Option<usize> {
-        let needle: Vec<char> = text.chars().collect();
-        if needle.is_empty() || to > self.chars.len() || from + needle.len() > to {
-            return None;
-        }
-        (from..=to - needle.len()).find(|&i| self.chars[i..i + needle.len()] == needle[..])
-    }
-
     fn attribute(&self, name: &str, value: CfmlValue) -> CfmlValue {
         let mut m = ValueMap::default();
         m.insert("name".to_string(), s(name));
@@ -338,7 +341,11 @@ impl<'a> TagTree<'a> {
     fn attr_string(&self, raw: &str, quoted: bool) -> CfmlValue {
         let mut m = ValueMap::default();
         m.insert("type".to_string(), s("StringLiteral"));
-        m.insert("value".to_string(), s(raw));
+        // `##` is one `#` in a quoted value (the raw text keeps what was written). A value that
+        // also interpolates (`a#x#b`) is kept as written.
+        let lone_hash = raw.replace("##", "").contains('#');
+        let value = if quoted && !lone_hash { raw.replace("##", "#") } else { raw.to_string() };
+        m.insert("value".to_string(), s(&value));
         m.insert("raw".to_string(), s(&format!("\"{}\"", raw.replace('"', "\"\""))));
         if quoted {
             m.insert("quoteChar".to_string(), s("\""));

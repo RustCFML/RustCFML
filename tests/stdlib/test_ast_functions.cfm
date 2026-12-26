@@ -286,5 +286,37 @@ assert("exit: CFMLTag", astTagOf("exit;").name, "exit");
 assert("location: CFMLTag", astTagOf("location url=""x"";").name, "location");
 assert("savecontent: CFMLTag", astTagOf("savecontent variable=""s"" { x = 1; }").name, "savecontent");
 
+// Review findings: named arguments, bare cfreturn, cfimport as text, where #..# interpolates,
+// `-->` inside a comment, script throw's named arguments. (Checked against Lucee 7.1.2.191.)
+assert("astFromString binds mode= and cfmlCode= by name", astFromString(mode="script", cfmlCode="x=1;").sourceType, "script");
+assert("astFromString cfmlCode= alone", astFromString(cfmlCode="<cfset x=1>").sourceType, "tag");
+assert("a bare cfreturn is a return of null", astFromString("<cffunction name=""f""><cfreturn></cffunction>").body[1].body.body[1].attributes[1].value.type, "NullLiteral");
+assert("cfimport in a comment is not an import", astFromString("<!--- <cfimport> --->x").body[1].expression.value, "x");
+assert("cfimport in a string is not an import", astFromString("<cfset s=""<cfimport>"">").body[1].attributes[1].value.right.value, "<cfimport>");
+q = astFromString("<cfquery name=""q"">select ##x##</cfquery>").body[1].body.body;
+assert("cfquery body text", q[1].expression.value, "select ");
+assert("cfquery body interpolates", q[2].expression.type, "CastExpression");
+assert("function output=true interpolates", astFromString("<cffunction name=""f"" output=""true"">a ##x##</cffunction>").body[1].body.body[2].expression.type, "CastExpression");
+assert("function without output= does not interpolate", astFromString("<cffunction name=""f"">a ##x##</cffunction>").body[1].body.body[1].expression.value, "a ##x##");
+assert("## in a quoted attribute is one hash", astFromString("<cfdump var=""a####b"">").body[1].attributes[1].value.value, "a##b");
+assert("a comment ends at --->, not -->", arrayLen(astFromString("<!--- <!-- old --> <cfset leaked=1> --->").body), 0);
+assert("script throw keeps its named arguments", arrayLen(astFromString("throw(message='m', type='t');", "script").body[1].arguments), 2);
+assert("script throw: first argument is named", astFromString("throw(message='m', type='t');", "script").body[1].arguments[1].type, "NamedArgument");
+
+// A long operator chain (`1 + 1 + ... `) is a left-deep tree; building its AST value
+// used to recurse once per operand and abort the process around 9,000 terms.
+// Lucee itself overflows its stack building the AST of a 15000-term chain, so only RustCFML runs this block.
+if (isRustCFML()) {
+	deepSrc = "x = " & repeatString("1 + ", 14999) & "1;";
+	deepAst = astFromString(deepSrc, "script");
+	node = deepAst.body[1].right;
+	terms = 1;
+	while (node.type == "BinaryExpression") { terms++; node = node.left; }
+	assert("a 15000-term chain keeps every operand in the AST", terms, 15000);
+	assert("the innermost operand of the chain", node.type, "NumberLiteral");
+	deepAst = "";
+	node = "";
+}
+
 suiteEnd();
 </cfscript>

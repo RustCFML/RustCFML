@@ -711,7 +711,7 @@ impl Parser {
             if self.check(&Token::LParen) {
                 self.consume(&Token::LParen)?;
 
-                let arguments = self.parse_throw_call_arguments(stmt_loc)?;
+                let arguments = self.parse_throw_call_arguments()?;
 
                 self.consume(&Token::RParen)?;
                 self.match_token(&Token::Semicolon);
@@ -733,7 +733,7 @@ impl Parser {
                 && matches!(self.peek(1), Token::Equal | Token::Colon);
             if is_attr_form {
                 let named = self.parse_throw_named_attrs(false)?;
-                let arguments = self.throw_named_to_positional(named, stmt_loc);
+                let arguments = self.throw_named_arguments(named);
                 self.match_token(&Token::Semicolon);
                 return Ok(self.build_throw_call(arguments, stmt_loc));
             }
@@ -756,7 +756,7 @@ impl Parser {
         {
             self.advance(); // consume `cfthrow`
             self.consume(&Token::LParen)?;
-            let arguments = self.parse_throw_call_arguments(stmt_loc)?;
+            let arguments = self.parse_throw_call_arguments()?;
             self.consume(&Token::RParen)?;
             self.match_token(&Token::Semicolon);
             self.stmt_ends_before_semicolon = true; // Lucee: the call ends at `)`
@@ -5845,8 +5845,8 @@ impl Parser {
     /// Parse the argument list of a `throw(...)` / `cfthrow(...)` CALL (the
     /// opening paren is already consumed; the caller consumes the closing one).
     ///
-    /// An all-named list is mapped to the fixed positional order the VM's throw
-    /// intercept expects. Anything else — including the MIXED form
+    /// An all-named list stays named (the code generator orders it for the VM's throw
+    /// intercept). Anything else — including the MIXED form
     /// `throw( type="x", "the message" )` — goes through the ordinary argument
     /// parser, so it compiles and then fails at RUNTIME with the usual
     /// mixed-arguments error. That distinction matters: Lucee compiles such a
@@ -5854,17 +5854,14 @@ impl Parser {
     /// unNamed arguments"), whereas rejecting it at parse time takes the whole
     /// component down — a Preside extension ships this exact line, and it made
     /// every service in the file unloadable.
-    fn parse_throw_call_arguments(
-        &mut self,
-        loc: SourceLocation,
-    ) -> Result<Vec<Expression>, ParseError> {
+    fn parse_throw_call_arguments(&mut self) -> Result<Vec<Expression>, ParseError> {
         let first_is_named = matches!(self.peek(0), Token::Identifier(_))
             && matches!(self.peek(1), Token::Equal | Token::Colon);
         if first_is_named {
             let saved = self.current;
             if let Ok(named) = self.parse_throw_named_attrs(true) {
                 if self.check(&Token::RParen) {
-                    return Ok(self.throw_named_to_positional(named, loc));
+                    return Ok(self.throw_named_arguments(named));
                 }
             }
             self.current = saved;
@@ -5875,15 +5872,19 @@ impl Parser {
     fn parse_throw_named_attrs(
         &mut self,
         comma_separated: bool,
-    ) -> Result<Vec<(String, Expression)>, ParseError> {
-        let mut named: Vec<(String, Expression)> = Vec::new();
+    ) -> Result<Vec<(String, Expression, SourceLocation)>, ParseError> {
+        let mut named: Vec<(String, Expression, SourceLocation)> = Vec::new();
         loop {
+            let key_at = self.current_location();
             let key = self.extract_identifier()?.to_lowercase();
             if !self.match_token(&Token::Equal) {
                 self.consume(&Token::Colon)?;
             }
             let value = self.parse_expression()?;
-            named.push((key, value));
+            // The argument spans its name through its value.
+            let end = value.location();
+            let at = if end.is_synthetic() { key_at } else { key_at.merge(end) };
+            named.push((key, value, at));
             // In the parenthesised call form the comma is OPTIONAL: Lucee's
             // tag-in-script syntax accepts `cfthrow( type="x" message="y" )`
             // with whitespace alone between attributes, and lets the two
@@ -5902,39 +5903,15 @@ impl Parser {
         Ok(named)
     }
 
-    /// Map named `throw` attributes to the fixed positional order the VM's
-    /// throw intercept expects: message, type, detail, errorcode, extendedinfo,
-    /// object. Missing attributes become empty strings. (`extendedinfo`/`object`
-    /// matter for the re-throw idiom `throw(object=e)` — GitHub issue #158.)
-    fn throw_named_to_positional(
-        &self,
-        named: Vec<(String, Expression)>,
-        _loc: SourceLocation,
-    ) -> Vec<Expression> {
-        let get_arg = |name: &str| -> Expression {
-            named
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone())
-                // An attribute the source did not write has no text to point at.
-                .unwrap_or(Expression::Literal(Literal {
-                    value: LiteralValue::String(String::new()),
-                    location: SourceLocation::SYNTHETIC,
-                }))
-        };
-        vec![
-            get_arg("message"),
-            get_arg("type"),
-            get_arg("detail"),
-            get_arg("errorcode"),
-            get_arg("extendedinfo"),
-            get_arg("object"),
-            // Index 6: `attributeCollection` — a runtime struct can't be expanded
-            // at parse time, so it rides through as a 7th positional arg and the
-            // VM throw intercept seeds the exception from its keys (explicit
-            // positional attrs still win). Empty string when absent.
-            get_arg("attributecollection"),
-        ]
+    /// The named `throw` attributes as the named arguments they were written as.
+    /// (The fixed positional order the VM's throw intercept expects, message, type,
+    /// detail, errorcode, extendedinfo, object, attributeCollection, is applied by the
+    /// code generator, so the AST keeps what the source says.)
+    fn throw_named_arguments(&self, named: Vec<(String, Expression, SourceLocation)>) -> Vec<Expression> {
+        named
+            .into_iter()
+            .map(|(name, value, location)| Expression::NamedArgument(Box::new(NamedArgument { name, value: Box::new(value), location })))
+            .collect()
     }
 
     /// Build a `throw(...)` function-call statement (VM-intercepted).
@@ -8668,7 +8645,7 @@ impl Parser {
                 let loc = start;
                 if self.check(&Token::LParen) {
                     self.consume(&Token::LParen)?;
-                    let arguments = self.parse_throw_call_arguments(loc)?;
+                    let arguments = self.parse_throw_call_arguments()?;
                     self.consume(&Token::RParen)?;
                     Ok(Expression::FunctionCall(Box::new(FunctionCall {
                         name: Box::new(Expression::Identifier(Identifier {

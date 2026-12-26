@@ -6725,6 +6725,12 @@ impl CfmlCompiler {
                 instructions.push(BytecodeOp::GetIndex);
             }
             Expression::FunctionCall(call) => {
+                // `throw(message=…, type=…)`: the VM's throw intercept takes its attributes in a
+                // fixed positional order; the AST keeps them as written.
+                if let Some(positional) = throw_named_to_positional(call) {
+                    self.compile_expression_inner(&Expression::FunctionCall(Box::new(positional)), instructions);
+                    return;
+                }
                 // Special-case: super(args) — explicit Rust-parent ctor call from
                 // inside a CFC init() method. Compile args then emit a dedicated
                 // op that re-runs the registered constructor and replaces
@@ -7754,6 +7760,32 @@ fn component_output_disabled(component: &Component) -> bool {
 /// template text between tags.
 /// Is this top-level declaration a template class (compiled to a program of
 /// its own) rather than the component the file defines? Never in a `.cfc`.
+/// A `throw(...)` call whose arguments are all named, as the VM's throw intercept takes it:
+/// message, type, detail, errorcode, extendedinfo, object, attributeCollection. An attribute
+/// the source did not write is the empty string (it has no text to point at); the first of a
+/// repeated name wins; a name that is not a throw attribute is dropped, as it always was.
+fn throw_named_to_positional(call: &FunctionCall) -> Option<FunctionCall> {
+    let Expression::Identifier(id) = &*call.name else { return None };
+    if !id.name.eq_ignore_ascii_case("throw") || call.arguments.is_empty() {
+        return None;
+    }
+    let mut named = Vec::new();
+    for a in &call.arguments {
+        let Expression::NamedArgument(n) = a else { return None };
+        named.push(n);
+    }
+    let arguments = ["message", "type", "detail", "errorcode", "extendedinfo", "object", "attributecollection"]
+        .iter()
+        .map(|attr| {
+            named.iter().find(|n| n.name.eq_ignore_ascii_case(attr)).map(|n| (*n.value).clone()).unwrap_or(Expression::Literal(Literal {
+                value: LiteralValue::String(String::new()),
+                location: cfml_common::position::SourceLocation::SYNTHETIC,
+            }))
+        })
+        .collect();
+    Some(FunctionCall { name: call.name.clone(), arguments, location: call.location })
+}
+
 fn is_template_class_decl(in_cfc: bool, cd: &ComponentDecl) -> bool {
     !in_cfc && cd.component.is_template_class
 }
