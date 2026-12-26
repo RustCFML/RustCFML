@@ -804,7 +804,7 @@ tests/qoq/test_queryexecute_maxrows_list.cfm	b830d0102c6b6bbd	7eed5527df1a5747
 tests/qoq/test_queryexecute_returntype_result.cfm	9129f7a1a793e882	cb3fe2e8e1d7a686
 tests/repro/deserializejson/adjacent_numbers.cfm	245939b869519bab	8a51ad72d86fa055
 tests/run_cap_eviction.cfm	47f84bc52a250974	81cb0a2687de4950
-tests/runner.cfm	1ca42825a49fa27a	ca39c2c4c9cb8378
+tests/runner.cfm	16ac2b0d7388ccf5	fd7e8b69be85b015
 tests/runtest.cfm	51b127f4217c562f	c71706d5b5c175b1
 tests/s3/test_s3_app_config.cfm	2c0894ad604a0235	ce6ff6f7ee25e17d
 tests/s3/test_s3_functions.cfm	610930a1b55428ea	b8fa6e31dee00814
@@ -1107,6 +1107,11 @@ tests/tags/customtags/wrapper.cfm	684ca069ae3969d5	cce831d90cb0bf79
 tests/tags/echo_attr.cfm	a8ca16b55c9f743d	07f579da1b3e927f
 tests/tags/exit_statement_target.cfm	fd6187298bd08bf0	00ba853fe53f0232
 tests/tags/fixtures/cfexecute_nonzero/exec_tag.cfm	2f72b31920b565bd	a17bc055672897f5
+tests/tags/fixtures/var_identifiers/s2/TagArgHeader.cfc	14886ed6f7d0bd9c	8fd68fc2f5791198
+tests/tags/fixtures/var_identifiers/s2/TagArgHeaderBare.cfc	b49d78051924c4d2	0c2b5ec60ed1fc6c
+tests/tags/fixtures/var_identifiers/s2/TagHeader.cfc	231019e441bb4505	e0f445e52b493d49
+tests/tags/fixtures/var_identifiers/s2/TagNoVar.cfc	f1b02eb6733290e4	73fbf90052563314
+tests/tags/fixtures/var_identifiers/s2/TagVarFromHeader.cfc	ff57e2addb992013	015d0d89bb68734b
 tests/tags/flush_target.cfm	c6fbb389bcbe2b77	fc4f7144529b7a81
 tests/tags/gh259_mod1.cfm	9b8c44495c037d12	17bcadf7a2f0e35e
 tests/tags/gh259_mod2.cfm	c4a1e8131c3d38e6	96267c4007c600ac
@@ -1158,7 +1163,7 @@ tests/tags/test_cfexecute_interpolation.cfm	8d4c9898eda611e7	142531d2343db9d7
 tests/tags/test_cfexecute_nonzero_exit.cfm	8897e51ea1a265a7	33300a314cd1c827
 tests/tags/test_cffile_script_form.cfm	4f707a53feb1b00f	aab5191df0669a7f
 tests/tags/test_cffile_upload_accept.cfm	01f43cf4508a3f92	1ba61c3a73eb7f0c
-tests/tags/test_cffile_upload_accept_tag.cfm	5b54d6d224159525	386e47ea99395c97	J
+tests/tags/test_cffile_upload_accept_tag.cfm	8dc126b5f6f66857	386e47ea99395c97	J
 tests/tags/test_cffinally_tag_body.cfm	1b5e8bae8d737be8	a0fe6563d2da54c4
 tests/tags/test_cfflush.cfm	81407ca941b1589c	fca641a4ae403e0a
 tests/tags/test_cffunction_output_true_body.cfm	c1e3e543cf46c9d8	be9f60ee195816c2
@@ -1277,6 +1282,7 @@ tests/tags/test_tag_result_into_local_scope.cfm	770930914ce9156c	a77901723912604
 tests/tags/test_tag_return_nested_quote_interpolation.cfm	e437555deb2a154f	cef849bed59bdbdd
 tests/tags/test_tag_string_interpolation.cfm	f89ec5d10189c5b3	f2793ae99e71ac93
 tests/tags/test_tag_unquoted_attr_literal.cfm	029fc670b9e0204b	60530417d2182f0f
+tests/tags/test_tag_var_keyword_identifiers.cfm	71a7f50276cd1b45	65431c1fcdd4509f
 tests/tags/test_tags_basic.cfm	9b36173e7466796f	47ead1eb2786dfc3
 tests/tags/test_tags_buffer_recovery.cfm	9884502905dd6f10	86e54f78babda848
 tests/tags/test_tags_cfargument_namespaced_attr.cfm	142db96e063c327c	61e918ea4d93a380

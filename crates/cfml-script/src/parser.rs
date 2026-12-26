@@ -359,6 +359,37 @@ impl Parser {
         std::mem::discriminant(self.peek(0)) == std::mem::discriminant(token)
     }
 
+    /// True when the statement keyword at the cursor is really a VARIABLE of that
+    /// name: Lucee/ACF accept `throw = {}`, `include.a = 1`, `lock.x`, `var.y`,
+    /// `try = 1` ... as plain identifiers. A keyword opens a statement only when
+    /// the next token can continue that statement, and `=`, a compound
+    /// assignment or `.name` cannot (no statement keyword is followed by them).
+    /// `.5` (a leading-dot number) is not a member access, so `return .5;` stays
+    /// a return.
+    fn keyword_is_identifier_use(&self) -> bool {
+        match self.peek(1) {
+            Token::Equal
+            | Token::PlusEqual
+            | Token::MinusEqual
+            | Token::StarEqual
+            | Token::SlashEqual
+            | Token::AmpEqual
+            | Token::PercentEqual => true,
+            Token::Dot | Token::QuestionDot => self.is_property_name_at(2),
+            _ => false,
+        }
+    }
+
+    /// `match_token` for a token that opens a STATEMENT (`if`, `return`, `lock`,
+    /// ...): does not match when the keyword is being used as a variable name.
+    fn match_stmt_keyword(&mut self, token: &Token) -> bool {
+        if self.check(token) && !self.keyword_is_identifier_use() {
+            self.advance();
+            return true;
+        }
+        false
+    }
+
     fn match_token(&mut self, token: &Token) -> bool {
         if self.check(token) {
             self.advance();
@@ -430,7 +461,7 @@ impl Parser {
             // "public component function init()") so it is not dropped — the
             // declared return type must surface in getMetadata().
             let captured_rt = self.capture_dotted_return_type_before_function();
-            if self.match_token(&Token::Function) {
+            if self.match_stmt_keyword(&Token::Function) {
                 let mut spec = self.parse_function()?;
                 spec.declared(access, false, captured_rt);
                 return Ok(CfmlNode::Statement(Statement::FunctionDecl(Box::new(FunctionDecl {
@@ -440,7 +471,7 @@ impl Parser {
             if self.match_token(&Token::Static) {
                 // Capture optional return type after static (including dotted names)
                 let captured_rt = self.capture_dotted_return_type_before_function();
-                if self.match_token(&Token::Function) {
+                if self.match_stmt_keyword(&Token::Function) {
                     let mut spec = self.parse_function()?;
                     spec.declared(access, true, captured_rt);
                     return Ok(CfmlNode::Statement(Statement::FunctionDecl(Box::new(FunctionDecl {
@@ -450,35 +481,35 @@ impl Parser {
             }
         }
 
-        if self.match_token(&Token::Var) {
+        if self.match_stmt_keyword(&Token::Var) {
             return Ok(CfmlNode::Statement(self.parse_var()?));
         }
 
-        if self.match_token(&Token::If) {
+        if self.match_stmt_keyword(&Token::If) {
             return Ok(CfmlNode::Statement(Statement::If(Box::new(self.parse_if()?))));
         }
 
-        if self.match_token(&Token::For) {
+        if self.match_stmt_keyword(&Token::For) {
             return self.parse_for_statement();
         }
 
-        if self.match_token(&Token::While) {
+        if self.match_stmt_keyword(&Token::While) {
             return Ok(CfmlNode::Statement(Statement::While(self.parse_while()?)));
         }
 
-        if self.match_token(&Token::Do) {
+        if self.match_stmt_keyword(&Token::Do) {
             return Ok(CfmlNode::Statement(Statement::Do(self.parse_do()?)));
         }
 
-        if self.match_token(&Token::Switch) {
+        if self.match_stmt_keyword(&Token::Switch) {
             return Ok(CfmlNode::Statement(Statement::Switch(Box::new(self.parse_switch()?))));
         }
 
-        if self.match_token(&Token::Try) {
+        if self.match_stmt_keyword(&Token::Try) {
             return Ok(CfmlNode::Statement(Statement::Try(self.parse_try()?)));
         }
 
-        if self.match_token(&Token::Throw) {
+        if self.match_stmt_keyword(&Token::Throw) {
             // throw(...) with parens = function call form (VM-intercepted)
             if self.check(&Token::LParen) {
                 self.consume(&Token::LParen)?;
@@ -537,7 +568,7 @@ impl Parser {
         // ("No matching function [RETHROW] found"), so `rethrow` followed by `(`
         // is deliberately left to the expression path, where it reports an
         // undefined function the same way.
-        if self.check(&Token::Rethrow) && !matches!(self.peek(1), Token::LParen) {
+        if self.check(&Token::Rethrow) && !matches!(self.peek(1), Token::LParen) && !self.keyword_is_identifier_use() {
             self.advance();
             self.match_token(&Token::Semicolon);
             return Ok(CfmlNode::Statement(Statement::Rethrow(stmt_loc)));
@@ -559,11 +590,11 @@ impl Parser {
             return Ok(CfmlNode::Statement(Statement::Rethrow(stmt_loc)));
         }
 
-        if self.match_token(&Token::Return) {
+        if self.match_stmt_keyword(&Token::Return) {
             return Ok(CfmlNode::Statement(Statement::Return(self.parse_return()?)));
         }
 
-        if self.match_token(&Token::Break) {
+        if self.match_stmt_keyword(&Token::Break) {
             self.match_token(&Token::Semicolon);
             return Ok(CfmlNode::Statement(Statement::Break(Break {
                 label: None,
@@ -571,7 +602,7 @@ impl Parser {
             })));
         }
 
-        if self.match_token(&Token::Continue) {
+        if self.match_stmt_keyword(&Token::Continue) {
             self.match_token(&Token::Semicolon);
             return Ok(CfmlNode::Statement(Statement::Continue(Continue {
                 label: None,
@@ -579,7 +610,7 @@ impl Parser {
             })));
         }
 
-        if self.match_token(&Token::Function) {
+        if self.match_stmt_keyword(&Token::Function) {
             return Ok(CfmlNode::Statement(Statement::FunctionDecl(Box::new(FunctionDecl {
                 func: self.parse_function()?.build(),
             }))));
@@ -671,7 +702,7 @@ impl Parser {
             )));
         }
 
-        if self.match_token(&Token::Interface) {
+        if self.match_stmt_keyword(&Token::Interface) {
             return Ok(CfmlNode::Statement(Statement::InterfaceDecl(
                 Box::new(InterfaceDecl {
                     interface: self.parse_interface()?,
@@ -707,7 +738,7 @@ impl Parser {
         }
 
         // cfscript lock block: lock name="x" type="exclusive" timeout="5" { body }
-        if self.match_token(&Token::Lock) {
+        if self.match_stmt_keyword(&Token::Lock) {
             return self.parse_lock(stmt_loc);
         }
 
@@ -738,7 +769,7 @@ impl Parser {
             return self.parse_script_loop(stmt_loc);
         }
 
-        if self.match_token(&Token::Include) {
+        if self.match_stmt_keyword(&Token::Include) {
             // Script include has two forms:
             //   include "path";                          (bare expression)
             //   include template="path" [attr=val ...];  (attribute form)
@@ -781,8 +812,8 @@ impl Parser {
         // Lucee accepts (a soft keyword, like `include` above).
         if matches!(self.peek(0), Token::Import)
             && (matches!(self.peek(1), Token::String(_)) || self.is_identifier_like_at(1))
+            && self.match_stmt_keyword(&Token::Import)
         {
-            self.advance();
             // `import "java.lang.String";` (quoted) and the bare dotted form
             // `import java.lang.String;` / `import com.foo.*;` / `import java:java.util.List;`
             // are the same statement on Lucee (GH #357).
@@ -1656,7 +1687,7 @@ impl Parser {
         }
 
         // Handle 'savecontent variable="varname" { body }' in CFScript
-        if matches!(self.peek(0), Token::Identifier(ref s) if s.to_lowercase() == "savecontent") {
+        if matches!(self.peek(0), Token::Identifier(ref s) if s.to_lowercase() == "savecontent") && !self.keyword_is_identifier_use() {
             self.advance(); // consume 'savecontent'
             // Parse attributes: variable = "name"
             let mut var_target =
@@ -8459,6 +8490,9 @@ impl Parser {
                         | Token::Amp
                         | Token::AndKeyword
                         | Token::OrKeyword
+                        // `new.a = 1` / `new?.a`: a member access, never a class path.
+                        | Token::Dot
+                        | Token::QuestionDot
                 ) {
                     // `new` is followed by a value-terminator or binary operator,
                     // so it's a plain variable named `new` (Lucee/ACF allow this;
@@ -8494,6 +8528,13 @@ impl Parser {
                         location: self.current_location(),
                     })))
                 }
+            }
+            // `function.a` / `function = x`: a variable named `function`, not a closure.
+            Token::Function if matches!(self.peek(0), Token::Dot | Token::QuestionDot | Token::Equal) => {
+                Ok(Expression::Identifier(Identifier {
+                    name: self.consumed_keyword_name("function"),
+                    location: self.current_location(),
+                }))
             }
             Token::Function => self.parse_closure(),
             Token::LParen => {

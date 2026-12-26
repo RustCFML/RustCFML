@@ -12666,10 +12666,9 @@ impl CfmlVirtualMachine {
                         self.attach_session_scope();
                         self.get_session_scope()
                     } else if reserved && name_lower == "cookie" {
-                        self.globals
-                            .get("cookie")
-                            .cloned()
-                            .unwrap_or(CfmlValue::strukt(ValueMap::default()))
+                        // A missing scope (the CLI has none) is created once, so a
+                        // write through the handle and the next read see the same one.
+                        self.live_cookie_scope()
                     } else if reserved && name_lower == "server" {
                         CfmlValue::Struct(self.live_server_scope())
                     } else if scope_name_shadow_attempt
@@ -27681,6 +27680,20 @@ impl CfmlVirtualMachine {
         None
     }
 
+    /// The cookie scope, created (empty, flagged as the cookie scope) on first use
+    /// when the request has none, so every reader and writer shares one handle.
+    fn live_cookie_scope(&mut self) -> CfmlValue {
+        if let Some(c) = self.globals.get("cookie") {
+            return c.clone();
+        }
+        let scope = CfmlValue::strukt(ValueMap::default());
+        if let CfmlValue::Struct(ref st) = scope {
+            st.mark_cookie_scope();
+        }
+        self.globals.insert("cookie".to_string(), scope.clone());
+        scope
+    }
+
     fn scope_aware_load(
         &mut self,
         name: &str,
@@ -27744,6 +27757,13 @@ impl CfmlVirtualMachine {
         }
         if name_lower == "request" {
             return Some(CfmlValue::Struct(self.request_scope.clone()));
+        }
+        // `cookie` names the cookie scope for a bare read even when a local of that
+        // name exists (see the reserved-name rule in the LoadLocal arm); the write
+        // base must be the same scope, or `var cookie = {}; cookie.a = 1; return
+        // cookie.a` stored into the local and read from the scope.
+        if name_lower == "cookie" {
+            return Some(self.live_cookie_scope());
         }
         if name_lower == "server" {
             // `server.x = v` / `server[k] = v` load base: the live handle, so
