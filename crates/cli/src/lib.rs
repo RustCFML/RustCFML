@@ -1352,7 +1352,17 @@ fn configure_cfml_logging(cfconfig: &mut RustCfmlConfig, webroot: Option<&std::p
     cfconfig.logging.logs_directory = resolved.to_string_lossy().to_string();
 }
 
+/// What `System.exit` finishes before it ends the process: the same things a normal CLI run does
+/// right after the script returns (buffered `<cflog>` lines, upload temp files).
+fn cli_exit_finalizer() {
+    logging::flush_all();
+    cfml_vm::upload_temp::remove_outstanding_upload_temp_files();
+}
+
 fn execute_code_with_file(source: &str, debug: bool, source_file: Option<String>, bytecode_cache_dir: Option<PathBuf>) {
+    // One-shot script run: `System.exit(code)` is allowed here (and refused under --serve).
+    cfml_common::host_policy::enter_cli_script_mode();
+    cfml_common::host_policy::set_exit_finalizer(cli_exit_finalizer);
     // CLI mode: load .cfconfig.json once, attach via a minimal ServerState so
     // the VM picks up runtime knobs, datasource registry, and security flags.
     // Without this, CFML tests can't observe cfconfig effects.
@@ -5690,6 +5700,9 @@ fn compile_repl_line(source: &str, debug: bool) -> Result<cfml_codegen::Bytecode
 }
 
 fn run_repl(debug: bool) {
+    // `System.exit(code)` ends the session, as it ends a script run.
+    cfml_common::host_policy::enter_cli_script_mode();
+    cfml_common::host_policy::set_exit_finalizer(cli_exit_finalizer);
     println!("RustCFML REPL v{}", env!("CARGO_PKG_VERSION"));
     println!("Type 'exit' or 'quit' to exit\n");
 
@@ -6478,6 +6491,10 @@ fn run_embedded_cli(vfs: Arc<dyn Vfs>, base_dir: &str, entry: &str, file_count: 
 
     let mut extra_globals = ValueMap::default();
     extra_globals.insert("cli".to_string(), CfmlValue::strukt(cli_scope));
+
+    // A bundled CLI app is a one-shot script run too: `System.exit(code)` is allowed.
+    cfml_common::host_policy::enter_cli_script_mode();
+    cfml_common::host_policy::set_exit_finalizer(cli_exit_finalizer);
 
     // Execute
     match compile_and_run(
