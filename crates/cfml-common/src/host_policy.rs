@@ -19,6 +19,9 @@
 //!
 //! Both switches only ever turn ON: there is no way for application code to
 //! relax them once the process has started.
+//!
+//! The CLI script flag (see [`enter_cli_script_mode`]) is one-way too. Only the
+//! one-shot run paths set it, and each ends the process without ever serving.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +29,54 @@ use crate::vm::{CfmlError, CfmlErrorType};
 
 static SANDBOX: AtomicBool = AtomicBool::new(false);
 static HOST_READS_CONFINED: AtomicBool = AtomicBool::new(false);
+static CLI_SCRIPT: AtomicBool = AtomicBool::new(false);
+static EXIT_FINALIZER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Register what the host must finish before the process ends abruptly (`System.exit`): the CLI
+/// flushes its buffered logs, removes upload temp files, and so on. The first registration wins.
+pub fn set_exit_finalizer(f: fn()) {
+    let _ = EXIT_FINALIZER.set(f);
+}
+
+/// Run the host's exit finalizer, if one was registered.
+pub fn run_exit_finalizer() {
+    if let Some(f) = EXIT_FINALIZER.get() {
+        f();
+    }
+}
+
+/// Mark this process as a one-shot CLI script run (`rustcfml file.cfs`, `-c`, a bundled CLI app,
+/// `--repl`), as opposed to `--serve` or an MCP stdio server. Only then may `System.exit(code)` end the process.
+pub fn enter_cli_script_mode() {
+    CLI_SCRIPT.store(true, Ordering::Release);
+}
+
+/// Whether [`enter_cli_script_mode`] has been called.
+#[inline]
+pub fn is_cli_script_mode() -> bool {
+    CLI_SCRIPT.load(Ordering::Acquire)
+}
+
+static SANDBOX_ALLOWED_EXTENSIONS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Record the extensions a sandboxed PROCESS was allowed to load
+/// (`security.sandboxAllowExtensions` of the server-level or embedded config).
+/// A request VM that is sandboxed by that same process-level decision may call
+/// them; one sandboxed only by its application's config needs the extension in
+/// that config's list too.
+pub fn allow_extensions_in_sandbox(names: &[String]) {
+    if let Ok(mut w) = SANDBOX_ALLOWED_EXTENSIONS.write() {
+        *w = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    }
+}
+
+/// Whether the process-level sandbox allowed extension `name`.
+pub fn extension_allowed_in_sandbox(name: &str) -> bool {
+    SANDBOX_ALLOWED_EXTENSIONS
+        .read()
+        .map(|r| r.iter().any(|a| a.eq_ignore_ascii_case(name)))
+        .unwrap_or(false)
+}
 
 /// Refuse host writes and process execution for the rest of the process.
 pub fn enable_sandbox() {

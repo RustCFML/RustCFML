@@ -1,12 +1,7 @@
-use cfml_compiler::{parser::Parser, tag_parser};
+use cfml_compiler::{tag_ast, tag_parser};
 
 fn compile(source: &str) {
-    let script = if tag_parser::has_cfml_tags(source) {
-        tag_parser::tags_to_script_checked(source).unwrap()
-    } else {
-        source.to_string()
-    };
-    Parser::new(script).parse().unwrap();
+    tag_ast::program_from_source(source, "t.cfm").unwrap();
 }
 
 #[test]
@@ -69,20 +64,17 @@ fn nested_script_can_contain_another_island() {
 fn cfimport_prefix_survives_across_islands() {
     let source =
         r#"```<cfimport taglib="./tags" prefix="ui">``` x = 1; ```<ui:thing value="x"/>```"#;
-    let script = tag_parser::script_islands_checked(source).unwrap();
-    assert!(script.contains("thing.cfm"), "{script}");
-    Parser::new(script).parse().unwrap();
+    let program = tag_ast::program_from_source(source, "t.cfm").unwrap();
+    assert!(format!("{program:?}").contains("thing.cfm"), "the imported tag is a call to its template");
 }
 
 #[test]
 fn malformed_islands_are_compile_errors() {
-    let err = Parser::new("x=1;\n```<cfset y=2>".into())
-        .parse()
-        .unwrap_err();
-    assert!(err.message.contains("Unclosed tag island"), "{err:?}");
-    assert!(err.message.contains("line 2"), "{err:?}");
-    assert!(Parser::new("```<cfif true>```".into()).parse().is_err());
-    assert!(tag_parser::script_islands_checked("```<cfsavecontent variable='x'>```").is_err());
+    let err = tag_ast::parse_script("x=1;\n```<cfset y=2>", "t.cfc").unwrap_err().0;
+    assert!(err.contains("Unclosed tag island"), "{err:?}");
+    assert!(err.contains("line 2"), "{err:?}");
+    assert!(tag_ast::parse_script("```<cfif true>```", "t.cfc").is_err());
+    assert!(tag_ast::parse_script("```<cfsavecontent variable='x'>```", "t.cfc").is_err());
 }
 
 #[test]

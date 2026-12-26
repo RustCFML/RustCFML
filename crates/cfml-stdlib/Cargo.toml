@@ -17,6 +17,12 @@ license.workspace = true
 # generated notice churn on every version bump (breaking the CI staleness
 # gate on every release). Our own terms live in the top-level LICENSE.
 publish = false
+# Integration tests are modules of ONE target (tests/main.rs); see the note there.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [features]
 default = ["http", "database", "xml", "security", "smtp", "html", "zip_support", "yaml", "jsonschema", "image_support", "spreadsheet", "svg", "pdf", "markdown"]

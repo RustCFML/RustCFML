@@ -88,6 +88,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 | [127](#127) | Abstract/`final` functions and interface signatures are enforced at instantiation, with a few differences from Lucee | 🏗 edges |
 | [122](#122) | A page-level closure called on a later request has lost the page's `variables` | 🏗 open |
 | [123](#123) | A closure kept in a function local loses its captures when an inner closure calls it | ✅ resolved (v0.752.1) |
+| [134](#134) | `astFromString` / `astFromPath`: Lucee's contract, with some differences in shapes and positions | 🏗 open |
 | [125](#125) | `nullSupport` — real null values when on; the default is unchanged | 🏗 open |
 | [118](#118) | Markdown: safe by default (unlike BoxLang), reference links resolved | 🏗 by design |
 
@@ -334,7 +335,7 @@ in CLI mode and work under `--serve`); only the `<cflogin>` wrapper is not.
 ³ `createObject()` covers the same ground, including the Java shims.
 ⁴ RustCFML has native WebSocket support with a different surface — see `docs/websockets.md`.
 
-The list lives in `UNSUPPORTED_TAG_STATEMENTS` (`crates/cfml-compiler/src/parser.rs`).
+The list lives in `UNSUPPORTED_TAG_STATEMENTS` (`crates/cfml-script/src/parser.rs`).
 Implementing a tag means **deleting it from that list**;
 `tests/core/test_script_tag_statement_refusals.cfm` asserts the two syntaxes agree, so
 a stale entry fails the suite rather than quietly disabling the new support.
@@ -899,8 +900,23 @@ drive row iteration. Supported: per-row looping, `startrow`/`maxrows` (and
 `endrow` on `<cfloop>`), `#q.col#` row scalars, and
 `#q.currentRow#`/`#q.recordCount#`/`#q.columnList#`. `group` (control-break)
 output with a nested detail `<cfoutput>` or bare `<cfloop>` is supported,
-including multi-level grouping; `groupCaseSensitive` defaults to `Yes`
-(case-sensitive), matching the CFML spec.
+including multi-level grouping; `groupCaseSensitive` defaults to **no**
+(case-insensitive), as on Lucee 7.1.2. `startrow`, `maxrows` and (on
+`<cfloop>`) `endrow` window a grouped loop; the group the window's last row
+lands in is finished, as on Lucee (`endrow="2"` over groups at rows 1-3 and 4-6
+visits rows 1-3). `tests/tags/test_loop_group.cfm` and
+`test_loop_group_mixed.cfm` pin all of this against Lucee.
+
+The script form `loop query=q group="dept" { … }` (and `cfloop( query=q,
+group="dept" ) { … }`) is the same control break, with `groupCaseSensitive`,
+`startrow`, `endrow` and `maxrows` (an ungrouped script `loop query=` honours
+the window too). Its detail block is a bare `loop { }` (or `loop group="team" { }`
+for the next level) anywhere in the group's body, however deep inside an `if`,
+`try` or another loop; statements before and after it run once per group. A bare
+or group-only `loop` with no grouped loop to walk runs its body **once**, as on
+Lucee (it used to be an infinite loop, so a bare `loop { loop { } }` inside a
+grouped loop hung). `tests/tags/test_loop_group_script.cfm` pins this against
+Lucee 7.1.2.
 
 **Bare names (GH #544).** Inside any query loop a bare column, `currentRow`,
 `recordCount` or `columnList` reads the looping query's current row, as on
@@ -932,9 +948,19 @@ Known edges:
 
 | Behaviour | Notes |
 |---|---|
-| Nested detail block placement | The detail `<cfoutput>` must sit **directly** in the group body. Wrapping it in `<cfif>`/`<cfloop>` is not supported (the pre/detail/post split would straddle the control-flow block). |
-| Multiple sibling detail blocks | Only the **first** nested `<cfoutput>` at a given group level is treated as the detail loop; later siblings render once. |
-| `group` + `startrow`/`maxrows` | `startrow`/`maxrows` apply to the **non-grouped** form only; the grouped form ignores them. |
+| Detail block placement | The detail block (a `<cfoutput>` in a grouped `<cfoutput>`, a bare or `group=` `<cfloop>` in a grouped `<cfloop>`) may stand anywhere in the group body, inside a `<cfif>` or a tag of the other kind included: the body is walked once and the detail put where the block stands. |
+| Multiple sibling detail blocks | Only the **first** nested block of the grouped tag's own kind at a given group level is the detail loop; later siblings render once. |
+| Grouped `<cfoutput>` and `<cfloop>` in each other | Lucee walks a group with the nested tag of the **same kind** as the grouped tag. A `<cfloop>` with no loop form (bare, or with only `group=`) inside a grouped `<cfoutput>` runs its body **once**; a `<cfoutput group=>` without `query=` inside a grouped `<cfloop>` is plain output. RustCFML does the same (this was an error, `has no recognised loop form` or the misleading `No matching end tag found`, before). The results look odd (`<cfoutput query group>` containing `<cfloop group="team">` shows only the first team) but are Lucee's. |
+| Bare `<cfloop>` | Runs its body once (Lucee). One Lucee quirk is **not** copied: a bare `<cfloop>` inside an ungrouped `<cfloop query>` iterates the query rows from the current row on there. Here it runs once. |
+| Script `loop` group: detail block inside the detail block | Lucee resolves the group when the inner loop runs, so a bare `loop { }` (or `loop group="team" { }`) inside the detail walks the group again from the CURRENT row to the group's end. Here it runs **once**: the script form knows its group while the body is parsed, and a block nested in the detail has none of its own to walk. A function or closure body inside a grouped loop is the same (once). |
+| Script `loop` group: `continue` in the group body | `continue` in the group body (outside the detail loop) ends the whole loop on Lucee, after the groups before it. Here it moves to the next group. In the detail loop `continue` and `break` behave as on Lucee. |
+| Script `loop` group with `index=` / `item=` | Lucee refuses the combination at compile time (`Invalid combination of Attributes`). Here `group` is ignored and the query is walked row by row (as before). |
+| Script `loop` group: several detail loops | Every bare loop in the group body walks the group (Lucee), unlike the tag form, where only the first nested block does. |
+| Script `loop` group: `groupCaseSensitive` | Must be a literal (`true`, `"yes"`, `1`, …): a value computed at run time is a parse error. |
+| Script `loop` group: `maxrows` below 0 | `maxrows=-1` means "no limit" here (as on the tag form); Lucee runs no group. `startrow=0` is clamped to 1 here, Lucee throws. |
+| Script `loop query= startrow=` with `index=` / `item=` | The row window is not applied when the loop binds a row variable (it walks the whole query). |
+| `<cfloop group=>` holding a `<cfscript>` | A bare or group-only script `loop` in a `<cfscript>` directly in the group's body is the detail block (as on Lucee). The reverse (a tag island inside a script group loop) is not handled. |
+| `group="dept,team"` | A list is not two columns. Both engines throw (RustCFML: `Column [dept,team] not found`). Nest one group per column instead. |
 | Query of queries table names | Lucee resolves an UNSCOPED table name in a query of queries through the same lookup, so inside a loop whose query has a column of that name it finds the column's string and the query of queries throws. RustCFML resolves the table name as before and finds the query. Left as is: matching it would only turn working code into an error. A scoped name (`variables.t`) behaves the same on both engines. |
 
 <a id="14"></a>
@@ -4829,3 +4855,165 @@ Where RustCFML differs from Lucee (deliberately left as is):
 - **`Collections.unmodifiableList/Set(aCollectionShim)`** is a live read-only
   view; of a plain CFML array it is still that array (a CFML array has no
   read-only form), so `add` on it succeeds where Lucee throws.
+## 130. Bracket literals: `[a=1]` is an ordered struct; mixed `[1, a=2]` is not rejected 🏗
+
+Lucee parses every element of `[ ... ]` as a function argument. A first named
+argument (`k:v` or `k=v`) makes the literal an ordered struct, so `[a=1]`,
+`[a=1, b=2]` and `[a=1, b:2]` are ordered structs there. RustCFML now matches
+for a leading `identifier =` or `key:`; `[:]` and `[=]` are the empty ordered struct.
+
+- **Differs:** Lucee rejects a mixed literal at compile time (`[1, a=2]`: "no
+  named arguments are allowed" in an array; `["a"=1]`: invalid assignment
+  left-hand side). RustCFML keeps `[1, a=2]` as an array whose second element is
+  the assignment `a=2` (it assigns `a`), and `["a"=1]` as an array holding `1`.
+  Code that runs on Lucee never contains these, so only the error is missing.
+- A dotted key (`[a.b=1]`) is not recognised as a key and still parses as an assignment.
+
+## 128. Leaving an open output capture: `break`/`continue`/`return`/exception match Lucee; `cfabort` too; a page-level `cfexit` does not 🏗
+
+An output capture (`<cfsavecontent>`, `<cfsilent>`, a query or mail body) is closed whichever way its body is left, and
+what the body wrote is dropped with its `variable=` left unassigned, all as Lucee 7.1.2.191 does (probed):
+
+- `break` / `continue`: codegen registers every capture in the same stack as open custom tags and emits `AbandonCapture`
+  before the jump (`crates/cfml-codegen`, test `tests/tags/test_capture_break_continue.cfm`). A `finally` opened inside the
+  capture runs first, its output going with the dropped body; one opened outside runs after.
+- `return`, and an exception caught outside the capture: the VM unwinds the buffers (frame exit, `restore_capture_state`).
+- `cfabort`: the page text is kept and every open capture is flushed into its enclosing buffer, innermost first, so
+  `before|<cfsavecontent>a<cfabort>…` prints `before|a`. A `<cfsilent>` body is dropped. (`crates/cfml-vm/tests/capture_unwind.rs`)
+- A `<cfexit method="exittemplate">` inside an `<cfinclude>`d page ends just that include, as in Lucee.
+
+Still different: a `<cfexit method="exittemplate">` at page level inside an open capture. Lucee prints what the capture had
+written (`a` for `<cfsavecontent>a<cfexit …>b</cfsavecontent>`); RustCFML drops it, because the frame that owns the exit
+discards the buffers it opened. Fixing it means recording each frame's capture depth on every call, which is a cost the
+call path does not otherwise pay. Rare in practice; not done.
+
+## 133. Tag error wording: the tag front-end's own, with the tag's line and column 🏗
+
+Every tag handler of the front-end is total, so a malformed tag reports what the front-end found, not what
+the retired text lowering used to print when it parsed the generated script. What changed:
+
+- A result / target attribute that is not a variable: `<cfhttp>: result="f()" is not a variable`, with
+  `[line L, col C]` of the tag (one wording for cfparam, cfdirectory, cfhttp, cfimage, cffile, cfinvoke, cfzip,
+  cfexecute, cfsavecontent).
+- An attribute value that does not parse: the parser's message at the tag's position. The column is the tag's
+  start, not the offset inside the attribute value.
+- `<cfstatic>` outside a `<cfcomponent>` is a compile error (`<cfstatic> is only allowed inside <cfcomponent>`);
+  the lowering produced a bare `static { ... }` block that the script parser then did not place anywhere.
+- A body tag with no closer keeps Lucee's `No matching end tag found for tag [x]`.
+
+- `<cfproperty>` outside a `<cfcomponent>` is the same kind of error (`<cfproperty> is only allowed inside
+  <cfcomponent>`); the lowering wrote a bare `property …;` that the script parser did not place either.
+- A `<cffunction>` with no `name` is `<cffunction> needs a name`.
+
+`crates/cfml-compiler/tests/tag_errors.rs` pins these. Nothing is lowered to script text any more: `<cfloop>` in all its
+forms and `<cfoutput query=...>` are built as nodes too (`tag_ast/loops.rs`, constructors in `tag_build.rs`), with the
+same bytecode as the text they replaced (`crates/cfml-vm/tests/fixtures/tag_loops/` pins every form). What changed on
+the way:
+
+- `<cfloop array="…">` with neither `item` nor `index` is a compile error (`<cfloop> array requires an item or index
+  attribute`). The lowering threw at run time and left the body unreachable behind a stray `}`.
+- `<cfoutput query="q" encodeFor="html">` encodes the `#expr#` of its body, as the plain `<cfoutput encodeFor>` does.
+  The lowering pushed the encoding only while it lowered the open tag, so the body, built after it, was not encoded.
+- A loop variable that is not a variable (`index="a b"`, `item="f()"`) reads `Parse error [line L, col C]: <cfloop>:
+  index="a b" is not a variable`, as for the result attributes above.
+- `<cfoutput group="x">` with no `query` is plain output, as before; the `group` is ignored.
+- Existing limit, unchanged: `<cfloop file=…>` reads its `file` as an expression (`file="#path#"`), so a literal path
+  (`file="/tmp/x.txt"`) is a parse error; `list=` is the one attribute read as a literal when it has no `#`.
+
+Declarations: a component's, interface's and property's `name`-less / filename-named header, and the order of the
+attributes that become metadata, now follow the tag's source order for every attribute (the lowering wrote a component's
+attributes in `HashMap` order, so two runs could differ). A `<cffunction>` / `<cfargument>` attribute whose value held
+`##` or a `#expr#` reaches the metadata as written for a function (`hint="a ## b"` stays `a ## b`) and with `##` read as
+one `#` for a component, interface, property or argument annotation, as the generated script's string literal made it.
+## 134. `astFromString` / `astFromPath`: Lucee's contract, with some differences in shapes and positions 🏗
+
+Both functions exist and follow Lucee 7.1's contract: a `Program` struct with `type`, `sourceType`
+(`"tag"` or `"script"`), a `body` array, `start` / `end` of `{ line, column, offset }` (line 1-based,
+column 0-based, offset in **code points**, see below), and a string `type` on every node. `astFromString`'s `mode`
+defaults to `"tag"` and an unknown mode is an error, as in Lucee. Identifier names are upper-cased and
+`dotNotationUpperCase` is `true`, as Lucee reports them.
+
+What still differs:
+
+- **Tag mode returns `CFMLTag` nodes**, from a parse-only pass over the tag stream (not from the lowering that
+  compiles the template): `name`, `nameSpace`, `fullname`, ordered `attributes` and a `body` block holding the
+  nested tags and text, with positions. Shapes were probed on Lucee 7.1.2.191 and are asserted on both engines.
+  What differs: Lucee types some attribute values by the tag's definition (`from="1"` is a `NumberLiteral`
+  there, a `StringLiteral` here); attribute nodes carry no `start` / `end`; a tag that takes a body but is
+  written without one (`<cfparam>`) has an empty `body` in Lucee and none here; `cfif` / `cfelseif` conditions
+  are not wrapped in a boolean `CastExpression` the way Lucee wraps a bare identifier; a mixed
+  `"text #expr# text"` attribute value is one `StringLiteral` (Lucee builds a concatenation); the engine's
+  statement tree for a template (what `parse_template` builds for compilation) is not exposed.
+- **Field names** beyond the shared contract are RustCFML's. The node types and fields probed on Lucee
+  7.1.2.191 (`IfStatement.test/consequent/alternate`, `CallExpression.callee/arguments`,
+  `AssignmentExpression.left/right/operator`, `TryStatement.handlers/finalizer`, ...) follow Lucee; the rest
+  (`CastExpression` wrappers around conditions and operands, `isBuiltIn`, parameter and function-declaration
+  extras) are best-effort.
+- **Operators and literals follow Lucee** (verified on 7.1.2.191, asserted on both engines in
+  `tests/stdlib/test_ast_functions.cfm`): `&&`/`and`, `||`/`or`, `xor`, `eqv`, `imp` and `?:` are
+  `BinaryExpression` (operators `AND` `OR` `XOR` `EQV` `IMP` `ELVIS`; there is no `LogicalExpression` or
+  `ElvisExpression`); operators are spelled `MULTIPLY` `DIVIDE` `MODULUS` `EXPONENT` `STRICT_EQ` `STRICT_NEQ`
+  `CONTAINS` `NOT_CONTAINS`, unary minus is `NEGATE`. `NumberLiteral` has `raw` and `value`; `StringLiteral` has
+  `value`, `raw` and `quoteChar`; `BooleanLiteral` / `NullLiteral` have no `raw`. Lucee's `raw` is NOT the source
+  slice: a number's is the source with `e` lower-cased and a leading `0` supplied (`.5` is `0.5`, `1E3` is `1e3`;
+  `007`, `1.50`, `1e+3` unchanged), a string's is always double-quoted with `"` doubled (`'s'` is `"s"`; the
+  original quote is in `quoteChar`). RustCFML reproduces that. Still different: Lucee wraps operands of `&&`,
+  `!`, `?:` tests and `if`/`while` conditions in a boolean `CastExpression`, and `-a` / `+a` operands in a
+  number cast (not done here); folds `!true` to a literal (here a `UnaryExpression`); a minus written directly against a number (`-3600`, `a - -3`) is ONE `NumberLiteral` over `-3600` here too (`value` negative, `raw` `"-3600"`; `- 3600`, `-(3600)` and `-x` stay a `UnaryExpression`, the value layer only: bytecode is unchanged); spells compound assignment in expression position `PLUS_ASSIGN` / `MINUS_ASSIGN` / ... (here it is lowered to
+  `ASSIGN` of a `BinaryExpression`), and optional chaining `optional: true` (here `nullSafe`). `0x1F` does not parse in Lucee 7.1.2.191, so its `raw` is unknown.
+- **Start positions:** an `IfStatement` starts at `if` (Lucee: at the condition); an `else if` arm at its
+  `else`.
+- **Offsets and columns are code points**, not UTF-16 units. Strings count UTF-16 units since §124 (`len()` / `mid()`
+  like Lucee), so after a character past U+FFFF (an emoji: one code point, two units) an AST offset is smaller than
+  `mid()`'s index, and smaller than Lucee's own offset, which is in UTF-16 units. `mid(src, start.offset + 1, ...)` is the
+  node's text only for sources without such characters; otherwise convert the offset to a unit index first. A leading BOM is not counted.
+- **Extents are the construct's own** (`crates/cfml-ast/src/ast.rs` has the rules; the test
+  `crates/cfml-compiler/tests/ast_extents.rs` walks every node of the repository's templates and components):
+  `end` is exclusive; whether a statement includes its trailing `;` is per kind, as Lucee 7.1.2.191's
+  `astFromString` has it (probed kind by kind, `Parser::statement_span`): an expression statement (a call, an
+  assignment, `x++`, `var x = 1;`) ends BEFORE the `;`, and is its expression, BARE in the body (no `ExpressionStatement`
+  around a script statement, as Lucee lists it: Lucee wraps only output text and `#..#`, which a template tree here wraps
+  too). The statement's extent is the expression's, except for a parenthesised statement (`(foo());`), whose wider
+  extent is kept on the node as `statementStart` / `statementEnd`;
+  `return`, `break`, `continue`, `throw`, `include`, `import`, `var x;` (no initialiser), `param`, `abort`,
+  `exit`, a script-form tag (`location url="x";`, a bare `CallExpression` whose extent includes the `;`) and a property keep the `;`; a block ends at its `}` and a
+  `;` after it is not part of it. Still different from Lucee: its `end` runs on over whitespace and comments
+  that precede the `;` (`x = 1 /* c */ ;` ends at the `;`; here at `1`) and, when there is NO `;`, over the
+  rest of the line (`x = 1` + newline ends after the newline; here at `1`); its `do { } while (x);` has no
+  `start` and ends before the `)`, here it spans `do` through the `;`; `cfhttp(url="x");` (the call spelling of
+  a tag) is a CFMLTag that keeps the `;`, here a plain call that does not; `#...#` delimiters and grouping
+  parentheses are not part of the expression inside them; a binary, ternary, call, member or postfix node
+  starts where its leftmost operand starts; a `Program` covers the whole source. Where it still falls short:
+  an `else if` arm spans through the end of its chain (it is the `alternate` of the arm before it); a unary
+  plus (`+x`) is a `UnaryExpression` at the `+` with operator `UNARY_PLUS` (Lucee 7.1 / 8.0 position it too; its operator
+  spelling is not probed: `PLUS` here is the binary operator), compiled to its operand alone; the method name of `a.b()` has no
+  extent of its own; a node a script-form tag
+  (`transaction {}`, `mail … {}`, `query … {}`, `http`, `zip`, `invoke`, `storedproc`, `loop`) lowers to (`param`, `lock`,
+  `savecontent`, `setting`, `thread`, `abort`, `exit`, `location`, `header`, `content` and the other call-shaped tag
+  statements are `CFMLTag` nodes with positioned `Attribute` children, as Lucee reports them), and the expressions the tag front-end parses from a tag's
+  attributes (`<cfloop to="#n#">` in a template with ```` ``` ```` islands, a tag in a `<cfscript>` island), carry
+  the extent of the whole statement or opening tag they stand for, and a node the engine invented has
+  `generated: true` (`if`, `try`) or no `start`/`end` at all.
+- **Nodes without a position:** a `BlockStatement`, a callee `MemberExpression` and its method name, a `catch`
+  parameter, a tag `Attribute` and the value of a bare declaration attribute have no `start` / `end`. The
+  nested `IfStatement` of an `else if` starts at its `else` and spans to the end of the chain.
+- `astFromPath` reads the file like `include` does and picks the mode like the compiler (`.cfm`, or any
+  file containing CFML tags, is a template). Lucee requires the path to map to a mapping.
+- `astFromPath` is a file read: `security.disallowedFunctions` containing `fileRead` refuses it too, and
+  `--sandbox` serves it from the virtual filesystem like `fileRead`.
+- **A tag island is not a `TagIsland` node yet.** Lucee 7.1.2.191 reports a ```` ``` ```` island as a `TagIsland` whose body
+  holds the tags it wrote as `CFMLTag` nodes (an extension tag included, with `extension` here). `astFromString` /
+  `astFromPath` show the statements the tag front end builds for the island instead, so a tag in an island appears as the
+  runtime call it lowers to (`__WRITETEXT`, `__CFTAG_START`) and not as a `CFMLTag`. It is the same for a built-in tag
+  (`<cfset>`) as for an extension one; a `<cfscript>` body in a *tag-mode* template is read the same way. Open; the fix is
+  to build the island from the tag tree (`tag_tree.rs`) and wrap it in a `TagIsland` node.
+- **`<cfimport>` is refused** (`<cfimport> is not supported when parsing to an AST`). Lucee resolves the
+  taglib against its own mappings at parse time and fails on any other path (probed on 7.1.2.191: a missing
+  directory, an existing directory with no tags and a `.jar` all fail the same way); RustCFML's preprocessor
+  reads the host directory, which a parse must not do. A template that imports a taglib the way Lucee
+  accepts it cannot be parsed here.
+- Sources over 8 MiB are refused; tag nesting past 64 is refused (as the preprocessor does).
+
+Cross-engine tests assert the shared contract only; the rest is `isRustCFML()`-guarded in
+`tests/stdlib/test_ast_functions.cfm`.
+

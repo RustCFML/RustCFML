@@ -115,6 +115,17 @@ enum StructKeyNode {
     Branch(Vec<(StructKey, StructKeyNode)>),
 }
 
+/// One open body in [`CfmlCompiler::tag_pair_stack`].
+#[derive(Debug, Clone, Copy)]
+enum TagPair {
+    /// A custom tag with a body; the instruction index its `TagLoopBack` rewinds to.
+    Custom(usize),
+    /// An output capture. `finally_depth` is `finally_stack.len()` when it
+    /// opened: a `finally` above that depth runs INSIDE the capture, so a jump
+    /// out of both runs it before the capture is abandoned.
+    Capture { finally_depth: usize, try_depth: usize },
+}
+
 pub struct CfmlCompiler {
     pub program: BytecodeProgram,
     /// Stack of (break_placeholder_indices, continue_placeholder_indices,
@@ -133,12 +144,15 @@ pub struct CfmlCompiler {
     /// jumping, exactly as a `return` does. Skipping them left a transaction
     /// neither committed nor rolled back (GH #308).
     loop_stack: Vec<(Vec<usize>, Vec<usize>, bool, usize, usize, usize)>,
-    /// Custom-tag pairs currently open in the statement stream, innermost last;
-    /// each entry is the instruction index of that pair's body. Pushed by a
-    /// lowered `__cfcustomtag_start(...)` statement and popped by its matching
-    /// `__cfcustomtag_end()`. Saved/restored across nested function bodies so a
-    /// UDF declared inside a tag body never sees the enclosing pair.
-    tag_pair_stack: Vec<usize>,
+    /// Bodies currently open in the statement stream, innermost last: custom
+    /// tags (the instruction index of the pair's body, pushed by a lowered
+    /// `__cfcustomtag_start(...)` statement and popped by its matching
+    /// `__cfcustomtag_end()`) and output captures (`<cfsavecontent>`, `<cfsilent>`,
+    /// a query or mail body: pushed when the `__cfsavecontent_start(...)` call is
+    /// compiled, popped with its `__cfsavecontent_end()`). A `break`/`continue`
+    /// abandons the ones it jumps out of. Saved/restored across nested function
+    /// bodies so a UDF declared inside a body never sees the enclosing pair.
+    tag_pair_stack: Vec<TagPair>,
     /// Stack of enclosing `finally` bodies (one entry per enclosing
     /// try-with-finally / `lock {}`, innermost last). A `return` must run ALL of
     /// them (innermost first) before the Return op exits the function, since the
@@ -394,7 +408,7 @@ pub struct BytecodeFunction {
     /// string `[runtime expression]`. The default is otherwise compiled into
     /// the frame prologue, which reflection has no way to read back — so
     /// `getMetaData(cfc).functions[n].parameters[m].default` was simply absent
-    /// (GH #399). See [`cfml_compiler::ast::Param::metadata_default`].
+    /// (GH #399). See [`cfml_compiler::param_metadata_default`].
     pub param_defaults: Vec<Option<cfml_common::dynamic::CfmlValue>>,
     /// True when this function is a component method (declared inside a CFC
     /// body). Lucee/ACF allow component methods to shadow built-in function
@@ -1638,6 +1652,15 @@ pub enum BytecodeOp {
     // this.__rust_extends, calls it, and stores the new NativeObject on
     // this.__super (replacing any default-constructed one). Pushes Null.
     CallRustSuperCtor(usize),
+
+    /// Abandon the innermost `n` open output captures (`<cfsavecontent>`,
+    /// `<cfsilent>`, a query or mail body): discard each captured buffer and
+    /// restore the enclosing one. Emitted before a `break`/`continue` that jumps
+    /// out of a capture body, where the matching `__cfsavecontent_end()` will
+    /// never run, so the buffer would stay open and swallow the rest of the
+    /// page. The capture's `variable=` is left unassigned, as in Lucee.
+    /// Last in the enum so the variants before it keep their serialized index.
+    AbandonCapture(usize),
 }
 
 impl BytecodeOp {
@@ -1844,11 +1867,12 @@ impl BytecodeOp {
             Self::ForInStep(..) => 134,
             Self::ApplyParamDefault(..) => 135,
             Self::TakeProperty(..) => 136,
+            Self::AbandonCapture(..) => 137,
         }
     }
 
     /// Variant names, indexed by [`Self::census_index`].
-    pub const CENSUS_NAMES: [&'static str; 137] = [
+    pub const CENSUS_NAMES: [&'static str; 138] = [
         "Null",
         "True",
         "False",
@@ -1986,6 +2010,7 @@ impl BytecodeOp {
         "ForInStep",
         "ApplyParamDefault",
         "TakeProperty",
+        "AbandonCapture",
     ];
 }
 
@@ -2360,14 +2385,103 @@ impl CfmlCompiler {
     /// Check if an expression is a call to a known mutating function with a simple
     /// variable as the first argument. Returns the variable name for write-back.
     /// e.g. structAppend(myStruct, other) → Some("myStruct")
-    /// Emit an `AbandonTagPairs` for every custom-tag pair opened since
-    /// `entry_depth` and still open here. No-op when none are (the overwhelmingly
-    /// common case), so ordinary `break`/`continue` codegen is unchanged.
-    fn emit_abandon_tag_pairs(&self, entry_depth: usize, instructions: &mut Vec<BytecodeOp>) {
-        let open = self.tag_pair_stack.len().saturating_sub(entry_depth);
-        if open > 0 {
-            instructions.push(BytecodeOp::AbandonTagPairs(open));
+    /// Unwind for a `break`/`continue` leaving the frame entered at `pair_depth`
+    /// / `finally_depth`: abandon every custom-tag pair and output capture opened
+    /// since and still open here, and run the `finally` blocks it escapes.
+    ///
+    /// Innermost first. A `finally` that opened inside a capture runs while the
+    /// capture is still open (its output belongs to the discarded body, as in
+    /// Lucee); one that opened outside it runs after. Custom-tag pairs keep their
+    /// older order (abandoned first, every finally after). No-op when nothing is
+    /// open, the overwhelmingly common case, so ordinary `break`/`continue`
+    /// codegen is unchanged.
+    fn emit_unwind(
+        &mut self,
+        pair_depth: usize,
+        finally_depth: usize,
+        try_depth: usize,
+        instructions: &mut Vec<BytecodeOp>,
+    ) {
+        let pairs: Vec<TagPair> = self.tag_pair_stack.get(pair_depth..).map(|p| p.to_vec()).unwrap_or_default();
+        let mut finally_cur = self.finally_stack.len();
+        // The `TryEnd`s the ranges emit pop `open_tries`; restore it afterwards.
+        let saved_tries = self.open_tries.clone();
+        // Pending run of abandons of one kind: (is_capture, count).
+        let mut run: Option<(bool, usize)> = None;
+        let flush = |run: &mut Option<(bool, usize)>, instructions: &mut Vec<BytecodeOp>| {
+            if let Some((is_capture, n)) = run.take() {
+                instructions.push(if is_capture { BytecodeOp::AbandonCapture(n) } else { BytecodeOp::AbandonTagPairs(n) });
+            }
+        };
+        for pair in pairs.iter().rev() {
+            let is_capture = matches!(pair, TagPair::Capture { .. });
+            if let TagPair::Capture { finally_depth: opened_at, try_depth: tries_at } = pair {
+                if finally_cur > *opened_at {
+                    flush(&mut run, instructions);
+                    self.emit_finally_range(*opened_at, finally_cur, *tries_at, instructions);
+                    finally_cur = *opened_at;
+                }
+            }
+            run = match run {
+                Some((k, n)) if k == is_capture => Some((k, n + 1)),
+                other => {
+                    let mut other = other;
+                    flush(&mut other, instructions);
+                    Some((is_capture, 1))
+                }
+            };
         }
+        flush(&mut run, instructions);
+        self.emit_finally_range(finally_depth, finally_cur, try_depth, instructions);
+        self.open_tries = saved_tries;
+    }
+
+    /// Emit, innermost first, the `finally` bodies `finally_stack[from..to]`, and
+    /// a `TryEnd` for each open `try` handler above `try_depth` that the jump
+    /// leaves. The runtime jump runs neither, so without this a `break` out of a
+    /// `transaction { }` / `lock { }` / `try {} finally {}` skipped the cleanup
+    /// entirely (GH #308) and a handler leaked to catch an unrelated later
+    /// exception. Pops `open_tries` as it emits; the caller restores it.
+    fn emit_finally_range(&mut self, from: usize, to: usize, try_depth: usize, instructions: &mut Vec<BytecodeOp>) {
+        // Detach the finallys so a `return`/`rethrow` inside one does not re-emit
+        // the very finally that contains it (as the `return` path does).
+        let saved = std::mem::take(&mut self.finally_stack);
+        let to = to.min(saved.len());
+        // Interleave innermost first: a try's `TryEnd` precedes its own finally
+        // (the finally runs outside the handler) but follows every inner one.
+        for i in (from..to).rev() {
+            while self.open_tries.len() > try_depth
+                && self
+                    .open_tries
+                    .last()
+                    .is_some_and(|&(m, has_fin)| m > i || (m == i && has_fin))
+            {
+                self.open_tries.pop();
+                instructions.push(BytecodeOp::TryEnd);
+            }
+            for st in &saved[i] {
+                self.compile_statement(st, instructions);
+            }
+        }
+        while self.open_tries.len() > try_depth {
+            self.open_tries.pop();
+            instructions.push(BytecodeOp::TryEnd);
+        }
+        self.finally_stack = saved;
+    }
+
+    /// `Some(true)` for a call to `__cfsavecontent_start`, `Some(false)` for
+    /// `__cfsavecontent_end`: the engine's output-capture pair.
+    fn capture_call(call: &FunctionCall) -> Option<bool> {
+        if let Expression::Identifier(ident) = &*call.name {
+            if ident.name.eq_ignore_ascii_case("__cfsavecontent_start") {
+                return Some(true);
+            }
+            if ident.name.eq_ignore_ascii_case("__cfsavecontent_end") {
+                return Some(false);
+            }
+        }
+        None
     }
 
     /// `Some(true)` for a lowered `__cfcustomtag_start(...)` statement,
@@ -3098,7 +3212,8 @@ impl CfmlCompiler {
     }
 
     fn stmt_line(stmt: &Statement) -> Option<usize> {
-        Self::stmt_line_u32(stmt).map(|l| l as usize)
+        // Line 0 is `SourceLocation::SYNTHETIC`: generated code has no line.
+        Self::stmt_line_u32(stmt).filter(|&l| l != 0).map(|l| l as usize)
     }
 
     fn stmt_line_u32(stmt: &Statement) -> Option<u32> {
@@ -3134,44 +3249,6 @@ impl CfmlCompiler {
     /// finallys first, exactly like a bare `return;`. Emitting an unpatched
     /// `Jump(0)` instead (the old behavior) looped back to the closure's first
     /// instruction and spun the CPU forever.
-    /// Emit, innermost first, the `finally` bodies opened between the jump site
-    /// and the loop/switch frame a `break`/`continue` targets. The runtime jump
-    /// does not run them, so without this a `break` out of a
-    /// `transaction { }` / `lock { }` / `try {} finally {}` skipped the cleanup
-    /// entirely — the transaction was neither committed nor rolled back and its
-    /// connection stayed open for the rest of the request (GH #308).
-    fn emit_finallys_above(
-        &mut self,
-        frame_depth: usize,
-        try_depth: usize,
-        instructions: &mut Vec<BytecodeOp>,
-    ) {
-        // Interleave innermost first: a try's `TryEnd` precedes its own finally
-        // (the finally runs outside the handler) but follows every inner one.
-        let saved_tries_len = self.open_tries.clone();
-        let saved = std::mem::take(&mut self.finally_stack);
-        for i in (frame_depth..saved.len()).rev() {
-            while self.open_tries.len() > try_depth
-                && self
-                    .open_tries
-                    .last()
-                    .is_some_and(|&(m, has_fin)| m > i || (m == i && has_fin))
-            {
-                self.open_tries.pop();
-                instructions.push(BytecodeOp::TryEnd);
-            }
-            for s in &saved[i] {
-                self.compile_statement(s, instructions);
-            }
-        }
-        while self.open_tries.len() > try_depth {
-            self.open_tries.pop();
-            instructions.push(BytecodeOp::TryEnd);
-        }
-        self.finally_stack = saved;
-        self.open_tries = saved_tries_len;
-    }
-
     fn emit_break_out_of_closure(&mut self, instructions: &mut Vec<BytecodeOp>) {
         if !self.finally_stack.is_empty() {
             let saved = std::mem::take(&mut self.finally_stack);
@@ -3235,11 +3312,15 @@ impl CfmlCompiler {
                     self.compile_expression(&expr_stmt.expr, instructions);
                     if is_start {
                         instructions.push(BytecodeOp::Pop);
-                        self.tag_pair_stack.push(instructions.len());
+                        self.tag_pair_stack.push(TagPair::Custom(instructions.len()));
                     } else {
                         match self.tag_pair_stack.pop() {
-                            Some(body_start) => {
+                            Some(TagPair::Custom(body_start)) => {
                                 instructions.push(BytecodeOp::TagLoopBack(body_start))
+                            }
+                            Some(other) => {
+                                self.tag_pair_stack.push(other);
+                                instructions.push(BytecodeOp::Pop);
                             }
                             // Unbalanced (an `__cfcustomtag_end()` with no start
                             // in this statement stream) — emit the plain Pop and
@@ -3666,17 +3747,13 @@ impl CfmlCompiler {
                 self.compile_switch(switch_stmt, instructions);
             }
             Statement::Break(_) => {
-                if let Some(entry_depth) = self.loop_stack.last().map(|c| c.3) {
-                    // Jumping out of any custom-tag bodies opened inside this
-                    // loop: their `__cfcustomtag_end()` will never run, so
+                if let Some((entry_depth, finally_depth, try_depth)) = self.loop_stack.last().map(|c| (c.3, c.4, c.5)) {
+                    // Jumping out of any custom-tag or capture bodies opened
+                    // inside this loop: their end call will never run, so
                     // abandon them here or their captured output buffers leak
-                    // and swallow the rest of the page.
-                    self.emit_abandon_tag_pairs(entry_depth, instructions);
-                }
-                if let Some((finally_depth, try_depth)) =
-                    self.loop_stack.last().map(|c| (c.4, c.5))
-                {
-                    self.emit_finallys_above(finally_depth, try_depth, instructions);
+                    // and swallow the rest of the page; and run the finallys
+                    // the jump escapes (GH #308).
+                    self.emit_unwind(entry_depth, finally_depth, try_depth, instructions);
                 }
                 if let Some(loop_ctx) = self.loop_stack.last_mut() {
                     // Push a placeholder jump that will be patched to the loop exit.
@@ -3696,15 +3773,10 @@ impl CfmlCompiler {
             Statement::Continue(_) => {
                 // `continue` targets the enclosing LOOP, not a `switch` it sits
                 // inside (a switch has no loop semantics). Skip switch frames.
-                if let Some(entry_depth) =
-                    self.loop_stack.iter().rev().find(|c| c.2).map(|c| c.3)
+                if let Some((entry_depth, finally_depth, try_depth)) =
+                    self.loop_stack.iter().rev().find(|c| c.2).map(|c| (c.3, c.4, c.5))
                 {
-                    self.emit_abandon_tag_pairs(entry_depth, instructions);
-                }
-                if let Some((finally_depth, try_depth)) =
-                    self.loop_stack.iter().rev().find(|c| c.2).map(|c| (c.4, c.5))
-                {
-                    self.emit_finallys_above(finally_depth, try_depth, instructions);
+                    self.emit_unwind(entry_depth, finally_depth, try_depth, instructions);
                 }
                 if let Some(loop_ctx) = self.loop_stack.iter_mut().rev().find(|c| c.2) {
                     let idx = instructions.len();
@@ -3820,6 +3892,12 @@ impl CfmlCompiler {
             let mut end_jumps = vec![jump_end_idx];
 
             for (_i, else_if) in if_stmt.else_if.iter().enumerate() {
+                // An `else if` condition runs on a line of its own; without this
+                // an error in it, or a sample taken there, reports the last
+                // statement of the arm before it.
+                if !else_if.location.is_synthetic() {
+                    instructions.push(BytecodeOp::LineInfo(else_if.location.start.line as usize, 0));
+                }
                 let jf_idx = self.emit_cond_jump_false(&else_if.condition, instructions);
 
                 for s in &else_if.body {
@@ -4521,6 +4599,8 @@ impl CfmlCompiler {
                 then_branch: vec![Statement::Break(Break { label: None, location: loc })],
                 else_if: Vec::new(),
                 else_branch: None,
+                else_location: None,
+                generated: false,
                 location: loc,
             })),
             // The loop variable is assigned exactly as the source spells it, so
@@ -4548,6 +4628,8 @@ impl CfmlCompiler {
                     expr: call("__cfloop_file_close", vec![ident(&handle)]),
                     location: loc,
                 })]),
+                finally_location: Some(cfml_common::position::SourceLocation::SYNTHETIC),
+                generated: false,
                 location: loc,
             }),
             instructions,
@@ -5339,7 +5421,7 @@ impl CfmlCompiler {
                     .map(|(_, v)| v.clone())
             }),
             param_annotations: func.params.iter().map(|p| p.annotations.clone()).collect(),
-            param_defaults: func.params.iter().map(|p| p.metadata_default()).collect(),
+            param_defaults: func.params.iter().map(cfml_compiler::param_metadata_default).collect(),
             is_component_method: self.in_component_method,
             access: match func.access {
                 AccessModifier::Private => cfml_common::dynamic::CfmlAccess::Private,
@@ -6032,6 +6114,23 @@ impl CfmlCompiler {
     }
 
     fn compile_expression(&mut self, expr: &Expression, instructions: &mut Vec<BytecodeOp>) {
+        self.compile_expression_inner(expr, instructions);
+        // An output capture is open from its start call to its end call: track it
+        // so a `break`/`continue` out of the body can abandon it.
+        if let Expression::FunctionCall(call) = expr {
+            match Self::capture_call(call) {
+                Some(true) => self.tag_pair_stack.push(TagPair::Capture { finally_depth: self.finally_stack.len(), try_depth: self.open_tries.len() }),
+                Some(false) => {
+                    if matches!(self.tag_pair_stack.last(), Some(TagPair::Capture { .. })) {
+                        self.tag_pair_stack.pop();
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn compile_expression_inner(&mut self, expr: &Expression, instructions: &mut Vec<BytecodeOp>) {
         match expr {
             Expression::Literal(lit) => match &lit.value {
                 LiteralValue::Null => instructions.push(BytecodeOp::Null),
@@ -6422,6 +6521,9 @@ impl CfmlCompiler {
                             instructions.push(BytecodeOp::Add);
                         }
                     }
+                    // `+x` is the identity: the operand and nothing else (as before the
+                    // parser kept the node), so the bytecode is that of `x`.
+                    UnaryOpType::Plus => self.compile_expression(&unary.operand, instructions),
                     _ => {
                         self.compile_expression(&unary.operand, instructions);
                         let op = match unary.operator {
@@ -6623,6 +6725,12 @@ impl CfmlCompiler {
                 instructions.push(BytecodeOp::GetIndex);
             }
             Expression::FunctionCall(call) => {
+                // `throw(message=…, type=…)`: the VM's throw intercept takes its attributes in a
+                // fixed positional order; the AST keeps them as written.
+                if let Some(positional) = throw_named_to_positional(call) {
+                    self.compile_expression_inner(&Expression::FunctionCall(Box::new(positional)), instructions);
+                    return;
+                }
                 // Special-case: super(args) — explicit Rust-parent ctor call from
                 // inside a CFC init() method. Compile args then emit a dedicated
                 // op that re-runs the registered constructor and replaces
@@ -7142,7 +7250,7 @@ impl CfmlCompiler {
                         .find(|(k, _)| k.eq_ignore_ascii_case("returntype"))
                         .map(|(_, v)| v.clone()),
                     param_annotations: closure.params.iter().map(|p| p.annotations.clone()).collect(),
-                    param_defaults: closure.params.iter().map(|p| p.metadata_default()).collect(),
+                    param_defaults: closure.params.iter().map(cfml_compiler::param_metadata_default).collect(),
                     is_component_method: false,
                     access: cfml_common::dynamic::CfmlAccess::Public,
                     metadata: Vec::new(),
@@ -7234,7 +7342,7 @@ impl CfmlCompiler {
                     param_types: arrow.params.iter().map(|p| p.param_type.clone()).collect(),
                     return_type: None,
                     param_annotations: arrow.params.iter().map(|p| p.annotations.clone()).collect(),
-                    param_defaults: arrow.params.iter().map(|p| p.metadata_default()).collect(),
+                    param_defaults: arrow.params.iter().map(cfml_compiler::param_metadata_default).collect(),
                     is_component_method: false,
                     access: cfml_common::dynamic::CfmlAccess::Public,
                     metadata: Vec::new(),
@@ -7652,6 +7760,32 @@ fn component_output_disabled(component: &Component) -> bool {
 /// template text between tags.
 /// Is this top-level declaration a template class (compiled to a program of
 /// its own) rather than the component the file defines? Never in a `.cfc`.
+/// A `throw(...)` call whose arguments are all named, as the VM's throw intercept takes it:
+/// message, type, detail, errorcode, extendedinfo, object, attributeCollection. An attribute
+/// the source did not write is the empty string (it has no text to point at); the first of a
+/// repeated name wins; a name that is not a throw attribute is dropped, as it always was.
+fn throw_named_to_positional(call: &FunctionCall) -> Option<FunctionCall> {
+    let Expression::Identifier(id) = &*call.name else { return None };
+    if !id.name.eq_ignore_ascii_case("throw") || call.arguments.is_empty() {
+        return None;
+    }
+    let mut named = Vec::new();
+    for a in &call.arguments {
+        let Expression::NamedArgument(n) = a else { return None };
+        named.push(n);
+    }
+    let arguments = ["message", "type", "detail", "errorcode", "extendedinfo", "object", "attributecollection"]
+        .iter()
+        .map(|attr| {
+            named.iter().find(|n| n.name.eq_ignore_ascii_case(attr)).map(|n| (*n.value).clone()).unwrap_or(Expression::Literal(Literal {
+                value: LiteralValue::String(String::new()),
+                location: cfml_common::position::SourceLocation::SYNTHETIC,
+            }))
+        })
+        .collect();
+    Some(FunctionCall { name: call.name.clone(), arguments, location: call.location })
+}
+
 fn is_template_class_decl(in_cfc: bool, cd: &ComponentDecl) -> bool {
     !in_cfc && cd.component.is_template_class
 }

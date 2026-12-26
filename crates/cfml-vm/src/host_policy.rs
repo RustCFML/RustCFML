@@ -177,12 +177,40 @@ impl CfmlVirtualMachine {
             return None;
         }
         let canonical = policy_name(name);
-        self.disallowed_functions.contains(&canonical).then(|| {
+        // `astFromPath` reads a file the way `fileRead` does and returns its
+        // content in the tree, so disallowing `fileRead` disallows it as well.
+        let refused = self.disallowed_functions.contains(&canonical)
+            || (canonical == "astfrompath" && self.disallowed_functions.contains("fileread"));
+        refused.then(|| {
             CfmlError::new(
                 format!("Function '{}' is disallowed by security policy", name),
                 CfmlErrorType::Custom("security".to_string()),
             )
         })
+    }
+
+    /// Sandbox refusal for a call into extension `module` (native code the
+    /// sandbox cannot confine). Checked on every call, not only at load, because
+    /// an extension is loaded once per process while a sandbox can be decided
+    /// per application: it is allowed when the process-level sandbox allowed it
+    /// or this application's `security.sandboxAllowExtensions` names it.
+    #[inline]
+    pub(crate) fn extension_sandbox_refusal(&self, module: &str) -> Option<CfmlError> {
+        if !self.sandbox {
+            return None;
+        }
+        if self.sandbox_allow_extensions.contains(&module.to_ascii_lowercase())
+            || cfml_common::host_policy::extension_allowed_in_sandbox(module)
+        {
+            return None;
+        }
+        Some(CfmlError::new(
+            format!(
+                "Extension [{module}] is not allowed in sandbox mode: it is native code the sandbox \
+                 cannot confine (allow it with security.sandboxAllowExtensions)"
+            ),
+            CfmlErrorType::Custom("security".to_string()),
+        ))
     }
 
     /// The whole builtin gate: disallowed list, then sandbox. For the entry
