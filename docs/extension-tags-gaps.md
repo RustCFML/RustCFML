@@ -38,15 +38,17 @@ two extensions declaring one tag (case-insensitive) refused at load
 | # | Gap | Fix | Test |
 |---|-----|-----|------|
 | GAP-7 | Write-back accepted dotted paths only: `name="a[2]"` / `name="s['k']"` was stored under that literal text, and an array root was replaced by a struct. Shared with `cfquery name=`. | `target_path.rs` parses `a[2]`, `s['k']`, `s.list[1].name` and assigns through structs and arrays in place (creating structs, growing arrays); `store_runtime_path` uses it when the target holds a bracket. A target that cannot be followed is an error, and the `Call` arm now routes a write-back error through the enclosing `try` instead of returning past it. | `w3`-`w6`, unit tests in `target_path.rs` |
-| GAP-8 | `tagContext` frames carried `template`/`line` only. | `StackFrame` gains `tag`, set on the innermost frame when an extension tag's start or end fails; `tagContext` emits it (`tag: "cfpdfparam"`). Not added: Lucee's `type` and `codePrintPlain`. | `r3`-`r5` |
+| GAP-8 | `tagContext` frames carried `template`/`line` only. | `StackFrame` gains `tag`, set on the innermost frame when an extension tag's start or end fails; `tagContext` emits it (`tag: "cfpdfparam"`). Every frame now also has Lucee's `type`, `codePrintPlain` and `codePrintHTML`, and a template entered by `cfinclude`/`cfmodule`/a custom tag is followed by its call site, as in Lucee (probed on 7.1.2.191). | `r3`-`r7`, `tests/core/test_tagcontext_frames.cfm` |
 | GAP-9 | `getBaseTagList()` / `getBaseTagData()` did not see open extension tags. | `ext_tag_start` pushes a `base_tag_stack` entry (`CF<NAME>`, `attributes`, `thistag`) that the existing unwinding drops. Built-in tags are still not listed. | `i1`, `i4`-`i6` |
 | GAP-10 | `astFromString` could not say that an extension provides a tag. | Decided: `isBuiltIn` stays `true` for every `cf` tag (Lucee parity); the node gets `extension` naming the providing module. `ext_tags::register` now records the module. | `i2`, `i3`, `i7` |
 
 ## Still open
 
-* **`tagContext` fidelity.** Lucee's frames also carry `type` and `codePrintPlain`;
-  neither is emitted (for any frame). Custom tags (`<cf_x>`, `<cfmodule>`) are not
-  named in `tagContext` either: only extension tags are.
+* **`tagContext` differences from Lucee.** `id` is `CFML` where Lucee has `??`, and
+  `raw_trace` has its own format (see `docs/lucee-differences.md`). Lucee does not
+  name custom tags or `cfmodule` in `tagContext` (no `tag` key): the frames are the
+  tag's template and its call site, which is what is emitted. The excerpt keys are
+  omitted when a template cannot be read; Lucee's behaviour there was inferred.
 * **Write-back error timing.** Only the plain `Call` arm hands a write-back error
   to the enclosing `try`. The other call arms (method calls, named-argument
   calls) still return it past the handler, as they always did for dotted targets.

@@ -874,6 +874,8 @@ track them, and this has not been compared with Lucee. A custom tag is listed as
 `tagContext` frame carries `tag`, the tag as written (`cfpdf`), next to
 `template` and `line`. A frame that is not an extension tag's has no `tag` key.
 A failure in the tag's body is not the handler's: the body runs in the caller.
+Every frame also has Lucee's `type` (`cfml`) and, when the template can be read,
+`codePrintPlain` / `codePrintHTML`: the failing line and two either side.
 
 **`astFromString` / `astFromPath`.** In tag mode every `cf` tag reports
 `isBuiltIn: true`, as on Lucee (whose own `cfpdf` is an extension tag too). A tag

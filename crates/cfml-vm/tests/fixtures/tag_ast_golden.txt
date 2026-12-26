@@ -167,6 +167,13 @@ tests/core/null_support_update/tag_true.cfm	27a3f8129b82690e	b4e38adc037bca4c	J
 tests/core/pagescope_include.cfm	3990ce450c8a8708	34459a525d3a3a6e
 tests/core/recursive_include_fixture.cfm	8b43706d78dba143	1f417dbbb7da4cb5
 tests/core/rethrow_dynamic_include_thrower.cfm	96ec44690faaa365	823a4b58eb52ca79
+tests/core/tagcontext_frames/boom.cfm	976ca629356eee74	db55b52310c056f0
+tests/core/tagcontext_frames/call_customtag.cfm	4d061d6a3f253471	ea460c358645ee6f
+tests/core/tagcontext_frames/call_include.cfm	ef0324981953dd76	b866a4d6d8b02e58
+tests/core/tagcontext_frames/call_include_in_udf.cfm	09494fd5ac70d53e	6437f485444b685c
+tests/core/tagcontext_frames/call_module.cfm	d26708dc98d96495	edaf123a70d46153
+tests/core/tagcontext_frames/call_udf.cfm	ca900f98ab8932a6	1acd927e9d8b2850
+tests/core/tagcontext_frames/fail_line2.cfm	c594b610c30effce	9951ef8d371c7fce
 tests/core/test_abort_soft_keyword.cfm	35de2ceb391ce563	65a38af25ff6de1f
 tests/core/test_access_identifiers.cfm	d82ddd763172ea0a	74c66cd636ecf45c
 tests/core/test_application_metadata.cfm	aa54122cbd43c230	07ee90e8a4ebcf58
@@ -370,6 +377,7 @@ tests/core/test_switch_continue_in_loop.cfm	9ee1e73928ce0851	c084af1aaa4acfa7
 tests/core/test_switch_fallthrough.cfm	536016724f75bcc0	6549267242c9ae54
 tests/core/test_tag_call_optional_commas.cfm	9c5413f27145f968	43e877596970d64e
 tests/core/test_tag_islands.cfm	4ba44265c4a79fff	ec83fde9b37e111d
+tests/core/test_tagcontext_frames.cfm	5aaa2fd783492a28	df9c4a7107406368
 tests/core/test_this_dot_call_detaches_writes.cfm	aba4ae39369994de	5fb2a5d841665712
 tests/core/test_this_scope_nested_autoviv.cfm	5fc7f7db3a9718af	ce4e4b6a744a9db5
 tests/core/test_thread_scope_page.cfm	72d585b484cef877	660ad770e295d03b
@@ -796,7 +804,7 @@ tests/qoq/test_queryexecute_maxrows_list.cfm	b830d0102c6b6bbd	7eed5527df1a5747
 tests/qoq/test_queryexecute_returntype_result.cfm	9129f7a1a793e882	cb3fe2e8e1d7a686
 tests/repro/deserializejson/adjacent_numbers.cfm	245939b869519bab	8a51ad72d86fa055
 tests/run_cap_eviction.cfm	47f84bc52a250974	81cb0a2687de4950
-tests/runner.cfm	94326290633b7f0d	fc8114903cac3657
+tests/runner.cfm	c774f90989d4eebd	9c7b29af1ffa4d73
 tests/runtest.cfm	51b127f4217c562f	c71706d5b5c175b1
 tests/s3/test_s3_app_config.cfm	2c0894ad604a0235	ce6ff6f7ee25e17d
 tests/s3/test_s3_functions.cfm	610930a1b55428ea	b8fa6e31dee00814

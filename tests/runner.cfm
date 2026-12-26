@@ -221,6 +221,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="core/test_pagecontext_request_response.cfm" />
 <cf_runtest file="core/test_localmode.cfm" rustcfmlOnly="true" />
 <cf_runtest file="core/test_error_context.cfm" />
+<cf_runtest file="core/test_tagcontext_frames.cfm" />
 <cf_runtest file="core/test_null_coalescing.cfm" />
 
 <!--- --- Data Types --- --->

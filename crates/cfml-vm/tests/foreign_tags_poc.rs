@@ -611,6 +611,29 @@ fn r5_only_a_failing_extension_tag_is_named_in_the_context() {
     assert_eq!(r, "false|false|");
 }
 
+#[test]
+fn r6_an_extension_tag_frame_carries_type_and_the_source_excerpt() {
+    // The frame is the page's own (the handler has no template): Lucee's `type`
+    // and the failing line with two lines either side.
+    let r = out("<cfscript>\ntry { pdfparam source=\"x\"; } catch(any e) { writeOutput(e.tagContext[1].type & \"|\" & e.tagContext[1].codePrintPlain); }\n</cfscript>");
+    assert_eq!(
+        r,
+        "cfml|1: <cfscript>\n2: try { pdfparam source=\"x\"; } catch(any e) { writeOutput(e.tagContext[1].type & \"|\" & e.tagContext[1].codePrintPlain); }\n3: </cfscript>"
+    );
+}
+
+#[test]
+fn r7_a_template_that_cannot_be_read_has_no_source_excerpt() {
+    // The frame still names the template and line; the two excerpt keys are left
+    // out rather than empty, and the error is still catchable.
+    let m = load();
+    let src = r##"<cfscript>try { throw("x"); } catch(any e) { writeOutput(structKeyExists(e.tagContext[1], "codePrintPlain") & "|" & structKeyExists(e.tagContext[1], "codePrintHTML") & "|" & e.tagContext[1].type & "|" & e.tagContext[1].line & "|" & e.tagContext[1].template); }</cfscript>"##;
+    let mut vm = vm_for(compile(src), src, Some(&m));
+    vm.source_file = Some(Arc::from("/app/gone.cfm"));
+    vm.execute_with_lifecycle().expect("the page runs");
+    assert_eq!(vm.output_buffer.trim(), "false|false|cfml|1|/app/gone.cfm");
+}
+
 // ===========================================================================
 // 7. Introspection and policy
 // ===========================================================================

@@ -51,6 +51,7 @@ mod intercepts_realtime;
 mod intercepts_mcp;
 mod host_policy;
 mod target_path;
+mod code_print;
 pub mod application_store;
 pub mod disk_cache;
 /// Host side of the dynamic native-extension ABI (`.rcx`).
@@ -2808,6 +2809,11 @@ pub struct CfmlVirtualMachine {
     pub source_file: Option<Arc<str>>,
     /// Call stack for tracking execution
     call_stack: Vec<CallFrame>,
+    /// The templates entered by `cfinclude`, `cfmodule` and custom tags, outermost
+    /// first. A template body pushes no `call_stack` frame (it is the stack-trace
+    /// root), so this records where each one was entered from; `tagContext` shows
+    /// the call site after the template's own frame, as Lucee does.
+    template_calls: Vec<TemplateCall>,
     /// Per-frame call context for `build_call_parent_scope`, pushed for EVERY
     /// executing frame — including `__main__`/`__cfc_body__` template frames,
     /// which `call_stack` deliberately omits (they're the stack-trace root).
@@ -5724,6 +5730,22 @@ struct CallFrame {
     caller_line: usize,
 }
 
+/// One template entered from another (`cfinclude`, `cfmodule`, a custom tag).
+#[derive(Debug, Clone)]
+struct TemplateCall {
+    /// The template that made the call, and the line of the call in it.
+    caller_template: Arc<str>,
+    caller_line: usize,
+    /// The template entered.
+    callee: Arc<str>,
+    /// `call_stack.len()` when it was entered: the functions at positions
+    /// `depth..` were called from inside the template.
+    depth: usize,
+    /// Called from inside a function (whose frame is `call_stack[depth - 1]`),
+    /// rather than from the body of the enclosing template.
+    from_function: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TryHandler {
     catch_ip: usize,
@@ -6018,6 +6040,7 @@ impl CfmlVirtualMachine {
             class_generations: FxHashMap::default(),
             source_file: None,
             call_stack: Vec::new(),
+            template_calls: Vec::new(),
             frame_ctx: Vec::new(),
             frame_has_local_scope: false,
             query_scope: Vec::new(),
@@ -9035,49 +9058,73 @@ impl CfmlVirtualMachine {
         None
     }
 
+    /// Record that the running template was entered from `caller` (the template
+    /// it replaced), at the current line. Returns the mark to truncate back to
+    /// when the template ends, on every exit.
+    fn enter_template_call(&mut self, caller: Option<Arc<str>>) -> usize {
+        let mark = self.template_calls.len();
+        let enclosing_depth = self.template_calls.last().map_or(0, |t| t.depth);
+        let depth = self.call_stack.len();
+        self.template_calls.push(TemplateCall {
+            caller_template: caller.unwrap_or_else(|| Arc::from("")),
+            caller_line: self.current_line,
+            callee: self.source_file.clone().unwrap_or_else(|| Arc::from("")),
+            depth,
+            from_function: depth > enclosing_depth,
+        });
+        mark
+    }
+
+    /// The frames of the running stack, innermost first, as `tagContext` lists
+    /// them. A template body has no `call_stack` frame of its own, so the stack
+    /// is read as segments: the page body, then one body per template entered
+    /// through `cfinclude`/`cfmodule`/a custom tag, each followed by the
+    /// functions called from it. A segment's body frame names its template at
+    /// the line it was last at, which is where it called the next frame.
     pub(crate) fn build_stack_trace(&self) -> Vec<cfml_common::vm::StackFrame> {
         use cfml_common::vm::StackFrame;
         let mut frames = Vec::new();
-        let template = self.source_file.as_deref().unwrap_or_default().to_string();
-
-        if self.call_stack.is_empty() {
-            // Error in __main__ — single frame
-            frames.push(StackFrame {
-                function: "__main__".to_string(),
-                template,
-                line: self.current_line,
-                tag: None,
-            });
-        } else {
-            // Innermost frame: the function currently executing, at the current line
-            frames.push(StackFrame {
-                function: self.call_stack.last().unwrap().function_name.to_string(),
-                template: template.clone(),
-                line: self.current_line,
-                tag: None,
-            });
-            // Intermediate frames in reverse (skip the last/current)
-            for frame in self.call_stack.iter().rev().skip(1) {
-                frames.push(StackFrame {
-                    function: frame.function_name.to_string(),
-                    template: frame.template.to_string(),
-                    line: frame.line,
-                    tag: None,
-                });
+        let current = self.source_file.as_deref().unwrap_or_default();
+        let calls = &self.template_calls;
+        let n = self.call_stack.len();
+        let page = calls.first().map_or(current, |t| &*t.caller_template);
+        // One segment per template: segment 0 is the page body, segment j > 0
+        // the body of calls[j - 1]'s template.
+        let mut seg_end = n;
+        for j in (0..=calls.len()).rev() {
+            let first = if j == 0 { 0 } else { calls[j - 1].depth };
+            let inner_call = calls.get(j);
+            for p in (first..seg_end).rev() {
+                let f = &self.call_stack[p];
+                // The innermost frame of all reads the live position; a function
+                // that called into a template was left at that template's lines
+                // (the line op writes the top frame), so it reads the call line.
+                let (template, line) = if frames.is_empty() {
+                    (current.to_string(), self.current_line)
+                } else if inner_call.is_some_and(|c| c.from_function && p + 1 == c.depth) {
+                    (f.template.to_string(), inner_call.unwrap().caller_line)
+                } else {
+                    (f.template.to_string(), f.line)
+                };
+                frames.push(StackFrame { function: f.function_name.to_string(), template, line, tag: None });
             }
-            // Root frame: __main__ at the line where the outermost function was called
-            frames.push(StackFrame {
-                function: "__main__".to_string(),
-                template,
-                line: self.call_stack.first().unwrap().caller_line,
-                tag: None,
-            });
+            let template = if j == 0 { page } else { &*calls[j - 1].callee };
+            let line = if seg_end > first {
+                self.call_stack[first].caller_line
+            } else if let Some(c) = inner_call {
+                c.caller_line
+            } else {
+                self.current_line
+            };
+            let template = if frames.is_empty() { current } else { template };
+            frames.push(StackFrame { function: "__main__".to_string(), template: template.to_string(), line, tag: None });
+            seg_end = first;
         }
         frames
     }
 
     pub(crate) fn build_tag_context(&self) -> CfmlValue {
-        Self::tag_context_from_frames(&self.build_stack_trace())
+        Self::tag_context_from_frames(&self.build_stack_trace(), &self.vfs)
     }
 
     /// Build a CFML `tagContext` array from a captured stack-frame list. Used
@@ -9085,7 +9132,7 @@ impl CfmlVirtualMachine {
     /// frames snapshotted at throw time on `CfmlError::stack_trace`, so that an
     /// error caught after the Rust call stack has unwound still reports the deep
     /// throw site rather than a single shallow frame at the catch point.
-    fn tag_context_from_frames(frames: &[cfml_common::vm::StackFrame]) -> CfmlValue {
+    fn tag_context_from_frames(frames: &[cfml_common::vm::StackFrame], vfs: &Arc<dyn Vfs>) -> CfmlValue {
         let context: Vec<CfmlValue> = frames
             .iter()
             .map(|f| {
@@ -9101,6 +9148,12 @@ impl CfmlVirtualMachine {
                     CfmlValue::string(format!("at {}({}:{})", f.function, f.template, f.line)),
                 );
                 entry.insert("column".to_string(), CfmlValue::Int(0));
+                entry.insert("type".to_string(), CfmlValue::string("cfml".to_string()));
+                // The failing line and its neighbours, when the template can be read.
+                if let Some((plain, html)) = code_print::code_print(vfs, &f.template, f.line) {
+                    entry.insert("codePrintPlain".to_string(), CfmlValue::string(plain));
+                    entry.insert("codePrintHTML".to_string(), CfmlValue::string(html));
+                }
                 // The tag an extension's handler was running for, when it is one.
                 if let Some(tag) = &f.tag {
                     entry.insert("tag".to_string(), CfmlValue::string(tag.clone()));
@@ -9118,7 +9171,7 @@ impl CfmlVirtualMachine {
         if e.stack_trace.is_empty() {
             self.build_tag_context()
         } else {
-            Self::tag_context_from_frames(&e.stack_trace)
+            Self::tag_context_from_frames(&e.stack_trace, &self.vfs)
         }
     }
 
@@ -18418,6 +18471,7 @@ impl CfmlVirtualMachine {
                             let old_program = self.push_program_swap(sub_program);
                             let old_source = self.source_file.clone();
                             self.source_file = Some(Arc::from(resolved.as_str()));
+                            let template_call_mark = self.enter_template_call(old_source.clone());
                             let main_idx = self
                                 .program
                                 .functions
@@ -18530,6 +18584,7 @@ impl CfmlVirtualMachine {
                             // the old program-relative indices valid).
                             self.pop_program_swap(old_program);
                             self.source_file = old_source;
+                            self.template_calls.truncate(template_call_mark);
                             // Propagate include errors through try-catch
                             if let Err(e) = result {
                                 if Self::is_control_flow_error(&e) {
@@ -18626,6 +18681,7 @@ impl CfmlVirtualMachine {
                             let old_program = self.push_program_swap(sub_program);
                             let old_source = self.source_file.clone();
                             self.source_file = Some(Arc::from(resolved.as_str()));
+                            let template_call_mark = self.enter_template_call(old_source.clone());
                             let main_idx = self
                                 .program
                                 .functions
@@ -18725,6 +18781,7 @@ impl CfmlVirtualMachine {
                             // stored Function values carry stable global_ids.
                             self.pop_program_swap(old_program);
                             self.source_file = old_source;
+                            self.template_calls.truncate(template_call_mark);
                             if let Err(e) = result {
                                 if Self::is_control_flow_error(&e) {
                                     return Err(e);
@@ -19398,6 +19455,7 @@ impl CfmlVirtualMachine {
         let old_program = self.push_program_swap(sub_program);
         let old_source = self.source_file.clone();
         self.source_file = Some(Arc::from(resolved.as_str()));
+        let template_call_mark = self.enter_template_call(old_source.clone());
         let main_idx = self
             .program
             .functions
@@ -19412,6 +19470,7 @@ impl CfmlVirtualMachine {
         self.try_stack = saved_try_stack;
         self.captured_locals.take();
         self.source_file = old_source;
+        self.template_calls.truncate(template_call_mark);
         self.pop_program_swap(old_program);
         result.map(|_| ())
     }
@@ -38189,6 +38248,7 @@ impl CfmlVirtualMachine {
         let old_program = self.push_program_swap(sub_program);
         let old_source = self.source_file.clone();
         self.source_file = Some(Arc::from(template_path));
+        let template_call_mark = self.enter_template_call(old_source.clone());
 
         let main_idx = self
             .program
@@ -38205,6 +38265,7 @@ impl CfmlVirtualMachine {
         self.try_stack = saved_try_stack;
         self.pop_program_swap(old_program);
         self.source_file = old_source;
+        self.template_calls.truncate(template_call_mark);
 
         result.map(|_| ())
     }

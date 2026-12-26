@@ -93,6 +93,19 @@ pattern fields are computed directly and need no table.
 - **`csrfGenerateToken()` length** (`tests/config/test_cfconfig_security.cfm`)
   — RustCFML emits a 64-char hex token, Lucee 7.0.4 a 40-char one. cfdocs does
   not fix the length. (`csrfVerifyToken` round-trips on both.)
+- **`tagContext` entries** (`tests/core/test_tagcontext_frames.cfm`) — the keys
+  and frames follow Lucee 7.1.2.191: `template`, `line`, `column`, `id`, `type`
+  (`cfml`), `raw_trace`, `codePrintPlain`, `codePrintHTML`, with one frame per
+  template entered by `cfinclude`/`cfmodule`/a custom tag (the callee, then the
+  call site). Not identical: `id` is `CFML` (Lucee `??`); `raw_trace` reads
+  `at fn(template:line)` (Lucee `page$cf.call(/template:line)`); `column` is 0 on
+  both; `template` is the path as the engine resolved it. An extension tag's
+  failing frame also has `tag`, which Lucee has no counterpart for. The excerpt
+  keys are left out, not empty, when the template cannot be read (the Lucee
+  behaviour for that case was inferred, not probed).
+  The excerpt keys put template source into the error struct, so a handler that
+  serializes the exception to a client exposes source lines (as on Lucee); see
+  [Debugging: source lines in `tagContext`](debugging.md#source-lines-in-cfcatchtagcontext).
 
 ---
 
