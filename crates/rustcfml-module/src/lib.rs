@@ -664,6 +664,12 @@ pub mod internal {
         }
     }
 
+    /// Tell the engine why `on_load` failed, so it can say so.
+    pub fn refuse_load(ctx: &Ctx, e: &Error) -> u32 {
+        throw(ctx.raw, e);
+        1
+    }
+
     fn throw(raw: *mut abi::Ctx, e: &Error) {
         unsafe {
             (host().throw)(
@@ -2463,8 +2469,8 @@ macro_rules! module {
             $(
                 let ctx = $crate::Ctx::from_raw(ctx);
                 let settings = $crate::internal::value_from(&ctx, config);
-                if $on_load(&ctx, settings).is_err() {
-                    return 1;
+                if let Err(e) = $on_load(&ctx, settings) {
+                    return $crate::internal::refuse_load(&ctx, &e);
                 }
             )?
             0

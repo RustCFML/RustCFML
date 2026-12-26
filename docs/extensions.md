@@ -269,6 +269,9 @@ Runs **once per process**, after the host's service table is installed:
 thread pools, font enumeration, caches. `register` runs once per VM — every
 request and every `cfthread` child — so nothing expensive may happen there.
 
+Return an `Err` to refuse to load, for example over a missing setting. The engine
+prints the message and carries on without the extension.
+
 ---
 
 ## Seeing the running application (tier 2)

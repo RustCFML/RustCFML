@@ -72,6 +72,9 @@ fn serve(stream: TcpStream) {
 
 /// What a dispatch does before any server is running: `on_load` is too early.
 fn on_load(_ctx: &Ctx, _settings: Value<'_>) -> Result<()> {
+    if env("EXT_FAIL_LOAD").is_some() {
+        return Err(Error::new("no licence file"));
+    }
     if let Some(path) = env("EXT_EARLY_FILE") {
         let r = rustcfml_module::Dispatcher::get()?.dispatch("", |_| Ok(()));
         let _ = std::fs::write(path, format!("{:?}", r.map_err(|e| e.kind)));

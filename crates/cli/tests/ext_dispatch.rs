@@ -197,6 +197,15 @@ fn a_failed_start_hook_leaves_the_server_running() {
     assert!(seen.contains("dispatch-fixture failed to start: port 25 is taken"), "{seen}");
 }
 
+/// The engine used to say only that `on_load` "refused to initialise".
+#[test]
+fn a_refused_load_says_why_and_leaves_the_server_running() {
+    let g = start_with(&fixture("app"), "failload", &[("EXT_FAIL_LOAD", "1")]);
+    assert!(page(g.server.port).contains("hits=0"));
+    let seen = g.stderr.lock().unwrap().clone();
+    assert!(seen.contains("on_load failed: no licence file"), "{seen}");
+}
+
 #[cfg(unix)]
 fn terminate_and_wait(g: &mut Gateway) -> Duration {
     let t0 = Instant::now();
