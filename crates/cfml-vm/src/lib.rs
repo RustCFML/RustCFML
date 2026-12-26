@@ -22199,13 +22199,24 @@ impl CfmlVirtualMachine {
                         })
                         .unwrap_or(0)
                         .max(0);
-                    // No deadline in play: one plain sleep, no slicing overhead.
+                    // Slept in slices, so a timeout or a terminate is noticed, and
+                    // measured by the CLOCK rather than by adding the slices up:
+                    // every slice wakes a little late, and on a machine with
+                    // coarse timers 80 late slices made sleep( 2000 ) take 6 s.
+                    const SLICE: std::time::Duration = std::time::Duration::from_millis(25);
+                    let total = std::time::Duration::from_millis(total_ms as u64);
+                    // No clock for sleep( 0 ): wasm has none to read.
+                    let started = (total_ms > 0).then(std::time::Instant::now);
+                    let remaining = || {
+                        started
+                            .and_then(|s| total.checked_sub(s.elapsed()))
+                            .filter(|left| !left.is_zero())
+                    };
+                    // No deadline in play.
                     // FIX #7: But still check cancel flag for cfthread terminate interrupt.
                     // Only check for named cfthreads, not runAsync (where cancel is cooperative).
                     if self.request_timeout_ms <= 0 || self.request_start_ms == 0 {
-                        const SLICE_MS: i64 = 25;
-                        let mut slept = 0i64;
-                        while slept < total_ms {
+                        while let Some(left) = remaining() {
                             // Check cancel flag only for cfthread (has cfml_thread_name)
                             if self.cfml_thread_name.is_some() {
                                 if let Some(ref cancel) = self.cancel_flag {
@@ -22217,15 +22228,11 @@ impl CfmlVirtualMachine {
                                     }
                                 }
                             }
-                            let slice = SLICE_MS.min(total_ms - slept);
-                            std::thread::sleep(std::time::Duration::from_millis(slice as u64));
-                            slept += slice;
+                            std::thread::sleep(left.min(SLICE));
                         }
                         return Ok(CfmlValue::Null);
                     }
-                    const SLICE_MS: i64 = 25;
-                    let mut slept = 0i64;
-                    while slept < total_ms {
+                    while let Some(left) = remaining() {
                         self.check_request_timeout()?;
                         self.check_memory_abort()?;
                         // FIX #7: Check cancel flag only for cfthread, not runAsync
@@ -22239,9 +22246,7 @@ impl CfmlVirtualMachine {
                                 }
                             }
                         }
-                        let slice = SLICE_MS.min(total_ms - slept);
-                        std::thread::sleep(std::time::Duration::from_millis(slice as u64));
-                        slept += slice;
+                        std::thread::sleep(left.min(SLICE));
                     }
                     // A sleep that exactly consumed the remaining budget must
                     // still abort rather than returning successfully.

@@ -1422,6 +1422,7 @@ include "harness.cfm";
 <!--- serializeJSON query formats, toBinary's base64 alphabet, query equality
       in arrayFind/indexOf (GH #469, #472, #473). --->
 <cf_runtest file="stdlib/test_gh469_472_473_serialize_binary_find.cfm" />
+<cf_runtest file="stdlib/test_sleep_elapsed.cfm" />
 
 <!--- A q.col reference reads and writes the CURRENT ROW (GH #475, #477, #478). --->
 <cf_runtest file="types/test_gh475_477_478_query_column_ref.cfm" />
