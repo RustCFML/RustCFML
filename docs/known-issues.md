@@ -88,7 +88,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 | [127](#127) | Abstract/`final` functions and interface signatures are enforced at instantiation, with a few differences from Lucee | 🏗 edges |
 | [122](#122) | A page-level closure called on a later request has lost the page's `variables` | 🏗 open |
 | [123](#123) | A closure kept in a function local loses its captures when an inner closure calls it | ✅ resolved (v0.752.1) |
-| [134](#134) | `astFromString` / `astFromPath`: Lucee's contract, not yet its tag nodes or field names | 🏗 open |
+| [134](#134) | `astFromString` / `astFromPath`: Lucee's contract, with some differences in shapes and positions | 🏗 open |
 | [125](#125) | `nullSupport` — real null values when on; the default is unchanged | 🏗 open |
 | [118](#118) | Markdown: safe by default (unlike BoxLang), reference links resolved | 🏗 by design |
 
@@ -4925,7 +4925,7 @@ attributes that become metadata, now follow the tag's source order for every att
 attributes in `HashMap` order, so two runs could differ). A `<cffunction>` / `<cfargument>` attribute whose value held
 `##` or a `#expr#` reaches the metadata as written for a function (`hint="a ## b"` stays `a ## b`) and with `##` read as
 one `#` for a component, interface, property or argument annotation, as the generated script's string literal made it.
-## 134. `astFromString` / `astFromPath`: Lucee's contract, not yet its tag nodes or field names 🏗
+## 134. `astFromString` / `astFromPath`: Lucee's contract, with some differences in shapes and positions 🏗
 
 Both functions exist and follow Lucee 7.1's contract: a `Program` struct with `type`, `sourceType`
 (`"tag"` or `"script"`), a `body` array, `start` / `end` of `{ line, column, offset }` (line 1-based,
@@ -4959,15 +4959,14 @@ What still differs:
   `007`, `1.50`, `1e+3` unchanged), a string's is always double-quoted with `"` doubled (`'s'` is `"s"`; the
   original quote is in `quoteChar`). RustCFML reproduces that. Still different: Lucee wraps operands of `&&`,
   `!`, `?:` tests and `if`/`while` conditions in a boolean `CastExpression`, and `-a` / `+a` operands in a
-  number cast (not done here); folds `!true` to a literal (here a `UnaryExpression`); a minus written directly against a number (`-3600`, `a - -3`) is ONE `NumberLiteral` over `-3600` here too (`value` negative, `raw` `"-3600"`; `- 3600`, `-(3600)` and `-x` stay a `UnaryExpression`, the value layer only: bytecode and coverage are unchanged); spells compound assignment in expression position `PLUS_ASSIGN` / `MINUS_ASSIGN` / ... (here it is lowered to
+  number cast (not done here); folds `!true` to a literal (here a `UnaryExpression`); a minus written directly against a number (`-3600`, `a - -3`) is ONE `NumberLiteral` over `-3600` here too (`value` negative, `raw` `"-3600"`; `- 3600`, `-(3600)` and `-x` stay a `UnaryExpression`, the value layer only: bytecode is unchanged); spells compound assignment in expression position `PLUS_ASSIGN` / `MINUS_ASSIGN` / ... (here it is lowered to
   `ASSIGN` of a `BinaryExpression`), and optional chaining `optional: true` (here `nullSafe`). `0x1F` does not parse in Lucee 7.1.2.191, so its `raw` is unknown.
 - **Start positions:** an `IfStatement` starts at `if` (Lucee: at the condition); an `else if` arm at its
   `else`.
 - **Offsets and columns are code points**, not UTF-16 units. Strings count UTF-16 units since §124 (`len()` / `mid()`
   like Lucee), so after a character past U+FFFF (an emoji: one code point, two units) an AST offset is smaller than
-  `mid()`'s index, and smaller than Lucee's own offset, which is in UTF-16 units: a documented difference, exposed as
-  `capabilities().offsetUnit == "codepoint"` by the coverage provider. `mid(src, start.offset + 1, ...)` is the
-  node's text only for sources without such characters; otherwise convert the offset to a unit index first. A leading BOM is not counted (the coverage CRC-32 is of the raw bytes, BOM included).
+  `mid()`'s index, and smaller than Lucee's own offset, which is in UTF-16 units. `mid(src, start.offset + 1, ...)` is the
+  node's text only for sources without such characters; otherwise convert the offset to a unit index first. A leading BOM is not counted.
 - **Extents are the construct's own** (`crates/cfml-ast/src/ast.rs` has the rules; the test
   `crates/cfml-compiler/tests/ast_extents.rs` walks every node of the repository's templates and components):
   `end` is exclusive; whether a statement includes its trailing `;` is per kind, as Lucee 7.1.2.191's
@@ -4995,14 +4994,9 @@ What still differs:
   attributes (`<cfloop to="#n#">` in a template with ```` ``` ```` islands, a tag in a `<cfscript>` island), carry
   the extent of the whole statement or opening tag they stand for, and a node the engine invented has
   `generated: true` (`if`, `try`) or no `start`/`end` at all.
-- **Position quirks (`capabilities().astQuirks`, contract v2 3.7 / 4.4 last note, "Lucee's AST quirks"):** of the
-  thirteen contract words three are true of this tree and emitted: `ast-node-without-position` (a `BlockStatement`, a
-  callee `MemberExpression` and its method name, a `catch` parameter, a tag `Attribute` and the value of a bare
-  declaration attribute have no `start` / `end`), `ast-else-if-spans-chain` (the nested `IfStatement` of an `else if`
-  starts at its `else`) and `ast-lowered-tag-shares-extent` (for the script-form tags still lowered, listed in
-  coverage.md "Script-form tags as `CFMLTag`"). The other ten describe Lucee's tree and do not apply
-  (`ast-unary-plus-without-node` is false since a unary plus is a node). Per-word evidence is in
-  [coverage.md](coverage.md#ast-quirks-capabilitiesastquirks).
+- **Nodes without a position:** a `BlockStatement`, a callee `MemberExpression` and its method name, a `catch`
+  parameter, a tag `Attribute` and the value of a bare declaration attribute have no `start` / `end`. The
+  nested `IfStatement` of an `else if` starts at its `else` and spans to the end of the chain.
 - `astFromPath` reads the file like `include` does and picks the mode like the compiler (`.cfm`, or any
   file containing CFML tags, is a template). Lucee requires the path to map to a mapping.
 - `astFromPath` is a file read: `security.disallowedFunctions` containing `fileRead` refuses it too, and
