@@ -95,6 +95,9 @@ assertion passed and nothing is `ERRORED`. A missing `SUMMARY` line means the ru
 broke, not that it passed. Count from the `SUMMARY` totals, not from the FAIL
 lines you happened to match: an anchored `^FAIL` grep hid seven indented
 failures behind a 10281/10290 summary (2026-11-13).
+A missing `SUMMARY` on a freshly started server can also be the cold-JVM stop
+that `tests/runner.cfm` now warms up for: restart the server and run again before
+suspecting a test. Run one request at a time per server.
 
 **The Lucee version is pinned in `server.json`** (`cfengine`). Do not pass
 `cfengine=` to `box server start`, which overrides it. A floating `lucee@7`
@@ -130,7 +133,13 @@ fix what the new version changes.
 ```
 crates/
   cfml-common/      # CfmlValue enum, CfmlError, Position (small, ~470 lines)
-  cfml-compiler/    # Lexer, Parser, AST, Tag Preprocessor (~5,700 lines)
+  cfml-source/      # Positions, lowering names, source scanners (no deps; compiles first)
+  cfml-ast/         # The syntax tree (ast.rs); depends only on cfml-source
+  cfml-script/      # CFScript front end: token, lexer, parser; depends on source, ast
+  cfml-tags/        # Tag front end: tag_parser (tag -> script text); depends on source
+  cfml-compiler/    # Facade: re-exports the above at their old paths, so cfml-codegen,
+                    # cfml-vm, cli, wasm and cfml-worker import `cfml_compiler::{ast,lexer,
+                    # parser,tag_parser,token}` unchanged. Also `param_metadata_default`.
   cfml-codegen/     # AST -> BytecodeOp compiler (~1,850 lines)
   cfml-vm/          # Stack-based bytecode VM (~6,900 lines) - THE BIG FILE
   cfml-stdlib/      # 400+ built-in functions (~9,800 lines) - THE OTHER BIG FILE
@@ -140,11 +149,11 @@ crates/
 
 ### Compilation Pipeline
 
-1. **Tag Preprocessor** (`tag_parser.rs`): Converts `<cfset x=1>` style tags to CFScript (`x=1;`). All CFML tags become function calls or script constructs. Body tags use `find_closing_tag` to extract content.
+1. **Tag Preprocessor** (`crates/cfml-tags/src/tag_parser.rs`): Converts `<cfset x=1>` style tags to CFScript (`x=1;`). All CFML tags become function calls or script constructs. Body tags use `find_closing_tag` to extract content.
 
-2. **Lexer** (`lexer.rs`): Tokenizes CFScript source. Tokens defined in `token.rs`.
+2. **Lexer** (`crates/cfml-script/src/lexer.rs`): Tokenizes CFScript source. Tokens defined in `token.rs`.
 
-3. **Parser** (`parser.rs`): Recursive descent parser producing AST nodes defined in `ast.rs`.
+3. **Parser** (`crates/cfml-script/src/parser.rs`): Recursive descent parser producing AST nodes defined in `crates/cfml-ast/src/ast.rs`. It does not lower tag islands (a ``` fence inside script) itself: `cfml_compiler::parser::Parser::new` passes them to `tag_parser::script_islands_checked` through `Parser::with_island_expander`, which is how the script crate stays independent of the tag crate.
 
 4. **Codegen** (`compiler.rs`): Walks AST and emits `BytecodeOp` instructions defined in `bytecode.rs`.
 
@@ -193,7 +202,7 @@ Examples of VM-intercepted: `writeOutput`, `writeDump`, `sleep`, `include`, all 
 
 ### Adding a New CFML Tag
 
-1. Add the tag name match arm in `tag_parser.rs` → `tags_to_script_impl()`
+1. Add the tag name match arm in `crates/cfml-tags/src/tag_parser.rs` → `tags_to_script_impl()`
 2. Convert to CFScript equivalent (function call, block, or statement)
 3. Body tags: use `find_closing_tag(chars, tag_end, len, "tagname")` to find `</cftagname>`
 4. For tags needing VM support: register stub functions + add VM intercepts (see cfthread, cfsavecontent patterns)
@@ -201,8 +210,8 @@ Examples of VM-intercepted: `writeOutput`, `writeDump`, `sleep`, `include`, all 
 ### Adding a New Operator
 
 1. Add token variant in `token.rs`
-2. Add lexer recognition in `lexer.rs`
-3. Add parser handling in `parser.rs` (check precedence level)
+2. Add lexer recognition in `crates/cfml-script/src/lexer.rs`
+3. Add parser handling in `crates/cfml-script/src/parser.rs` (check precedence level)
 4. Add AST node if needed in `ast.rs`
 5. Add codegen in `compiler.rs` → emit bytecode ops
 6. Add VM handling in `lib.rs` if new bytecode op

@@ -1,7 +1,7 @@
 //! CFML Lexer - Tokenizes CFML source code
 
 use crate::token::Token;
-use cfml_common::position::{Position, SourceLocation};
+use cfml_source::position::{Position, SourceLocation};
 
 pub struct Lexer {
     source: Vec<char>,

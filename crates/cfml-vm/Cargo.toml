@@ -17,6 +17,9 @@ license.workspace = true
 # generated notice churn on every version bump (breaking the CI staleness
 # gate on every release). Our own terms live in the top-level LICENSE.
 publish = false
+# Integration tests are ONE target (tests/main.rs, modules). Auto-discovery would
+# also build every tests/*.rs as its own executable, defeating that.
+autotests = false
 
 [dependencies]
 cfml-common = { workspace = true }
@@ -89,6 +92,39 @@ cfml-stdlib = { workspace = true, default-features = false }
 # real `.rcx` does except the dlopen itself.
 rustcfml-module = { path = "../rustcfml-module" }
 tempfile = "3"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# Kept out of `integration` (reasons: header of tests/main.rs).
+[[test]]
+name = "template_case_insensitive"
+path = "tests/template_case_insensitive.rs"
+
+[[test]]
+name = "gc_instance_scope_not_pinned"
+path = "tests/gc_instance_scope_not_pinned.rs"
+
+[[test]]
+name = "foreign_abi"
+path = "tests/foreign_abi.rs"
+
+[[test]]
+name = "foreign_cfml_calls"
+path = "tests/foreign_cfml_calls.rs"
+
+[[test]]
+name = "foreign_old_host"
+path = "tests/foreign_old_host.rs"
+
+[[test]]
+name = "foreign_tags"
+path = "tests/foreign_tags.rs"
+
+[[test]]
+name = "foreign_file_changes"
+path = "tests/foreign_file_changes.rs"
 
 [features]
 default = ["real-threads", "observability", "scope-pool", "component-instance"]

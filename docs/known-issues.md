@@ -334,7 +334,7 @@ in CLI mode and work under `--serve`); only the `<cflogin>` wrapper is not.
 ³ `createObject()` covers the same ground, including the Java shims.
 ⁴ RustCFML has native WebSocket support with a different surface — see `docs/websockets.md`.
 
-The list lives in `UNSUPPORTED_TAG_STATEMENTS` (`crates/cfml-compiler/src/parser.rs`).
+The list lives in `UNSUPPORTED_TAG_STATEMENTS` (`crates/cfml-script/src/parser.rs`).
 Implementing a tag means **deleting it from that list**;
 `tests/core/test_script_tag_statement_refusals.cfm` asserts the two syntaxes agree, so
 a stale entry fails the suite rather than quietly disabling the new support.
@@ -4829,3 +4829,32 @@ Where RustCFML differs from Lucee (deliberately left as is):
 - **`Collections.unmodifiableList/Set(aCollectionShim)`** is a live read-only
   view; of a plain CFML array it is still that array (a CFML array has no
   read-only form), so `add` on it succeeds where Lucee throws.
+## 130. Bracket literals: `[a=1]` is an ordered struct; mixed `[1, a=2]` is not rejected 🏗
+
+Lucee parses every element of `[ ... ]` as a function argument. A first named
+argument (`k:v` or `k=v`) makes the literal an ordered struct, so `[a=1]`,
+`[a=1, b=2]` and `[a=1, b:2]` are ordered structs there. RustCFML now matches
+for a leading `identifier =` or `key:`; `[:]` and `[=]` are the empty ordered struct.
+
+- **Differs:** Lucee rejects a mixed literal at compile time (`[1, a=2]`: "no
+  named arguments are allowed" in an array; `["a"=1]`: invalid assignment
+  left-hand side). RustCFML keeps `[1, a=2]` as an array whose second element is
+  the assignment `a=2` (it assigns `a`), and `["a"=1]` as an array holding `1`.
+  Code that runs on Lucee never contains these, so only the error is missing.
+- A dotted key (`[a.b=1]`) is not recognised as a key and still parses as an assignment.
+
+## 128. Leaving an open output capture: `break`/`continue`/`return`/exception match Lucee; a page-level `cfexit` does not 🏗
+
+An output capture (`<cfsavecontent>`, `<cfsilent>`, a query or mail body) is closed whichever way its body is left, and
+what the body wrote is dropped with its `variable=` left unassigned, all as Lucee 7.1.2.191 does (probed):
+
+- `break` / `continue`: codegen registers every capture in the same stack as open custom tags and emits `AbandonCapture`
+  before the jump (`crates/cfml-codegen`, test `tests/tags/test_capture_break_continue.cfm`). A `finally` opened inside the
+  capture runs first, its output going with the dropped body; one opened outside runs after.
+- `return`, and an exception caught outside the capture: the VM unwinds the buffers (frame exit, `restore_capture_state`).
+- A `<cfexit method="exittemplate">` inside an `<cfinclude>`d page ends just that include, as in Lucee.
+
+Still different: a `<cfexit method="exittemplate">` at page level inside an open capture. Lucee prints what the capture had
+written (`a` for `<cfsavecontent>a<cfexit …>b</cfsavecontent>`); RustCFML drops it, because the frame that owns the exit
+discards the buffers it opened. Fixing it means recording each frame's capture depth on every call, which is a cost the
+call path does not otherwise pay. Rare in practice; not done.
