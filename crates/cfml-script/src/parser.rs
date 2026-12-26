@@ -1603,6 +1603,9 @@ impl Parser {
                     if matches!(self.peek(1), Token::LBrace) {
                         self.advance(); // consume the tag keyword
                         let body = self.parse_block()?;
+                        // Recorded like the forms with attributes, so astFromString reports the tag
+                        // the source wrote and not the lowering.
+                        self.note_tag(bare, Lowering::Extension { has_body: true }, self.stmt_start_tok + 1, &[], false);
                         return Ok(Self::ext_tag_statement(bare, Vec::new(), Some(body), stmt_loc));
                     }
                     // `cfdocument( format="pdf" ) { … }`: the function form with

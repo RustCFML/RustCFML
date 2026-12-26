@@ -5007,6 +5007,12 @@ What still differs:
   file containing CFML tags, is a template). Lucee requires the path to map to a mapping.
 - `astFromPath` is a file read: `security.disallowedFunctions` containing `fileRead` refuses it too, and
   `--sandbox` serves it from the virtual filesystem like `fileRead`.
+- **A tag island is not a `TagIsland` node yet.** Lucee 7.1.2.191 reports a ```` ``` ```` island as a `TagIsland` whose body
+  holds the tags it wrote as `CFMLTag` nodes (an extension tag included, with `extension` here). `astFromString` /
+  `astFromPath` show the statements the tag front end builds for the island instead, so a tag in an island appears as the
+  runtime call it lowers to (`__WRITETEXT`, `__CFTAG_START`) and not as a `CFMLTag`. It is the same for a built-in tag
+  (`<cfset>`) as for an extension one; a `<cfscript>` body in a *tag-mode* template is read the same way. Open; the fix is
+  to build the island from the tag tree (`tag_tree.rs`) and wrap it in a `TagIsland` node.
 - **`<cfimport>` is refused** (`<cfimport> is not supported when parsing to an AST`). Lucee resolves the
   taglib against its own mappings at parse time and fails on any other path (probed on 7.1.2.191: a missing
   directory, an existing directory with no tags and a `.jar` all fail the same way); RustCFML's preprocessor
