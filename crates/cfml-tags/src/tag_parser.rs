@@ -302,9 +302,9 @@ pub fn has_cfml_tags(source: &str) -> bool {
                 {
                     depth += 1;
                     i += 5;
-                } else if i + 2 < n && b[i] == b'-' && b[i + 1] == b'-' && b[i + 2] == b'>' {
+                } else if i + 3 < n && b[i] == b'-' && b[i + 1] == b'-' && b[i + 2] == b'-' && b[i + 3] == b'>' {
                     depth -= 1;
-                    i += 3;
+                    i += 4;
                 } else {
                     i += 1;
                 }
@@ -512,11 +512,7 @@ pub(crate) fn find_tag_end(chars: &[char], start: usize, len: usize) -> usize {
         if i + 4 < len && chars[i] == '<' && chars[i + 1] == '!'
             && chars[i + 2] == '-' && chars[i + 3] == '-' && chars[i + 4] == '-'
         {
-            let mut j = i + 5;
-            while j + 2 < len && !(chars[j] == '-' && chars[j + 1] == '-' && chars[j + 2] == '>') {
-                j += 1;
-            }
-            i = if j + 2 < len { j + 3 } else { len };
+            i = skip_cfml_comment(chars, i, len);
             continue;
         }
         let c = chars[i];
@@ -990,28 +986,9 @@ pub(crate) fn strip_cfml_comments(s: &str) -> String {
     let len = chars.len();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    let is_open = |k: usize| {
-        k + 4 < len && chars[k] == '<' && chars[k + 1] == '!'
-            && chars[k + 2] == '-' && chars[k + 3] == '-' && chars[k + 4] == '-'
-    };
-    let is_close = |k: usize| {
-        k + 2 < len && chars[k] == '-' && chars[k + 1] == '-' && chars[k + 2] == '>'
-    };
     while i < len {
-        if is_open(i) {
-            let mut depth = 1usize;
-            i += 5;
-            while i < len && depth > 0 {
-                if is_open(i) {
-                    depth += 1;
-                    i += 5;
-                } else if is_close(i) {
-                    depth -= 1;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            }
+        if is_cfml_comment_open(&chars, i, len) {
+            i = skip_cfml_comment(&chars, i, len);
             continue;
         }
         out.push(chars[i]);
@@ -1149,6 +1126,20 @@ pub(crate) fn strip_hashes(s: &str) -> String {
 }
 
 pub(crate) fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_name: &str) -> Option<usize> {
+    if tag_name.eq_ignore_ascii_case("cfthread") {
+        // `<cfthread action="join" name="a"> … </cfthread>` can hold a body that
+        // its own end tag closes (Lucee skips the body), or be bodyless with
+        // the end tag belonging to the thread around it. Take the first reading
+        // that leaves the thread being searched for closed.
+        return find_closing_tag_in(chars, start, len, tag_name, true)
+            .or_else(|| find_closing_tag_in(chars, start, len, tag_name, false));
+    }
+    find_closing_tag_in(chars, start, len, tag_name, false)
+}
+
+/// `find_closing_tag`; `nonrun_threads_nest` says whether a `<cfthread>` whose
+/// action is not `run` (and that is not self-closed) opens a level.
+fn find_closing_tag_in(chars: &[char], start: usize, len: usize, tag_name: &str, nonrun_threads_nest: bool) -> Option<usize> {
     let close_target = format!("</{}", tag_name);
     let close_lower = close_target.to_lowercase();
     let open_target = format!("<{}", tag_name);
@@ -1159,21 +1150,7 @@ pub(crate) fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_nam
         // A CFML comment is not code: a tag written inside one opens and
         // closes nothing. CFML comments nest.
         if is_cfml_comment_open(chars, i, len) {
-            let mut nest = 1;
-            i += 5;
-            while i < len && nest > 0 {
-                if is_cfml_comment_open(chars, i, len) {
-                    nest += 1;
-                    i += 5;
-                } else if i + 3 < len && chars[i] == '-' && chars[i + 1] == '-'
-                    && chars[i + 2] == '-' && chars[i + 3] == '>'
-                {
-                    nest -= 1;
-                    i += 4;
-                } else {
-                    i += 1;
-                }
-            }
+            i = skip_cfml_comment(chars, i, len);
             continue;
         }
         if chars[i] == '<' {
@@ -1218,12 +1195,37 @@ pub(crate) fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_nam
                             && parse_tag_attributes_ordered(chars, i + open_target.len(), len)
                                 .0
                                 .contains_key("action");
-                        if !self_closing && !bodyless_action {
+                        // In the second reading `<cfthread action="join" name="a">`
+                        // opens no level (see `find_closing_tag`): counting it
+                        // paired it with the end tag of the enclosing thread and
+                        // the code after it was lost.
+                        let bodyless_thread = !nonrun_threads_nest
+                            && tag_name.eq_ignore_ascii_case("cfthread")
+                            && parse_tag_attributes_ordered(chars, i + open_target.len(), len)
+                                .0
+                                .get("action")
+                                .is_some_and(|a| !a.trim().eq_ignore_ascii_case("run"));
+                        if !self_closing && !bodyless_action && !bodyless_thread {
                             depth += 1;
                         }
                         i = tag_end;
                         continue;
                     }
+                }
+                // Any other tag: its attributes and expression are not markup
+                // for this search, so `<cfset s = '</cfloop>'>` or
+                // `<cfset s = '<cfloop'>` must not open or close anything. A
+                // `<cfscript>` body is skipped the same way, comments and
+                // strings included.
+                if is_cf_tag_start(chars, i, len) {
+                    if !tag_name.eq_ignore_ascii_case("cfscript") {
+                        if let Some(after) = skip_cfscript_body(chars, i, len) {
+                            i = after;
+                            continue;
+                        }
+                    }
+                    i = find_tag_end(chars, i, len).max(i + 1);
+                    continue;
                 }
             }
         }
@@ -1232,10 +1234,74 @@ pub(crate) fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_nam
     None
 }
 
+/// When a `<cfscript>` opening tag starts at `i`, the index just past its
+/// `</cfscript>`: the body is scanned as script, so a `</cfloop>` or `<cfloop`
+/// in a string or a comment of it is not markup. `None` when `i` is not a
+/// `<cfscript>` or its end tag is missing (the caller then scans plainly).
+fn skip_cfscript_body(chars: &[char], i: usize, len: usize) -> Option<usize> {
+    const NAME: &str = "<cfscript";
+    if i + NAME.len() >= len || !chars[i..i + NAME.len()].iter().zip(NAME.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b)) {
+        return None;
+    }
+    if !matches!(chars[i + NAME.len()], '>' | '/' | ' ' | '\t' | '\n' | '\r') {
+        return None;
+    }
+    let open_end = find_tag_end(chars, i, len);
+    if open_end >= 2 && chars[open_end - 2] == '/' {
+        return None; // `<cfscript/>` has no body
+    }
+    let end_tag: Vec<char> = "</cfscript".chars().collect();
+    let mut j = open_end;
+    while j < len {
+        let c = chars[j];
+        if c == '"' || c == '\'' {
+            j = skip_cfml_string(chars, j, len);
+        } else if c == '/' && chars.get(j + 1) == Some(&'/') {
+            while j < len && chars[j] != '\n' {
+                j += 1;
+            }
+        } else if c == '/' && chars.get(j + 1) == Some(&'*') {
+            j += 2;
+            while j + 1 < len && !(chars[j] == '*' && chars[j + 1] == '/') {
+                j += 1;
+            }
+            j = (j + 2).min(len);
+        } else if c == '<' && j + end_tag.len() < len && chars[j..j + end_tag.len()].iter().zip(&end_tag).all(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            return Some(find_tag_end(chars, j, len));
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
 /// True when `<!---` (a CFML comment) starts at `i`.
 pub(crate) fn is_cfml_comment_open(chars: &[char], i: usize, len: usize) -> bool {
     i + 4 < len && chars[i] == '<' && chars[i + 1] == '!'
         && chars[i + 2] == '-' && chars[i + 3] == '-' && chars[i + 4] == '-'
+}
+
+/// End (exclusive) of the CFML comment that opens at `i` (`is_cfml_comment_open`).
+/// Comments nest and a comment ends at `--->`, never at a bare `-->`; an unclosed
+/// one runs to `len`. The one scanner every comment skip goes through.
+pub(crate) fn skip_cfml_comment(chars: &[char], i: usize, len: usize) -> usize {
+    let mut j = i + 5;
+    let mut nest = 1usize;
+    while j < len {
+        if is_cfml_comment_open(chars, j, len) {
+            nest += 1;
+            j += 5;
+        } else if j + 3 < len && chars[j] == '-' && chars[j + 1] == '-' && chars[j + 2] == '-' && chars[j + 3] == '>' {
+            nest -= 1;
+            j += 4;
+            if nest == 0 {
+                return j;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    len
 }
 
 /// The `<cfargument>` tags a `<cffunction>` opens with: where each starts and
@@ -1251,6 +1317,11 @@ pub(crate) fn scan_cfargument_run(chars: &[char], start: usize, len: usize) -> (
     while i < len {
         while i < len && chars[i].is_whitespace() {
             i += 1;
+        }
+        // A `<cfargument>` inside a comment declares nothing.
+        if is_cfml_comment_open(chars, i, len) {
+            i = skip_cfml_comment(chars, i, len);
+            continue;
         }
         // The tag name must be followed by a word boundary — ANY whitespace
         // (space, newline, tab), `>` or `/` — not just a literal space:
@@ -1312,6 +1383,11 @@ pub(crate) fn find_nested_tag(chars: &[char], from: usize, len: usize, tag: &str
     let needle: Vec<char> = tag.chars().collect();
     let mut i = from;
     while i < len {
+        // A tag written inside a comment is not the nested block.
+        if is_cfml_comment_open(chars, i, len) {
+            i = skip_cfml_comment(chars, i, len);
+            continue;
+        }
         if chars[i] == '<' {
             let name_start = i + 1;
             if name_start + needle.len() <= len
@@ -2627,6 +2703,7 @@ pub(crate) fn cfinvoke_parts(
     len: usize,
     attrs: &std::collections::HashMap<String, String>,
     quoted: &std::collections::HashSet<String>,
+    order: &[String],
 ) -> Result<(Option<String>, String, usize), usize> {
     // <cfinvoke component="MyComp" method="greet" name="World" returnvariable="msg">
     // → msg = __cfinvoke(MyComp, "greet", {name: "World"});
@@ -2714,7 +2791,9 @@ pub(crate) fn cfinvoke_parts(
     } else {
         let reserved = ["component", "method", "returnvariable", "argumentcollection"];
         let mut extra_parts = Vec::new();
-        for (k, v) in attrs {
+        // In the order they are written: it is the order the method sees its arguments.
+        for k in order {
+            let Some(v) = attrs.get(k) else { continue };
             if reserved.contains(&k.as_str()) {
                 continue;
             }

@@ -2330,6 +2330,15 @@ impl Parser {
             })));
         }
 
+        // The empty statement: `;` where a statement is due (`abstract function f();`,
+        // `if (x) ;`) is not an expression with a missing operand.
+        if self.match_token(&Token::Semicolon) {
+            return Ok(CfmlNode::Statement(Statement::Expression(ExpressionStatement {
+                expr: Expression::Empty,
+                location: stmt_loc,
+            })));
+        }
+
         // Expression statement (may be assignment)
         let expr = self.parse_expression()?;
 
@@ -6073,6 +6082,20 @@ impl Parser {
                 let mut func_spec = self.parse_function()?;
                 func_spec.declared(access, false, captured_rt);
                 spec.functions.push(func_spec.build());
+            } else if let (Token::Identifier(f), Token::LParen, Token::String(marker)) = (self.peek(0).clone(), self.peek(1).clone(), self.peek(2).clone()) {
+                if f == "__tag_island" {
+                    // A tag island (```` ```<cffunction …>``` ````) in the body: the tag front
+                    // end replaces this placeholder by the functions the island declares.
+                    let at = self.current_location();
+                    for _ in 0..3 {
+                        self.advance();
+                    }
+                    self.match_token(&Token::RParen);
+                    self.match_token(&Token::Semicolon);
+                    spec.functions.push(FunctionSpec::new(marker, at).build());
+                } else {
+                    self.advance();
+                }
             } else {
                 // Skip unexpected tokens
                 self.advance();
@@ -8383,7 +8406,13 @@ impl Parser {
             }
             Token::LBracket => self.parse_array_literal(),
             Token::LBrace => self.parse_struct_literal(),
-            _ => Ok(Expression::Empty),
+            // A token that cannot start an expression where an operand is due
+            // (`a +`, `x = ;`, `!`): Lucee refuses to compile it. The empty
+            // statement `;` never gets here (`parse_statement`).
+            _ => {
+                self.current = self.current.saturating_sub(1);
+                Err(self.parse_error("Expected an expression"))
+            }
         }
     }
 

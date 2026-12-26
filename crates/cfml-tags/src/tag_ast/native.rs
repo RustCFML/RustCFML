@@ -105,7 +105,7 @@ impl Template {
             return self.switch(i, start, name_end, out, stmts);
         }
         if name == "cffunction" {
-            return self.function(i, start, name_end, stmts);
+            return self.function(i, start, name_end, out, stmts);
         }
         if name == "cfargument" {
             return self.argument(i, start, name_end, stmts);
@@ -189,8 +189,9 @@ impl Template {
         let (attrs, quoted, order, _) = tp::parse_tag_attributes_ordered(chars, name_end, len);
         let tag = Tag { attrs, quoted, order, start, loc: tp::location_of(start, open_end), t: self };
         let mut j = open_end;
-        let body_out = if name == "cfsavecontent" { out } else { false };
-        let (body, stop) = self.nodes(&mut j, &[&format!("/{name}")], body_out)?;
+        // The body inherits the output context: `#x#` in a `<cflock>` or
+        // `<cfsilent>` inside `<cfoutput>` is an expression, as in a savecontent.
+        let (body, stop) = self.nodes(&mut j, &[&format!("/{name}")], out)?;
         if !matches!(stop, Stop::Close { .. }) || j != close {
             return fb(format!("<{name}> body did not end at its close tag"));
         }
@@ -207,10 +208,7 @@ impl Template {
                 // unscoped name that lands in a shared component's `variables`.
                 let end = cfml_ast::tag_build::call("__cfsavecontent_end", vec![], loc);
                 let store = match tag.attrs.get("variable") {
-                    Some(v) => {
-                        let v = tp::strip_hashes(v);
-                        tag.assign(tag.assign_target("variable", &v)?, end)
-                    }
+                    Some(v) => tag.store("variable", v, end)?,
                     None => Statement::Var(Var { name: "__savecontent_result".to_string(), value: Some(end), location: loc }),
                 };
                 built.push(cfml_ast::tag_build::call_statement("__cfsavecontent_start", vec![], loc));
@@ -258,7 +256,7 @@ impl Template {
     }
 
     /// `<cfthread>` with a body: `__cfthread_run(name, function() { body }, attributes, priority)`.
-    /// Any other action takes no body and is built like its bodiless form.
+    /// Any other action takes no body (Lucee skips it) and is built like its bodiless form.
     pub(super) fn thread_block(&self, i: &mut usize, start: usize, name_end: usize) -> Result<Vec<Statement>, Fallback> {
         let (chars, len) = (&self.chars, self.len());
         let open_end = tp::find_tag_end(chars, name_end, len);
@@ -271,11 +269,9 @@ impl Template {
             *i = close_end;
             return tag.thread();
         }
-        let mut j = open_end;
-        let (body, stop) = self.nodes(&mut j, &["/cfthread"], false)?;
-        if !matches!(stop, Stop::Close { .. }) || j != close {
-            return fb("<cfthread> body did not end at its close tag");
-        }
+        // The body is read with its own end tag as the horizon, so a
+        // `<cfthread action="join">` inside it cannot claim that end tag.
+        let body = self.range_nodes(open_end, close, false)?;
         let loc = tag.loc;
         // "" = unnamed: __cfthread_run generates a unique name (GH #572).
         let thread_name = tag.attrs.get("name").cloned().unwrap_or_default();
@@ -388,7 +384,7 @@ impl Template {
     fn invoke(&self, i: &mut usize, start: usize, name_end: usize, stmts: &mut Vec<Statement>) -> Result<bool, Fallback> {
         let (chars, len) = (&self.chars, self.len());
         let (attrs, quoted, order, tag_end) = tp::parse_tag_attributes_ordered(chars, name_end, len);
-        let (target, call, consumed) = match tp::cfinvoke_parts(chars, start, tag_end, len, &attrs, &quoted) {
+        let (target, call, consumed) = match tp::cfinvoke_parts(chars, start, tag_end, len, &attrs, &quoted, &order) {
             Ok(parts) => parts,
             Err(consumed) => (None, tp::WEBSERVICE_REFUSAL.to_string(), consumed),
         };
@@ -604,6 +600,11 @@ impl Template {
         let mut default_location = None;
         let mut j = open_end;
         while j < close {
+            // A tag written inside a comment is not a case.
+            if self.comment_open_at(j) {
+                j = self.comment_end(j);
+                continue;
+            }
             if chars[j] != '<' {
                 j += 1;
                 continue;
@@ -821,7 +822,7 @@ impl Template {
 
     /// `<cffunction>` with its `<cfargument>`s: the declaration comes from the
     /// open tag and the arguments, the body is the elements up to `</cffunction>`.
-    fn function(&self, i: &mut usize, start: usize, name_end: usize, stmts: &mut Vec<Statement>) -> Result<bool, Fallback> {
+    fn function(&self, i: &mut usize, start: usize, name_end: usize, out: bool, stmts: &mut Vec<Statement>) -> Result<bool, Fallback> {
         let (chars, len) = (&self.chars, self.len());
         let open_end = tp::find_tag_end(chars, name_end, len);
         if tp::is_self_closing_tag(chars, open_end) {
@@ -867,7 +868,9 @@ impl Template {
         // `output="true"` means the body is processed AS IF INSIDE <cfoutput>
         // (`#expr#` interpolates, `##` is a literal `#`). An omitted attribute
         // emits the body raw and `output="false"` suppresses it at run time.
-        let output_true = attrs.get("output").is_some_and(|v| {
+        // Declared inside `<cfoutput>` with no `output` attribute, the body is
+        // processed as inside it too (Lucee).
+        let output_true = attrs.get("output").map_or(out, |v| {
             let v = v.trim();
             v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") || v == "1"
         });
@@ -941,8 +944,11 @@ impl Template {
     fn stored_proc(&self, i: &mut usize, start: usize, name_end: usize, stmts: &mut Vec<Statement>) -> Result<bool, Fallback> {
         let (chars, len) = (&self.chars, self.len());
         let (attrs, _quoted, _order, tag_end) = tp::parse_tag_attributes_ordered(chars, name_end, len);
-        let Some(close) = tp::find_closing_tag(chars, tag_end, len, "cfstoredproc") else { return missing_end("cfstoredproc") };
-        let end = tp::find_tag_end(chars, close, len);
+        // The tag needs no end tag (Lucee): `<cfstoredproc … />`, or one left open, is a
+        // call with no parameters or result sets of its own.
+        let closer = if tp::is_self_closing_tag(chars, tag_end) { None } else { tp::find_closing_tag(chars, tag_end, len, "cfstoredproc") };
+        let close = closer.unwrap_or(tag_end);
+        let end = if closer.is_some() { tp::find_tag_end(chars, close, len) } else { tag_end };
         let body: String = chars[tag_end..close].iter().collect();
         let mark = tp::mark_abs('F', start);
         let mut built = if let Some(script) = tp::cfstoredproc_plain_script(&attrs, &body) {
@@ -1190,14 +1196,13 @@ impl Template {
         } else {
             let opts = tp::cfhttp_plain_options(body.as_deref(), &tag.attrs, &tag.quoted, &tag.order);
             let result = tag.attrs.get("result").cloned().unwrap_or_else(|| "cfhttp".to_string());
-            let target = tag.assign_target("result", &result)?;
             let opts = self.expression(&opts, start)?;
             let call = Expression::FunctionCall(Box::new(FunctionCall {
                 name: Box::new(tag.ident("cfhttp")),
                 arguments: vec![opts],
                 location: loc,
             }));
-            stmts.push(tag.assign(target, call));
+            stmts.push(tag.store("result", &result, call)?);
         }
         *i = tag_loc_end;
         Ok(true)
@@ -1491,10 +1496,14 @@ impl Tag<'_> {
                 Ok(vec![self.call("__cfthread_join", vec![name, timeout])])
             }
             "terminate" => {
-                let name = match self.attrs.get("name") {
-                    Some(_) => self.value("name")?.unwrap(),
-                    None => self.string("thread1"),
-                };
+                // No `name` is an error (Lucee 7.1.2), not a thread called thread1.
+                if !self.attrs.contains_key("name") {
+                    return self.emit(
+                        None,
+                        "throw(\"Attribute [name] for tag [thread] is required if attribute action has the value [terminate]\")",
+                    );
+                }
+                let name = self.value("name")?.unwrap();
                 Ok(vec![self.call("__cfthread_terminate", vec![name])])
             }
             "run" => Ok(Vec::new()),
@@ -1536,6 +1545,25 @@ impl Tag<'_> {
         })
     }
 
+    /// Store `value` in the variable the attribute `attr` names: a variable
+    /// (`r`, `local.r`, `parts['k']`), a function-local declaration (`var r`, kept
+    /// from the older lowering), or a name built at run time (`r_#i#`, `#n#`,
+    /// `parts.#key#`), which is evaluated and assigned by name.
+    fn store(&self, attr: &str, target: &str, value: Expression) -> Result<Statement, Fallback> {
+        let t = target.trim();
+        if t.contains('#') {
+            let name = self.interpolated(t)?;
+            return Ok(self.call("setVariable", vec![name, value]));
+        }
+        if let Some(name) = t.strip_prefix("var").filter(|r| r.starts_with(char::is_whitespace)).map(str::trim) {
+            let simple = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') && !name.starts_with(|c: char| c.is_ascii_digit());
+            if simple {
+                return Ok(Statement::Var(Var { name: name.to_string(), value: Some(value), location: self.loc }));
+            }
+        }
+        Ok(self.assign(self.assign_target(attr, t)?, value))
+    }
+
     /// The statement `target = call` (or just `call`), both given as CFML text.
     /// A call or target that does not parse, or a target that is not assignable,
     /// is the tag's error.
@@ -1548,7 +1576,7 @@ impl Tag<'_> {
         let call = self.t.expression(call, self.start)?;
         Ok(vec![match target {
             None => Statement::Expression(ExpressionStatement { expr: call, location: self.loc }),
-            Some(t) => self.assign(self.assign_target(attr, t)?, call),
+            Some(t) => self.store(attr, t, call)?,
         }])
     }
 
@@ -1629,8 +1657,7 @@ impl Tag<'_> {
         let Some(name) = self.attrs.get("name") else {
             return Ok(vec![Statement::Expression(ExpressionStatement { expr: call, location: self.loc })]);
         };
-        let target = self.assign_target("name", name)?;
-        Ok(vec![self.assign(target, call)])
+        Ok(vec![self.store("name", name, call)?])
     }
 
     /// `writeDump(var=..., attr=...)`: every attribute rides as a named argument.
