@@ -157,11 +157,7 @@ async fn handle_post(
         }
     }
 
-    let runtime = McpRuntime {
-        server_state: state.server_state.clone(),
-        vfs: state.vfs.clone(),
-        sandbox: state.sandbox,
-    };
+    let runtime = McpRuntime::from_app(&state);
 
     // The manifest is loaded once here when the batch calls a tool, both to
     // choose the response mode and to hand to the engine — otherwise the same
@@ -462,11 +458,7 @@ async fn guard(
     let caller = match auth::decide(cfg, peer, headers).map_err(deny)? {
         auth::Decision::Done(caller) => caller,
         auth::Decision::Resolve(token) => {
-            let runtime = McpRuntime {
-                server_state: state.server_state.clone(),
-                vfs: state.vfs.clone(),
-                sandbox: state.sandbox,
-            };
+            let runtime = McpRuntime::from_app(state);
             let returned = super::dispatch::authenticate(
                 runtime,
                 state.doc_root.clone(),

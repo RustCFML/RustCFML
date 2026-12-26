@@ -1,0 +1,15 @@
+# Built by tests/ext_dispatch.rs as a real shared library. Its own workspace, so
+# the main build never compiles it.
+[workspace]
+
+[package]
+name    = "dispatch-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustcfml-module = { path = "../../../../../rustcfml-module" }

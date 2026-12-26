@@ -76,6 +76,18 @@ pub mod status {
     /// `catch( any )` in CFML, an extension cannot take it: it is raised when
     /// the call returns, whatever the extension does.
     pub const NOT_CATCHABLE: u32 = 9;
+    /// [`HostVtable::dispatch`](super::HostVtable::dispatch): no server is
+    /// running to dispatch into — before `on_start`, after the server stopped,
+    /// or in a CLI run.
+    pub const UNAVAILABLE: u32 = 10;
+    /// `dispatch`: every `server.maxConcurrentRequests` slot stayed busy.
+    /// Nothing ran; worth retrying.
+    pub const BUSY: u32 = 11;
+    /// `dispatch`: the application failed to start (`onApplicationStart`
+    /// threw, or `Application.cfc` does not compile). The callback did not run.
+    pub const APP_START: u32 = 12;
+    /// `dispatch`: the callback ran and failed.
+    pub const FAILED: u32 = 13;
 }
 
 /// Type discriminants reported by [`HostVtable::val_type`].
@@ -494,6 +506,56 @@ pub struct ModuleDecl {
     /// rule.
     pub tag_starts: *const TagStartDecl,
     pub tag_start_count: usize,
+    /// Server lifecycle hooks. APPENDED after the start hooks, under the same
+    /// rule. A host too old to read them loads the module and never calls them.
+    pub on_start: Option<ServerStartFn>,
+    pub on_stop: Option<ServerStopFn>,
+}
+
+/// Run once when `rustcfml --serve` has bound its listener and before it
+/// answers the first request: the place to start a background listener.
+///
+/// `server` is a struct: `webroot` (absolute path) and `production` (boolean).
+/// Its keys may grow. [`HostVtable::dispatch`] works from here on. `ctx` has no
+/// VM behind it, so scopes and CFML calls need a `dispatch`. Return promptly:
+/// the server waits. An error (or non-zero) is reported as a warning, the
+/// server carries on, and this module's `on_stop` is not called.
+///
+/// Never called outside the web server (a CLI run, `rustcfml mcp`).
+pub type ServerStartFn = unsafe extern "C-unwind" fn(ctx: *mut Ctx, server: ValueHandle) -> u32;
+
+/// Run once when the server is told to stop, alongside the draining of HTTP
+/// requests. [`HostVtable::dispatch`] still works, so work already accepted can
+/// be finished. The host waits at most `timeout_ms`, then exits regardless.
+pub type ServerStopFn = unsafe extern "C-unwind" fn(ctx: *mut Ctx, timeout_ms: u64) -> u32;
+
+/// The function [`HostVtable::dispatch`] runs, on a host thread, with a `ctx`
+/// that has a VM and an entered application. `data` is
+/// [`DispatchRequest::data`]. A pending error or a non-zero return is a failure.
+pub type DispatchFn = unsafe extern "C-unwind" fn(ctx: *mut Ctx, data: *mut c_void) -> u32;
+
+/// What [`HostVtable::dispatch`] is asked to do.
+#[repr(C)]
+pub struct DispatchRequest {
+    /// `size_of::<DispatchRequest>()` as the module sees it.
+    pub size: usize,
+    /// The file the dispatch runs as: it decides which `Application.cfc`
+    /// applies and what a relative component path is relative to. Absolute, or
+    /// relative to the web root. Empty means the web root itself. It need not
+    /// exist, and is not executed.
+    pub source: StrRef,
+    pub run: DispatchFn,
+    /// Handed to `run` and `on_error` untouched. `run` is called on ANOTHER
+    /// thread while the caller waits.
+    pub data: *mut c_void,
+    /// Called on the calling thread, before `dispatch` returns, when it is
+    /// about to return anything but [`status::OK`]. The strings are valid only
+    /// during the call. `error_type` is the CFML exception type; an
+    /// uncatchable end of request has the type `abort`, `redirect` or
+    /// `requesttimeout`.
+    pub on_error: Option<
+        unsafe extern "C" fn(data: *mut c_void, error_type: StrRef, message: StrRef, detail: StrRef),
+    >,
 }
 
 // A ModuleDecl is built from statics in the module and only ever read by the
@@ -833,6 +895,26 @@ pub struct HostVtable {
     /// From inside a tag handler: which pass of the body just ended, from 1.
     /// 0 outside a tag handler. Gated on [`HostVtable::has`].
     pub tag_pass: unsafe extern "C" fn(*mut Ctx) -> u32,
+
+    // ---- appended after `tag_pass`: running CFML from the module's own threads
+
+    /// Run `request.run` with a fresh VM inside the application, and wait for it.
+    ///
+    /// The one entry that takes no `ctx` and may be called from ANY thread at
+    /// any time: a listener thread has no call in progress to borrow one from.
+    /// The host starts the application if this is its first use
+    /// (`onApplicationStart`), gives `run` an ordinary per-call `ctx`, and
+    /// publishes `application` writes afterwards whether or not `run` failed.
+    /// Handles die with that `ctx`, so `run` must copy out what it needs.
+    ///
+    /// Blocks the calling thread for the whole of it; an async module calls it
+    /// from a blocking worker. Counts against `server.maxConcurrentRequests`
+    /// exactly as an HTTP request does. Calling it from inside a request holds
+    /// two slots, and deadlocks on any lock the request already holds.
+    ///
+    /// Returns [`status::OK`], [`status::UNAVAILABLE`], [`status::BUSY`],
+    /// [`status::APP_START`] or [`status::FAILED`]. Gated on [`HostVtable::has`].
+    pub dispatch: unsafe extern "C" fn(request: *const DispatchRequest) -> u32,
 }
 
 impl HostVtable {
@@ -896,7 +978,12 @@ mod tests {
             offset_of!(HostVtable, path_changed) + size_of::<usize>(),
             "the tag-repeat entries were inserted before the end of the table"
         );
-        assert_eq!(offset_of!(HostVtable, tag_pass) + size_of::<usize>(), size_of::<HostVtable>());
+        assert_eq!(
+            offset_of!(HostVtable, dispatch),
+            offset_of!(HostVtable, tag_pass) + size_of::<usize>(),
+            "the dispatch entry was inserted before the end of the table"
+        );
+        assert_eq!(offset_of!(HostVtable, dispatch) + size_of::<usize>(), size_of::<HostVtable>());
     }
 
     #[test]

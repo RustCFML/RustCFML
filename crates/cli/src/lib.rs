@@ -5,6 +5,9 @@ pub mod extensions;
 /// The `rustcfml ext …` subcommand.
 #[cfg(not(target_arch = "wasm32"))]
 mod ext_cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod extension_host;
+mod dispatch;
 mod rewrite;
 mod session;
 mod mcp;
@@ -3386,7 +3389,25 @@ async fn async_run_server(
     let app = app
         .fallback(handle_request)
         .layer(socketio_layer)
-        .with_state(app_state);
+        .with_state(app_state.clone());
+
+    // Extension listeners. Started from each bind site below, once the bind has
+    // succeeded; stopped as soon as the shutdown signal arrives, so they drain
+    // alongside HTTP rather than accepting work until the last request ends.
+    let (extensions_stopped_tx, extensions_stopped) = tokio::sync::oneshot::channel::<()>();
+    let start_extensions = {
+        let webroot = banner_root.clone();
+        async move {
+            let running = extension_host::start(&app_state, &webroot, production).await;
+            async move {
+                shutdown_signal().await;
+                tokio::spawn(async move {
+                    extension_host::stop(running).await;
+                    let _ = extensions_stopped_tx.send(());
+                });
+            }
+        }
+    };
 
     match socket {
         // --socket: bind a Unix domain socket instead of a TCP port.
@@ -3405,6 +3426,7 @@ async fn async_run_server(
                     eprintln!("Failed to bind Unix socket {}: {}", sock_path.display(), e);
                     exit(1);
                 });
+                let shutdown = start_extensions.await;
                 print_ready_banner(
                     &format!("listening on Unix socket: {}", sock_path.display()),
                     mode,
@@ -3423,9 +3445,10 @@ async fn async_run_server(
                     app,
                     header_read_timeout,
                     |_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-                    shutdown_signal(),
+                    shutdown,
                 )
                 .await;
+                let _ = extensions_stopped.await;
                 cfml_vm::upload_temp::remove_outstanding_upload_temp_files();
                 #[cfg(all(feature = "obs-otel", not(target_arch = "wasm32")))]
                 otel::shutdown();
@@ -3456,6 +3479,7 @@ async fn async_run_server(
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| format!("{host}:{port}"));
+            let shutdown = start_extensions.await;
             print_ready_banner(&format!("running on http://{bound}"), mode, &banner_root);
             // Disable Nagle's algorithm on accepted connections. For a request/response
             // HTTP server, Nagle adds latency by holding small writes, and can stall on
@@ -3471,7 +3495,8 @@ async fn async_run_server(
             // being killed mid-flight by the signal — and it is what makes
             // `docker stop` / `kubectl delete pod` exit promptly and cleanly
             // instead of waiting out the grace period (see `shutdown_signal`).
-            serve_with_header_timeout(listener, app, header_read_timeout, |a| *a, shutdown_signal()).await;
+            serve_with_header_timeout(listener, app, header_read_timeout, |a| *a, shutdown).await;
+            let _ = extensions_stopped.await;
             // Nothing can be reading this process's upload temp files once it
             // is gone (GH #386).
             cfml_vm::upload_temp::remove_outstanding_upload_temp_files();

@@ -1962,6 +1962,263 @@ impl<'a> Value<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// Running CFML from the extension's own threads
+// ---------------------------------------------------------------------------
+
+/// Why a [`Dispatcher::dispatch`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchErrorKind {
+    /// No server is running: before `on_start`, after shutdown, or in a CLI
+    /// run. Also an engine too old to dispatch.
+    Unavailable,
+    /// Every `server.maxConcurrentRequests` slot stayed busy. Nothing ran, so
+    /// a retry is safe.
+    Busy,
+    /// The application failed to start. Your closure did not run.
+    AppStart,
+    /// Your closure ran and failed: it returned `Err`, it panicked, or CFML it
+    /// called threw and you did not take the error.
+    Failed,
+}
+
+/// A failed [`Dispatcher::dispatch`]. Owned, so it can leave the thread.
+#[derive(Debug, Clone)]
+pub struct DispatchError {
+    pub kind: DispatchErrorKind,
+    /// The CFML exception type. `abort`, `redirect` or `requesttimeout` when
+    /// the CFML ended the call rather than threw.
+    pub error_type: String,
+    pub message: String,
+    pub detail: String,
+}
+
+impl DispatchError {
+    /// Whether the same dispatch might succeed later without anything changing
+    /// in the application — for SMTP, a 4xx answer rather than a 5xx.
+    pub fn is_transient(&self) -> bool {
+        self.kind != DispatchErrorKind::Failed
+    }
+}
+
+impl core::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+/// Runs CFML from any thread the extension owns. Copy it wherever it is needed.
+///
+/// Everything else in this crate needs a [`Ctx`], which exists only while the
+/// engine is calling the extension. A listener thread has no such call, so it
+/// asks for one: [`Dispatcher::dispatch`] has the engine build a fresh VM on one
+/// of its own threads, enter the application (starting it if this is its first
+/// use) and lend a `Ctx` to a closure.
+#[derive(Debug, Clone, Copy)]
+pub struct Dispatcher {
+    _private: (),
+}
+
+struct DispatchJob<T, F> {
+    f: Option<F>,
+    out: Option<T>,
+    error: Option<DispatchError>,
+}
+
+unsafe extern "C-unwind" fn dispatch_run<T, F>(raw: *mut abi::Ctx, data: *mut c_void) -> u32
+where
+    F: for<'a> FnOnce(&'a Ctx) -> Result<T>,
+{
+    let job = &mut *(data as *mut DispatchJob<T, F>);
+    let ctx = Ctx::from_raw(raw);
+    let Some(f) = job.f.take() else { return 1 };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&ctx))) {
+        Ok(Ok(v)) => {
+            job.out = Some(v);
+            abi::status::OK
+        }
+        Ok(Err(e)) => {
+            finish(&ctx, Err(e));
+            1
+        }
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            finish(&ctx, Err(Error::new(format!("dispatch panicked: {detail}"))));
+            1
+        }
+    }
+}
+
+unsafe extern "C" fn dispatch_failed<T, F>(
+    data: *mut c_void,
+    error_type: StrRef,
+    message: StrRef,
+    detail: StrRef,
+) {
+    let job = &mut *(data as *mut DispatchJob<T, F>);
+    job.error = Some(DispatchError {
+        kind: DispatchErrorKind::Failed,
+        error_type: error_type.as_str().to_string(),
+        message: message.as_str().to_string(),
+        detail: detail.as_str().to_string(),
+    });
+}
+
+impl Dispatcher {
+    /// Whether this engine can dispatch at all. Call it in `on_load` to refuse
+    /// an engine too old to run the extension; it says nothing about whether a
+    /// server is running yet.
+    pub fn supported() -> bool {
+        host().has(core::mem::offset_of!(HostVtable, dispatch))
+    }
+
+    /// The dispatcher. An error only on an engine too old to have one.
+    pub fn get() -> Result<Dispatcher> {
+        if Dispatcher::supported() {
+            return Ok(Dispatcher { _private: () });
+        }
+        Err(Error::expression(
+            "this engine cannot run CFML from an extension's own threads; upgrade RustCFML",
+        ))
+    }
+
+    /// Run `f` inside the application, and wait for it.
+    ///
+    /// `source` is the file to run as: it decides which `Application.cfc`
+    /// applies and what a relative component path is relative to. Absolute, or
+    /// relative to the web root; `""` for the web root itself.
+    ///
+    /// ```ignore
+    /// let accepted = dispatcher.dispatch("smtp/Inbound.cfc", |ctx| {
+    ///     let mail = ctx.strukt();
+    ///     mail.put("from", ctx.string(&from))?;
+    ///     let handler = ctx.new_component("Inbound", &[])?;
+    ///     Ok(handler.invoke("onMessage", &[mail])?.is_true())
+    /// })?;
+    /// ```
+    ///
+    /// What `f` returns is copied out of the call, so it is plain Rust data: a
+    /// [`Value`] cannot leave the closure. Page output is discarded.
+    ///
+    /// This **blocks** the calling thread. From async code, call it through your
+    /// runtime's `spawn_blocking`. Do not call it from inside a CFML request
+    /// (you already have a `Ctx` there): it would hold a second request slot,
+    /// and wait forever on any lock that request holds.
+    pub fn dispatch<T, F>(&self, source: &str, f: F) -> core::result::Result<T, DispatchError>
+    where
+        F: for<'a> FnOnce(&'a Ctx) -> Result<T> + Send,
+        T: Send,
+    {
+        let mut job = DispatchJob { f: Some(f), out: None, error: None };
+        let request = abi::DispatchRequest {
+            size: core::mem::size_of::<abi::DispatchRequest>(),
+            source: StrRef::new(source),
+            run: dispatch_run::<T, F>,
+            data: &mut job as *mut DispatchJob<T, F> as *mut c_void,
+            on_error: Some(dispatch_failed::<T, F>),
+        };
+        // SAFETY: `f` and `T` are `Send`, and the host returns only once `run`
+        // has finished with `job` or will never be called.
+        let code = unsafe { (host().dispatch)(&request) };
+        let kind = match code {
+            abi::status::OK => {
+                if let Some(v) = job.out.take() {
+                    return Ok(v);
+                }
+                DispatchErrorKind::Failed
+            }
+            abi::status::BUSY => DispatchErrorKind::Busy,
+            abi::status::APP_START => DispatchErrorKind::AppStart,
+            abi::status::FAILED => DispatchErrorKind::Failed,
+            _ => DispatchErrorKind::Unavailable,
+        };
+        let error = job.error.take().unwrap_or_else(|| DispatchError {
+            kind,
+            error_type: String::new(),
+            message: format!("the dispatch did not run (status {code})"),
+            detail: String::new(),
+        });
+        Err(DispatchError { kind, ..error })
+    }
+}
+
+/// The running web server, as handed to `on_start`. Owned and `Send`, so move
+/// it into the listener thread.
+#[derive(Debug, Clone)]
+pub struct Server {
+    pub dispatcher: Dispatcher,
+    /// Absolute path of the web root.
+    pub webroot: std::path::PathBuf,
+    /// Whether the server runs with `--production`.
+    pub production: bool,
+}
+
+#[doc(hidden)]
+pub mod lifecycle {
+    //! Shims the [`module!`] macro emits. Not a stable surface.
+    use super::*;
+
+    pub trait Hooks {
+        fn start(_server: Server) -> Result<()> {
+            Ok(())
+        }
+        fn stop(_timeout: core::time::Duration) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    unsafe fn run(raw: *mut abi::Ctx, what: &str, f: impl FnOnce(&Ctx) -> Result<()>) -> u32 {
+        let ctx = Ctx::from_raw(raw);
+        let mut ok = false;
+        let ok_ref = &mut ok;
+        guard(
+            &ctx,
+            what,
+            std::panic::AssertUnwindSafe(|| {
+                let r = f(&ctx);
+                *ok_ref = r.is_ok();
+                finish(&ctx, r.map(|()| ctx.null()))
+            }),
+        );
+        if ok {
+            abi::status::OK
+        } else {
+            1
+        }
+    }
+
+    /// # Safety
+    /// Called by the host with a live ctx and handle.
+    pub unsafe extern "C-unwind" fn start_shim<H: Hooks>(
+        raw: *mut abi::Ctx,
+        server: ValueHandle,
+    ) -> u32 {
+        run(raw, "on_start", |ctx| {
+            let info = internal::value_from(ctx, server);
+            H::start(Server {
+                dispatcher: Dispatcher::get()?,
+                webroot: info.key("webroot").to_string().into(),
+                production: info.key("production").is_true(),
+            })
+        })
+    }
+
+    /// # Safety
+    /// Called by the host with a live ctx.
+    pub unsafe extern "C-unwind" fn stop_shim<H: Hooks>(
+        raw: *mut abi::Ctx,
+        timeout_ms: u64,
+    ) -> u32 {
+        run(raw, "on_stop", |_| H::stop(core::time::Duration::from_millis(timeout_ms)))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // module!
 // ---------------------------------------------------------------------------
 
@@ -2014,9 +2271,16 @@ macro_rules! __tag_option {
 /// tag_starts: { "documentitem" => documentitem_start },
 /// ```
 ///
-/// `on_load` names an optional `fn() -> Result<()>` run once per process,
-/// after the host vtable is installed — the place for thread pools and caches,
-/// never per-call work.
+/// `on_load` names an optional `fn(&Ctx, Value) -> Result<()>` run once per
+/// process, after the host vtable is installed, with the extension's
+/// `.cfconfig.json` settings — the place for thread pools and caches, never
+/// per-call work.
+///
+/// `on_start` names an optional `fn(Server) -> Result<()>` run when the web
+/// server is about to answer its first request, and `on_stop` an optional
+/// `fn(Duration) -> Result<()>` run when it shuts down, given how long the
+/// engine will wait. Neither runs in a CLI run. See [`Server`] and
+/// [`Dispatcher`].
 #[macro_export]
 macro_rules! module {
     (
@@ -2031,8 +2295,17 @@ macro_rules! module {
         $(, tags: { $( $tag_name:literal => $tag_fn:path $( { $( $tag_key:ident : $tag_val:tt ),* $(,)? } )? ),* $(,)? } )?
         $(, tag_starts: { $( $start_tag:literal => $start_fn:path ),* $(,)? } )?
         $(, on_load: $on_load:path )?
+        $(, on_start: $on_start:path )?
+        $(, on_stop: $on_stop:path )?
         $(,)?
     ) => {
+        #[doc(hidden)]
+        struct __RustcfmlHooks;
+        impl $crate::lifecycle::Hooks for __RustcfmlHooks {
+            $( fn start(server: $crate::Server) -> $crate::Result<()> { $on_start(server) } )?
+            $( fn stop(timeout: core::time::Duration) -> $crate::Result<()> { $on_stop(timeout) } )?
+        }
+
         #[doc(hidden)]
         static __RUSTCFML_BIFS: &[$crate::abi::BifDecl] = &[
             $( $(
@@ -2226,6 +2499,24 @@ macro_rules! module {
             tag_count: __RUSTCFML_TAGS.len(),
             tag_starts: __RUSTCFML_TAG_STARTS.as_ptr(),
             tag_start_count: __RUSTCFML_TAG_STARTS.len(),
+            on_start: {
+                #[allow(unused_mut, unused_assignments)]
+                let mut hook: Option<$crate::abi::ServerStartFn> = None;
+                $(
+                    let _ = stringify!($on_start);
+                    hook = Some($crate::lifecycle::start_shim::<__RustcfmlHooks>);
+                )?
+                hook
+            },
+            on_stop: {
+                #[allow(unused_mut, unused_assignments)]
+                let mut hook: Option<$crate::abi::ServerStopFn> = None;
+                $(
+                    let _ = stringify!($on_stop);
+                    hook = Some($crate::lifecycle::stop_shim::<__RustcfmlHooks>);
+                )?
+                hook
+            },
         };
 
         /// The symbol the loader resolves.

@@ -592,6 +592,112 @@ pending), and a named call returns an error saying which tier it needs.
 
 ---
 
+## Running a server of your own
+
+An extension can listen for something other than HTTP (SMTP, AMQP, a timer) and
+answer it with CFML. It needs two things the calls above cannot give it: a moment
+to start, and a `Ctx` on a thread CFML never called.
+
+```rust
+use std::time::Duration;
+use rustcfml_module::{module, Result, Server};
+
+fn on_start(server: Server) -> Result<()> {
+    std::thread::spawn(move || {
+        for mail in listen() {
+            let answer = server.dispatcher.dispatch("smtp/Inbound.cfc", |ctx| {
+                let message = ctx.strukt();
+                message.put("from", ctx.string(&mail.from))?;
+                message.put("body", ctx.string(&mail.body))?;
+                let handler = ctx.new_component("Inbound", &[])?;
+                Ok(handler.invoke("onMessage", &[message])?.is_true())
+            });
+            match answer {
+                Ok(accepted) => mail.reply(accepted),
+                Err(e) if e.is_transient() => mail.try_again_later(),
+                Err(e) => mail.refuse(&e.message),
+            }
+        }
+    });
+    Ok(())
+}
+
+fn on_stop(timeout: Duration) -> Result<()> {
+    stop_listening_and_drain(timeout)
+}
+
+module! {
+    name: "smtp",
+    version: "0.1.0",
+    tier: rustcfml_module::abi::tier::EXCEPTIONS,
+    on_start: on_start,
+    on_stop: on_stop,
+}
+```
+
+### `on_start` and `on_stop`
+
+Both run once, and only under `rustcfml --serve`, never in a CLI run or
+`rustcfml mcp`.
+
+- **`on_start`** runs after the server has bound its port and before it answers
+  its first request, so return promptly. `Server` carries the `dispatcher`, the
+  absolute `webroot` and whether this is `--production`. An `Err` is printed as a
+  warning and the server carries on without the extension's listener. Settings
+  from `.cfconfig.json` arrive in `on_load`, which runs first.
+- **`on_stop`** runs when the server is told to stop, at the same time as HTTP
+  requests drain. You can still dispatch, so finish what you have accepted. The
+  engine waits up to the `timeout` it passes (8 seconds) and then exits without
+  you.
+
+### `dispatch`
+
+`dispatcher.dispatch( source, closure )` can be called from any thread, any
+number at a time. Each call gets a fresh VM inside the application, exactly as an
+MCP tool or a WebSocket handler does: `onApplicationStart` runs if nothing has
+started the application yet, `application` and `server` are live, writes to
+`application` are kept even if the call then fails, and there is no request,
+session or page output.
+
+- **`source`** is the file to run as. It decides which `Application.cfc` applies
+  and what a relative component path is relative to. Absolute, or relative to
+  the web root; `""` for the web root itself.
+- **It blocks** until the CFML finishes. From async code, call it through your
+  runtime's `spawn_blocking`.
+- **It takes a request slot** (`server.maxConcurrentRequests`), as an HTTP request
+  does, waiting two seconds for one.
+- **Return plain Rust data.** A `Value` dies with its call, so it cannot leave
+  the closure; the compiler enforces it.
+- **Do not call it from inside a CFML request.** You have a `Ctx` there already.
+  It would take a second slot, and wait on any lock the request holds.
+
+A failure is a `DispatchError` whose `kind` says what to do about it:
+
+| `kind` | Did your closure run? | |
+|---|---|---|
+| `Busy` | no | every request slot stayed taken; retry |
+| `AppStart` | no | the application failed to start |
+| `Unavailable` | no | no server is running, or it has stopped |
+| `Failed` | yes | it returned `Err`, panicked, or CFML threw |
+
+`error_type`, `message` and `detail` are the CFML exception's. `is_transient()`
+is true for the first three. Use `try_invoke` inside the closure to handle a CFML
+error there instead.
+
+### On an older engine
+
+Both were added after tier 4 and are not a tier of their own. An engine without
+them loads the extension and never calls `on_start`, so a gateway would sit there
+silently. Refuse to load instead:
+
+```rust
+fn on_load(_ctx: &Ctx, _settings: Value<'_>) -> Result<()> {
+    Dispatcher::get().map(|_| ())
+}
+```
+
+---
+
 ## SQL functions
 
 An extension can add functions to Query-of-Queries:

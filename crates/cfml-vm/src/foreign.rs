@@ -892,6 +892,8 @@ pub static HOST_VTABLE: HostVtable = HostVtable {
     // ---- repeating a tag's body ----
     tag_repeat: h_tag_repeat,
     tag_pass: h_tag_pass,
+    // ---- running CFML from the module's own threads ----
+    dispatch: h_dispatch,
 };
 
 // ---------------------------------------------------------------------------
@@ -910,7 +912,7 @@ fn with_call<F>(
     f: F,
 ) -> CfmlResult
 where
-    F: FnOnce(*mut Ctx, &[ValueHandle]) -> ValueHandle + std::panic::UnwindSafe,
+    F: FnOnce(*mut Ctx, &[ValueHandle]) -> ValueHandle,
 {
     let mut state = acquire();
     for v in args {
@@ -996,6 +998,29 @@ where
     };
     release(state);
     result
+}
+
+/// [`with_call`] for an entry point that answers with a status: non-zero is a
+/// failure even when the module staged no error to explain it.
+fn with_status_call(
+    what: &dyn Fn() -> String,
+    args: Vec<CfmlValue>,
+    f: impl FnOnce(*mut Ctx, &[ValueHandle]) -> u32,
+) -> Result<(), CfmlError> {
+    let mut code = abi::status::OK;
+    let code_ref = &mut code;
+    with_call(what, None, args, |raw, handles| {
+        *code_ref = f(raw, handles);
+        ValueHandle::NULL
+    })?;
+    if code != abi::status::OK {
+        return Err(CfmlError::runtime(format!(
+            "native extension [{}] reported failure (status {})",
+            what(),
+            code
+        )));
+    }
+    Ok(())
 }
 
 /// A BIF provided by a loaded extension.
@@ -1576,6 +1601,41 @@ pub struct LoadedModule {
     /// A directory of CFML the extension ships, mounted as `/<name>/`. Set by
     /// the loader after extraction; the ABI knows nothing about it.
     pub cfml_dir: Option<std::path::PathBuf>,
+    /// Server lifecycle hooks; see [`LoadedModule::start`] and
+    /// [`LoadedModule::stop`].
+    on_start: Option<abi::ServerStartFn>,
+    on_stop: Option<abi::ServerStopFn>,
+}
+
+impl LoadedModule {
+    pub fn has_lifecycle(&self) -> bool {
+        self.on_start.is_some() || self.on_stop.is_some()
+    }
+
+    /// Run the module's `on_start`, if it has one.
+    pub fn start(&self, server: CfmlValue) -> Result<(), CfmlError> {
+        let Some(f) = self.on_start else { return Ok(()) };
+        self.lifecycle("on_start", vec![server], |raw, args| unsafe {
+            f(raw, args.first().copied().unwrap_or(ValueHandle::NULL))
+        })
+    }
+
+    /// Run the module's `on_stop`, if it has one, telling it how long the host
+    /// will wait.
+    pub fn stop(&self, timeout: std::time::Duration) -> Result<(), CfmlError> {
+        let Some(f) = self.on_stop else { return Ok(()) };
+        let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self.lifecycle("on_stop", vec![], |raw, _| unsafe { f(raw, ms) })
+    }
+
+    fn lifecycle(
+        &self,
+        hook: &str,
+        args: Vec<CfmlValue>,
+        f: impl FnOnce(*mut Ctx, &[ValueHandle]) -> u32,
+    ) -> Result<(), CfmlError> {
+        with_status_call(&|| format!("{} {}", self.name, hook), args, f)
+    }
 }
 
 // The pointers inside are module-static.
@@ -1799,6 +1859,13 @@ pub unsafe fn adopt(
         }
     }
 
+    // Lifecycle hooks were appended after the start hooks.
+    let (on_start, on_stop) = if decl_has(std::mem::offset_of!(abi::ModuleDecl, on_stop)) {
+        (d.on_start, d.on_stop)
+    } else {
+        (None, None)
+    };
+
     // on_load: once per process. Given a real ctx so config can be delivered as
     // an ordinary struct handle rather than a second marshalling scheme.
     if let Some(on_load) = d.on_load {
@@ -1835,6 +1902,8 @@ pub unsafe fn adopt(
         drivers,
         tags,
         cfml_dir: None,
+        on_start,
+        on_stop,
     })
 }
 
@@ -2570,4 +2639,118 @@ unsafe extern "C-unwind" fn h_respond(raw: *mut Ctx, opts: ValueHandle) -> u32 {
             1
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch from a module's own threads
+// ---------------------------------------------------------------------------
+
+/// Why a [`HostDispatcher`] did not complete a job.
+#[derive(Debug)]
+pub enum DispatchFailure {
+    /// The server is not running, or stopped before the job could.
+    Unavailable,
+    /// No request slot came free in time.
+    Busy,
+    /// The application failed to start; the job did not run.
+    AppStart(CfmlError),
+    /// The job ran and failed.
+    Failed(CfmlError),
+}
+
+/// Work to run with a VM that has entered the application.
+pub type DispatchJob = Box<dyn FnOnce(&mut crate::CfmlVirtualMachine) -> Result<(), CfmlError> + Send>;
+
+/// Provides the VM, thread and application for [`HostVtable::dispatch`]. The
+/// web server implements it; this crate cannot, since it knows neither the
+/// server's configuration nor its request gate.
+///
+/// # Safety
+/// `dispatch` must not return until `job` has finished or can no longer be run.
+/// Running it dereferences raw pointers into the caller's stack; dropping it
+/// unrun does not.
+pub unsafe trait HostDispatcher: Send + Sync {
+    fn dispatch(&self, source: &str, job: DispatchJob) -> Result<(), DispatchFailure>;
+}
+
+static HOST_DISPATCHER: std::sync::RwLock<Option<Arc<dyn HostDispatcher>>> =
+    std::sync::RwLock::new(None);
+
+/// Install (or, with `None`, withdraw) the running server's dispatcher.
+pub fn set_host_dispatcher(dispatcher: Option<Arc<dyn HostDispatcher>>) {
+    *HOST_DISPATCHER.write().unwrap_or_else(|e| e.into_inner()) = dispatcher;
+}
+
+/// An error as an extension's own thread should see it. The control-flow
+/// sentinels are messages like `__cfabort`, meaningful only to the engine.
+fn describe_dispatch_error(e: &CfmlError) -> (String, String, String) {
+    let detail = e
+        .extras
+        .as_ref()
+        .and_then(|x| x.iter().find(|(k, _)| k.eq_ignore_ascii_case("detail")))
+        .map(|(_, v)| v.as_string())
+        .unwrap_or_default();
+    match e.message.as_str() {
+        "__cfabort" => ("abort".into(), "the CFML ended the call with an abort".into(), detail),
+        "__cflocation_redirect" => {
+            ("redirect".into(), "the CFML ended the call with a redirect".into(), detail)
+        }
+        _ => (e.error_type.to_string(), e.message.clone(), detail),
+    }
+}
+
+unsafe extern "C" fn h_dispatch(request: *const abi::DispatchRequest) -> u32 {
+    if request.is_null() || (*request).size < std::mem::size_of::<abi::DispatchRequest>() {
+        return abi::status::UNSUPPORTED;
+    }
+    let r = &*request;
+    let source = r.source.as_str().to_string();
+    let run = r.run;
+    let data = SendPtr(r.data);
+
+    let current = HOST_DISPATCHER.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let outcome = match current {
+        None => Err(DispatchFailure::Unavailable),
+        Some(d) => {
+            let what = if source.is_empty() { "dispatch".to_string() } else { format!("dispatch {source}") };
+            let job: DispatchJob = Box::new(move |vm| {
+                // The whole wrapper, not its field: a closure capturing just
+                // the raw pointer would not be `Send`.
+                let data = data;
+                let _scope = VmScope::new(vm, None);
+                with_status_call(&|| what.clone(), vec![], |raw, _| unsafe { run(raw, data.0) })
+            });
+            // This is a plain `extern "C"` entry on a thread the module owns:
+            // an unwind out of it would abort the process.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.dispatch(&source, job)))
+                .unwrap_or_else(|_| {
+                    Err(DispatchFailure::Failed(CfmlError::runtime("the dispatch panicked".into())))
+                })
+        }
+    };
+
+    let (code, (error_type, message, detail)) = match &outcome {
+        Ok(()) => return abi::status::OK,
+        Err(DispatchFailure::Unavailable) => (
+            abi::status::UNAVAILABLE,
+            ("unavailable".into(), "no server is running to dispatch into".into(), String::new()),
+        ),
+        Err(DispatchFailure::Busy) => (
+            abi::status::BUSY,
+            (
+                "busy".into(),
+                "server busy: server.maxConcurrentRequests reached".into(),
+                String::new(),
+            ),
+        ),
+        Err(DispatchFailure::AppStart(e)) => {
+            let (t, m, d) = describe_dispatch_error(e);
+            (abi::status::APP_START, (t, format!("application failed to start: {m}"), d))
+        }
+        Err(DispatchFailure::Failed(e)) => (abi::status::FAILED, describe_dispatch_error(e)),
+    };
+    if let Some(on_error) = r.on_error {
+        on_error(r.data, StrRef::new(&error_type), StrRef::new(&message), StrRef::new(&detail));
+    }
+    code
 }

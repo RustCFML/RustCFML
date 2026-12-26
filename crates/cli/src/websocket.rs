@@ -18,10 +18,11 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use cfml_common::dynamic::CfmlValue;
+use cfml_common::vm::CfmlError;
 use cfml_vm::websocket::{FrameSink, SocketHandle, WebSocketRegistry, WireEnvelope};
-use cfml_vm::CfmlVirtualMachine;
 use futures_util::{SinkExt, StreamExt};
 
+use crate::dispatch::CfmlDispatcher;
 use crate::AppState;
 
 /// Bounded outbound queue depth per connection. On overflow the connection is
@@ -685,12 +686,9 @@ pub(crate) fn relay_client_event(
 async fn acquire_dispatch_permit(
     state: &Arc<AppState>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
-    match tokio::time::timeout(crate::REQUEST_GATE_WAIT, state.request_gate.clone().acquire_owned())
+    crate::dispatch::acquire_permit(state.request_gate.clone())
         .await
-    {
-        Ok(Ok(p)) => Ok(p),
-        _ => Err("server busy: server.maxConcurrentRequests reached".to_string()),
-    }
+        .ok_or_else(|| "server busy: server.maxConcurrentRequests reached".to_string())
 }
 
 /// Run one channel dispatch on a blocking worker (the VM is synchronous).
@@ -705,82 +703,33 @@ pub(crate) async fn dispatch(
     payload: Option<CfmlValue>,
 ) -> Result<Option<CfmlValue>, String> {
     let permit = acquire_dispatch_permit(state).await?;
-    let server_state = state.server_state.clone();
-    let vfs = state.vfs.clone();
-    let sandbox = state.sandbox;
+    let dispatcher = CfmlDispatcher::from_app(state);
     let channel = info.channel.clone();
     let cfc_path = info.cfc_path.clone();
     let conn_id = conn_id.to_string();
     let event = event.map(|e| e.to_string());
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        run_dispatch(
-            server_state,
-            vfs,
-            sandbox,
-            channel,
-            cfc_path,
-            conn_id,
-            session_id,
-            method,
-            event,
-            payload,
-        )
+        // The live `socket` NativeObject bound to this connection + the registry.
+        let registry = dispatcher.server_state.websocket.clone();
+        let handle = SocketHandle::new(conn_id, channel.clone(), registry);
+        let mut args = vec![CfmlValue::NativeObject(Arc::new(std::sync::RwLock::new(handle)))];
+        args.extend(payload);
+        dispatcher
+            .run(
+                Some(&cfc_path),
+                |vm| vm.session_id = session_id,
+                |vm| vm.dispatch_ws_event(&channel, &cfc_path, method, event.as_deref(), args),
+            )
+            .map_err(app_failed)?
+            .map_err(|e| format!("{e}"))
     })
     .await
     .unwrap_or_else(|e| Err(format!("dispatch task panicked: {e}")))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_dispatch(
-    server_state: cfml_vm::ServerState,
-    vfs: Arc<dyn cfml_common::vfs::Vfs>,
-    sandbox: bool,
-    channel: String,
-    cfc_path: String,
-    conn_id: String,
-    session_id: Option<String>,
-    method: &str,
-    event: Option<String>,
-    payload: Option<CfmlValue>,
-) -> Result<Option<CfmlValue>, String> {
-    // Fresh VM, wired like a request VM (same `register_vm_runtime` path).
-    let empty = crate::CfmlCompiler::new()
-        .compile(crate::CfmlParser::new(String::new()).parse().expect("empty source parses"));
-    let mut vm = CfmlVirtualMachine::new(empty);
-    vm.vfs = vfs;
-    vm.sandbox = sandbox;
-    crate::register_vm_runtime(&mut vm);
-    vm.apply_cfconfig(&server_state.cfconfig);
-    vm.session_id = session_id;
-    vm.source_file = Some(std::sync::Arc::from(cfc_path.as_str()));
-    let registry = server_state.websocket.clone();
-    vm.server_state = Some(server_state);
-
-    // The live `socket` NativeObject bound to this connection + the registry.
-    let handle = SocketHandle::new(conn_id, channel.clone(), registry);
-    let socket = CfmlValue::NativeObject(Arc::new(std::sync::RwLock::new(handle)));
-
-    let mut args = vec![socket];
-    if let Some(p) = payload {
-        args.push(p);
-    }
-
-    // Enter the application before the handler runs. Without this a channel
-    // handler saw an EMPTY `application` scope — no `onApplicationStart`, and a
-    // write to it silently discarded — even when a page had booted the app in
-    // this same process. The socket.io documentation tells you to build the
-    // server in `onApplicationStart` and read it back from `application.io`,
-    // which could not have worked.
-    let app = match vm.enter_application_for_dispatch() {
-        Ok(a) => a,
-        Err(e) => return Err(format!("application failed to start: {}", e.message)),
-    };
-    let out = vm
-        .dispatch_ws_event(&channel, &cfc_path, method, event.as_deref(), args)
-        .map_err(|e| format!("{e}"));
-    vm.leave_application_for_dispatch(app.as_deref());
-    out
+fn app_failed(e: CfmlError) -> String {
+    format!("application failed to start: {}", e.message)
 }
 
 /// Enter (and if necessary start) the application, with no handler to run.
@@ -792,21 +741,10 @@ fn run_dispatch(
 /// and was refused — the documented pattern could never be the first thing to
 /// connect.
 pub(crate) async fn ensure_application_started(state: &Arc<AppState>) {
-    let server_state = state.server_state.clone();
-    let vfs = state.vfs.clone();
-    let sandbox = state.sandbox;
+    let dispatcher = CfmlDispatcher::from_app(state);
     let _ = tokio::task::spawn_blocking(move || {
-        let empty = crate::CfmlCompiler::new()
-            .compile(crate::CfmlParser::new(String::new()).parse().expect("empty source parses"));
-        let mut vm = CfmlVirtualMachine::new(empty);
-        vm.vfs = vfs;
-        vm.sandbox = sandbox;
-        crate::register_vm_runtime(&mut vm);
-        vm.apply_cfconfig(&server_state.cfconfig);
-        vm.server_state = Some(server_state);
-        match vm.enter_application_for_dispatch() {
-            Ok(app) => vm.leave_application_for_dispatch(app.as_deref()),
-            Err(e) => log::warn!("socket.io: application failed to start: {}", e.message),
+        if let Err(e) = dispatcher.run(None, |_| {}, |_| ()) {
+            log::warn!("socket.io: application failed to start: {}", e.message);
         }
     })
     .await;
@@ -834,39 +772,26 @@ pub(crate) async fn dispatch_sio(
     kind: SioDispatch,
 ) -> Result<Option<CfmlValue>, String> {
     let permit = acquire_dispatch_permit(state).await?;
-    let server_state = state.server_state.clone();
-    let vfs = state.vfs.clone();
-    let sandbox = state.sandbox;
+    let dispatcher = CfmlDispatcher::from_app(state);
     let ns = ns.to_string();
     let conn_id = conn_id.to_string();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let empty = crate::CfmlCompiler::new()
-            .compile(crate::CfmlParser::new(String::new()).parse().expect("empty source parses"));
-        let mut vm = CfmlVirtualMachine::new(empty);
-        vm.vfs = vfs;
-        vm.sandbox = sandbox;
-        crate::register_vm_runtime(&mut vm);
-        vm.apply_cfconfig(&server_state.cfconfig);
-        vm.session_id = session_id;
-        vm.server_state = Some(server_state);
-        // Same application entry as the raw-WebSocket path. This dispatch names
-        // no template — the listener closures live in a process-wide registry —
-        // so the walk-up is anchored at the web root by
-        // `enter_application_for_dispatch`.
-        let app = match vm.enter_application_for_dispatch() {
-            Ok(a) => a,
-            Err(e) => return Err(format!("application failed to start: {}", e.message)),
-        };
-        let r = match kind {
-            SioDispatch::NsEvent(event) => vm.dispatch_sio_ns(&conn_id, &ns, event),
-            SioDispatch::SocketEvent { event, payload } => {
-                vm.dispatch_sio_event(&conn_id, &ns, &event, payload)
-            }
-        };
-        let out = r.map_err(|e| format!("{e}"));
-        vm.leave_application_for_dispatch(app.as_deref());
-        out
+        // No source file: the listener closures live in a process-wide registry,
+        // so the application is found from the web root.
+        dispatcher
+            .run(
+                None,
+                |vm| vm.session_id = session_id,
+                |vm| match kind {
+                    SioDispatch::NsEvent(event) => vm.dispatch_sio_ns(&conn_id, &ns, event),
+                    SioDispatch::SocketEvent { event, payload } => {
+                        vm.dispatch_sio_event(&conn_id, &ns, &event, payload)
+                    }
+                },
+            )
+            .map_err(app_failed)?
+            .map_err(|e| format!("{e}"))
     })
     .await
     .unwrap_or_else(|e| Err(format!("socket.io dispatch task panicked: {e}")))

@@ -604,6 +604,8 @@ fn a_declaration_from_before_drivers_existed_is_not_read_past_its_end() {
         tag_count: 99,
         tag_starts: usize::MAX as *const abi::TagStartDecl,
         tag_start_count: 99,
+        on_start: None,
+        on_stop: None,
     };
 
     let m = unsafe { foreign::adopt(&decl, "legacy.rcx", CfmlValue::Null) }
@@ -642,6 +644,8 @@ fn a_declaration_from_before_tags_existed_is_not_read_past_its_end() {
         tag_count: 99,
         tag_starts: usize::MAX as *const abi::TagStartDecl,
         tag_start_count: 99,
+        on_start: None,
+        on_stop: None,
     };
 
     let m = unsafe { foreign::adopt(&decl, "pretags.rcx", CfmlValue::Null) }
@@ -688,6 +692,8 @@ fn a_declaration_from_before_tag_start_hooks_is_not_read_past_its_end() {
         tag_count: tags.len(),
         tag_starts: usize::MAX as *const abi::TagStartDecl,
         tag_start_count: 99,
+        on_start: None,
+        on_stop: None,
     };
 
     let m = unsafe { foreign::adopt(&decl, "prestarts.rcx", CfmlValue::Null) }
@@ -1626,4 +1632,82 @@ fn an_extension_mapping_survives_the_application_replacing_the_mapping_set() {
     // Longest-prefix-first is preserved, or a more specific mapping would lose.
     let names: Vec<usize> = vm.mappings.iter().map(|mp| mp.name.len()).collect();
     assert!(names.windows(2).all(|w| w[0] >= w[1]), "mappings must stay longest-first");
+}
+
+// ---- appended: server lifecycle and dispatch --------------------------------
+
+/// An extension built after tag start hooks but before the lifecycle hooks: the
+/// two function pointers past its end must never be read, let alone called.
+#[test]
+fn a_declaration_from_before_the_lifecycle_hooks_is_not_read_past_its_end() {
+    use cfml_module_abi as abi;
+    unsafe extern "C-unwind" fn start(_: *mut abi::Ctx, _: abi::ValueHandle) -> u32 {
+        panic!("read past the end of the declaration");
+    }
+    unsafe extern "C-unwind" fn stop(_: *mut abi::Ctx, _: u64) -> u32 {
+        panic!("read past the end of the declaration");
+    }
+    let mut decl = abi::ModuleDecl {
+        size: std::mem::offset_of!(abi::ModuleDecl, tag_start_count) + std::mem::size_of::<usize>(),
+        abi_major: abi::ABI_MAJOR,
+        tier: abi::tier::VALUES,
+        name: abi::StrRef::new("prelifecycle"),
+        version: abi::StrRef::new("0.0.1"),
+        target: abi::StrRef::new(abi::TARGET),
+        on_load: None,
+        bifs: std::ptr::null(),
+        bif_count: 0,
+        classes: std::ptr::null(),
+        class_count: 0,
+        qoq_fns: std::ptr::null(),
+        qoq_fn_count: 0,
+        drivers: std::ptr::null(),
+        driver_count: 0,
+        tags: std::ptr::null(),
+        tag_count: 0,
+        tag_starts: std::ptr::null(),
+        tag_start_count: 0,
+        on_start: Some(start),
+        on_stop: Some(stop),
+    };
+    let old = unsafe { foreign::adopt(&decl, "old.rcx", CfmlValue::Null) }.expect("loads");
+    assert!(!old.has_lifecycle());
+    assert!(old.start(CfmlValue::Null).is_ok());
+
+    // The same declaration at its full size does have them, and a hook that
+    // panics is an error rather than the end of the process.
+    decl.size = std::mem::size_of::<abi::ModuleDecl>();
+    let new = unsafe { foreign::adopt(&decl, "new.rcx", CfmlValue::Null) }.expect("loads");
+    let err = new.start(CfmlValue::Null).expect_err("the hook panics");
+    assert!(err.message.contains("prelifecycle on_start"), "{}", err.message);
+}
+
+/// With no server (a CLI run) a dispatch says so and never calls the closure.
+/// A request from a module whose struct is shorter than the host's is refused.
+#[test]
+fn a_dispatch_without_a_server_is_unavailable() {
+    use cfml_module_abi as abi;
+    let _m = load();
+    let mut ran = false;
+    let err = rustcfml_module::Dispatcher::get()
+        .expect("this engine can dispatch")
+        .dispatch("", |_| {
+            ran = true;
+            Ok(())
+        })
+        .expect_err("no server is running");
+    assert_eq!(err.kind, rustcfml_module::DispatchErrorKind::Unavailable);
+    assert!(err.is_transient() && !ran);
+
+    unsafe extern "C-unwind" fn run(_: *mut abi::Ctx, _: *mut std::ffi::c_void) -> u32 {
+        abi::status::OK
+    }
+    let short = abi::DispatchRequest {
+        size: 8,
+        source: abi::StrRef::EMPTY,
+        run,
+        data: std::ptr::null_mut(),
+        on_error: None,
+    };
+    assert_eq!(unsafe { (foreign::HOST_VTABLE.dispatch)(&short) }, abi::status::UNSUPPORTED);
 }

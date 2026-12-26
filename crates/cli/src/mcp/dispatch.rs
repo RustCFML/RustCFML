@@ -1,64 +1,25 @@
 //! Bridging MCP requests to the (synchronous) VM.
 //!
-//! Same recipe as the WebSocket driver: every call builds a fresh VM on a
-//! blocking worker, enters the application, instantiates the server CFC and
-//! invokes one method. A fresh VM per call means a tool carries no state
-//! between invocations except through `application`/`server` scope — identical
-//! to the contract a WebSocket handler has, and the reason a tool is safe to
-//! run concurrently.
-//!
-//! Entering the application is what makes that contract true. Until it was
-//! added, every dispatch here ran with NO application scope: `onApplicationStart`
-//! never fired however long the server had been up, `application` was empty even
-//! when a page had already booted the app in the same process, and a write to it
-//! was silently discarded — so the `application.hits` counter in the MCP docs
-//! threw "key [HITS] doesn't exist" on its own example. An agent connecting
-//! before any human loaded a page therefore met an unbooted application, which
-//! typically surfaces as an auth failure rather than as what it is.
+//! Each call goes through [`crate::dispatch::CfmlDispatcher`]: a fresh VM inside
+//! the application, on a blocking worker. A tool therefore carries no state
+//! between invocations except through `application`/`server` scope, and an agent
+//! that connects before any page has loaded boots the application itself.
 
 use std::sync::Arc;
 
 use cfml_common::dynamic::{CfmlStruct, CfmlValue, ValueMap};
 use cfml_vm::mcp::{CallContext, Entity, ServerManifest, UNAUTHORIZED_TYPE};
-use cfml_vm::CfmlVirtualMachine;
+use cfml_common::vm::CfmlError;
 
 use super::ServerInfo;
 
-/// The slice of `AppState` a dispatch needs, detached so stdio mode — which
-/// has no HTTP server and therefore no `AppState` — can build one too.
-#[derive(Clone)]
-pub(crate) struct McpRuntime {
-    pub(crate) server_state: cfml_vm::ServerState,
-    pub(crate) vfs: Arc<dyn cfml_common::vfs::Vfs>,
-    pub(crate) sandbox: bool,
-}
+pub(crate) use crate::dispatch::CfmlDispatcher as McpRuntime;
 
-impl McpRuntime {
-    fn vm(&self, cfc_path: &str) -> CfmlVirtualMachine {
-        let empty = crate::CfmlCompiler::new().compile(
-            crate::CfmlParser::new(String::new()).parse().expect("empty source parses"),
-        );
-        let mut vm = CfmlVirtualMachine::new(empty);
-        vm.vfs = self.vfs.clone();
-        vm.sandbox = self.sandbox;
-        crate::register_vm_runtime(&mut vm);
-        vm.apply_cfconfig(&self.server_state.cfconfig);
-        vm.source_file = Some(Arc::from(cfc_path));
-        vm.server_state = Some(self.server_state.clone());
-        vm
-    }
-}
-
-/// Bind the application (and run `onApplicationStart` once) for one dispatch.
-///
-/// A failure here is the application failing to boot, which is not the caller's
-/// fault and must not be reported as a tool that threw — the message is logged
-/// and returned so the transport can answer with an internal error.
-fn enter_app(vm: &mut CfmlVirtualMachine, what: &str) -> Result<Option<String>, String> {
-    vm.enter_application_for_dispatch().map_err(|e| {
-        log::warn!("MCP: application failed to start for [{what}]: {}", e.message);
-        format!("Application failed to start: {}", e.message)
-    })
+/// Log an application that failed to start and word it for the transport, which
+/// answers with an internal error rather than a tool that threw.
+fn app_failed(e: CfmlError, what: &str) -> String {
+    log::warn!("MCP: application failed to start for [{what}]: {}", e.message);
+    format!("Application failed to start: {}", e.message)
 }
 
 /// Reflect the server CFC's tools/resources/prompts.
@@ -71,14 +32,16 @@ pub(crate) async fn manifest(
     info: ServerInfo,
 ) -> Result<ServerManifest, String> {
     tokio::task::spawn_blocking(move || {
-        let mut vm = runtime.vm(&info.cfc_path);
         // Reflection still needs the application: the server CFC may extend or
         // import through a mapping the application declares, and a client's
         // `initialize` is as entitled to boot a cold app as a first page hit is.
-        let app = enter_app(&mut vm, "manifest")?;
-        let out = vm.mcp_manifest(&info.cfc_path, &info.name).map_err(|e| e.to_string());
-        vm.leave_application_for_dispatch(app.as_deref());
-        out
+        runtime
+            .run(
+                Some(&info.cfc_path),
+                |_| {},
+                |vm| vm.mcp_manifest(&info.cfc_path, &info.name).map_err(|e| e.to_string()),
+            )
+            .map_err(|e| app_failed(e, "manifest"))?
     })
     .await
     .unwrap_or_else(|e| Err(format!("MCP manifest task panicked: {e}")))
@@ -104,7 +67,6 @@ pub(crate) async fn authenticate(
     }
     tokio::task::spawn_blocking(move || {
         let cfc = hook_path(&webroot, &hook, &runtime.vfs);
-        let mut vm = runtime.vm(&cfc);
         let mut args = ValueMap::default();
         args.insert("token".to_string(), CfmlValue::string(token));
         args.insert("headers".to_string(), CfmlValue::strukt(headers));
@@ -116,22 +78,18 @@ pub(crate) async fn authenticate(
         // The hook is the reason this matters most: it is documented as leaning
         // on an `application`-scope principal cache, and it is the FIRST thing an
         // agent reaches — before any page has necessarily booted the app.
-        let app = match enter_app(&mut vm, "authenticate") {
-            Ok(a) => a,
-            Err(e) => {
-                log::warn!("MCP: authenticate hook [{hook}] could not enter the application: {e}");
-                return None;
-            }
-        };
-        let out = match vm.mcp_authenticate(&cfc, args) {
-            Ok(value) => Some(value),
-            Err(e) => {
+        match runtime.run(Some(&cfc), |_| {}, |vm| vm.mcp_authenticate(&cfc, args)) {
+            Ok(Ok(value)) => Some(value),
+            Ok(Err(e)) => {
                 log::warn!("MCP: authenticate hook [{hook}] refused by throwing: {}", e.message);
                 None
             }
-        };
-        vm.leave_application_for_dispatch(app.as_deref());
-        out
+            Err(e) => {
+                let e = app_failed(e, "authenticate");
+                log::warn!("MCP: authenticate hook [{hook}] could not enter the application: {e}");
+                None
+            }
+        }
     })
     .await
     .unwrap_or_else(|e| {
@@ -189,27 +147,26 @@ pub(crate) async fn call(
     identity: Option<CfmlValue>,
 ) -> Result<CfmlValue, CallFailure> {
     tokio::task::spawn_blocking(move || {
-        let mut vm = runtime.vm(&info.cfc_path);
-        vm.current_mcp_identity = identity.clone();
+        let caller = identity.clone();
         let ctx = CallContext { identity, ..ctx };
         let args: CfmlStruct = match CfmlValue::strukt(arguments) {
             CfmlValue::Struct(s) => s,
             _ => unreachable!("strukt always yields a Struct"),
         };
-        let app = enter_app(&mut vm, &entity.name)
-            .map_err(|message| CallFailure { message, denied: false })?;
-        let out = vm.dispatch_mcp(&info.cfc_path, &entity, args, ctx).map_err(|e| CallFailure {
-            denied: matches!(
-                &e.error_type,
-                cfml_common::vm::CfmlErrorType::Custom(t) if t == UNAUTHORIZED_TYPE
-            ),
-            message: e.message.clone(),
-        });
-        // Publish `application` writes even when the handler threw: a tool that
-        // half-populated a cache and then failed leaves what it wrote, as a page
-        // that threw would.
-        vm.leave_application_for_dispatch(app.as_deref());
-        out
+        runtime
+            .run(
+                Some(&info.cfc_path),
+                |vm| vm.current_mcp_identity = caller,
+                |vm| vm.dispatch_mcp(&info.cfc_path, &entity, args, ctx),
+            )
+            .map_err(|e| CallFailure { message: app_failed(e, &entity.name), denied: false })?
+            .map_err(|e| CallFailure {
+                denied: matches!(
+                    &e.error_type,
+                    cfml_common::vm::CfmlErrorType::Custom(t) if t == UNAUTHORIZED_TYPE
+                ),
+                message: e.message.clone(),
+            })
     })
     .await
     .unwrap_or_else(|e| {
