@@ -177,26 +177,9 @@ impl Template {
         tp::is_cfml_comment_open(&self.chars, i, self.len())
     }
 
-    /// End (exclusive) of the CFML comment opening at `i`. Comments nest.
+    /// End (exclusive) of the CFML comment opening at `i`. Comments nest and end at `--->`.
     fn comment_end(&self, i: usize) -> usize {
-        let (c, len) = (&self.chars, self.len());
-        let mut j = i + 5;
-        let mut depth = 1usize;
-        while j < len {
-            if self.comment_open_at(j) {
-                depth += 1;
-                j += 5;
-            } else if j + 2 < len && c[j] == '-' && c[j + 1] == '-' && c[j + 2] == '>' {
-                depth -= 1;
-                j += 3;
-                if depth == 0 {
-                    return j;
-                }
-            } else {
-                j += 1;
-            }
-        }
-        len
+        tp::skip_cfml_comment(&self.chars, i, self.len())
     }
 
     fn parse_script(&self, script: String) -> Result<Vec<Statement>, Fallback> {
@@ -394,7 +377,20 @@ impl Template {
             // Whitespace between `</cfcatch>` and the next `<cfcatch>` /
             // `<cffinally>` is structure, not output (see the old lowering).
             let junction = {
-                let peek: String = chars[*i..(*i + 10).min(len)].iter().collect::<String>().to_lowercase();
+                // Comments and whitespace may stand between the text and the next
+                // `<cfcatch>`/`<cffinally>`: they are structure too.
+                let mut p = *i;
+                loop {
+                    while p < len && chars[p].is_whitespace() {
+                        p += 1;
+                    }
+                    if p < len && tp::is_cfml_comment_open(chars, p, len) {
+                        p = tp::skip_cfml_comment(chars, p, len);
+                    } else {
+                        break;
+                    }
+                }
+                let peek: String = chars[p..(p + 10).min(len)].iter().collect::<String>().to_lowercase();
                 peek.starts_with("<cffinally") || peek.starts_with("<cfcatch")
             };
             if !text.is_empty() && !(junction && text.trim().is_empty()) {
@@ -435,7 +431,7 @@ impl Template {
     }
 
     /// The elements of `from..to`, as statements.
-    fn range_nodes(&self, from: usize, to: usize, out: bool) -> Result<Vec<Statement>, Fallback> {
+    pub(super) fn range_nodes(&self, from: usize, to: usize, out: bool) -> Result<Vec<Statement>, Fallback> {
         let was = self.limit.replace(to);
         let mut j = from;
         let walked = self.nodes(&mut j, &["/__range"], out);
@@ -502,9 +498,13 @@ impl Template {
     fn script_range(&self, start: usize, end: usize, out: bool) -> Result<Vec<Statement>, Fallback> {
         let text: String = self.chars[start..end].iter().collect();
         let mut script = tp::mark_abs('R', start);
+        // In a tag component the script is the component's body (`property`,
+        // `static {}`, doc comments, `final`/`abstract` are members of it), so it
+        // is read as the body of a component and its members are taken back out.
+        let wrap = self.in_component.get();
         if !text.contains(tp::FENCE) {
             script.push_str(&text);
-            return self.parse_script(script);
+            return if wrap { self.component_script(script) } else { self.parse_script(script) };
         }
         let chars_before = |byte: usize| start + text[..byte].chars().count();
         let mut islands: Vec<(usize, usize)> = Vec::new();
@@ -536,7 +536,7 @@ impl Template {
             }
         }
         script.push_str(&text[copied..]);
-        let mut stmts = self.parse_script(script)?;
+        let mut stmts = if wrap { self.parse_script(format!("component {{{script}\n}}"))? } else { self.parse_script(script)? };
         for (k, (from, to)) in islands.iter().enumerate() {
             let saved = self.limit.replace(*to);
             let mut j = *from;
@@ -547,12 +547,38 @@ impl Template {
                 return fb("unexpected stop inside a tag island");
             }
             let mut body = Some(body);
-            if !splice_marker(&mut stmts, &island_marker(k), &mut body) {
+            if !splice_interface_marker(&mut stmts, &island_marker(k), &mut body) && !splice_marker(&mut stmts, &island_marker(k), &mut body) {
                 return fb("a tag island stands where its statements cannot be placed");
             }
         }
+        if wrap {
+            return self.unwrap_component_script(stmts);
+        }
         hoist_component_members(&mut stmts);
         Ok(stmts)
+    }
+
+    /// `script`, the source of a `<cfscript>` in a tag component, as the members
+    /// of that component: functions as declarations, `property` and `static {}`
+    /// into the component being built, the rest as statements.
+    fn component_script(&self, script: String) -> Result<Vec<Statement>, Fallback> {
+        let stmts = self.parse_script(format!("component {{{script}\n}}"))?;
+        self.unwrap_component_script(stmts)
+    }
+
+    fn unwrap_component_script(&self, stmts: Vec<Statement>) -> Result<Vec<Statement>, Fallback> {
+        let mut decls = stmts.into_iter().filter_map(|s| if let Statement::ComponentDecl(c) = s { Some(c.component) } else { None });
+        let (Some(comp), None) = (decls.next(), decls.next()) else {
+            return fb("a <cfscript> in a component must not close the component's braces");
+        };
+        if !comp.inner_classes.is_empty() {
+            return fb("a class cannot be declared inside a <cfscript> of a component");
+        }
+        self.properties.borrow_mut().extend(comp.properties);
+        self.static_body.borrow_mut().extend(comp.static_body);
+        let mut out: Vec<Statement> = comp.functions.into_iter().map(|f| Statement::FunctionDecl(Box::new(FunctionDecl { func: f }))).collect();
+        out.extend(comp.body);
+        Ok(out)
     }
 
     /// Where the element of the tag whose name ends at `name_end` ends: through
@@ -749,6 +775,26 @@ fn splice_marker(stmts: &mut Vec<Statement>, marker: &str, body: &mut Option<Vec
     false
 }
 
+/// An island in the body of a script interface stands as a function named by its
+/// marker (the interface body has no statements). Replace that placeholder by the
+/// functions the island declares; anything else in it cannot be an interface member.
+fn splice_interface_marker(stmts: &mut [Statement], marker: &str, body: &mut Option<Vec<Statement>>) -> bool {
+    for st in stmts.iter_mut() {
+        let Statement::InterfaceDecl(decl) = st else { continue };
+        let funcs = &mut decl.interface.functions;
+        if let Some(pos) = funcs.iter().position(|f| f.name == marker) {
+            let Some(b) = body.take() else { return false };
+            let members: Vec<Function> = b
+                .into_iter()
+                .filter_map(|s| if let Statement::FunctionDecl(f) = s { Some(f.func) } else { None })
+                .collect();
+            funcs.splice(pos..=pos, members);
+            return true;
+        }
+    }
+    false
+}
+
 /// Mark every `if` and `try` in `stmts` as lowering scaffolding (not measured as
 /// a decision of the user's source). Used on what the old lowering produces for a
 /// tag that is not a decision of its own: a `cfparam` default test, a lock's
@@ -766,20 +812,68 @@ fn mark_generated(stmts: &mut Vec<Statement>) {
     }
 }
 
-/// The statement lists nested directly inside `st`.
-/// The bodies of the closures an expression statement passes as call arguments
-/// (`__cfthread_run(name, function() { ... })`), or assigns.
+/// The bodies of the closures an expression holds, wherever it holds them: as a
+/// call argument (`__cfthread_run(name, function() { ... })`, a method call's, a
+/// named argument), an operand, a ternary branch, an immediately invoked function.
 fn closure_bodies<'a>(e: &'a mut Expression, out: &mut Vec<&'a mut Vec<Statement>>) {
     match e {
         Expression::Closure(c) => out.push(&mut c.body),
-        Expression::FunctionCall(call) => {
-            for a in call.arguments.iter_mut() {
+        Expression::ArrowFunction(f) => closure_bodies(&mut f.body, out),
+        Expression::FunctionCall(c) => {
+            closure_bodies(&mut c.name, out);
+            for a in c.arguments.iter_mut() {
                 closure_bodies(a, out);
             }
         }
-        Expression::BinaryOp(b) => closure_bodies(&mut b.right, out),
+        Expression::MethodCall(c) => {
+            closure_bodies(&mut c.object, out);
+            for a in c.arguments.iter_mut() {
+                closure_bodies(a, out);
+            }
+        }
+        Expression::StaticCall(c) => {
+            closure_bodies(&mut c.class, out);
+            for a in c.arguments.iter_mut() {
+                closure_bodies(a, out);
+            }
+        }
+        Expression::New(c) => {
+            closure_bodies(&mut c.class, out);
+            for a in c.arguments.iter_mut() {
+                closure_bodies(a, out);
+            }
+        }
+        Expression::StaticMember(m) => closure_bodies(&mut m.class, out),
+        Expression::MemberAccess(m) => closure_bodies(&mut m.object, out),
+        Expression::ArrayAccess(a) => {
+            closure_bodies(&mut a.array, out);
+            closure_bodies(&mut a.index, out);
+        }
+        Expression::UnaryOp(u) => closure_bodies(&mut u.operand, out),
+        Expression::PostfixOp(u) => closure_bodies(&mut u.operand, out),
+        Expression::BinaryOp(b) => {
+            closure_bodies(&mut b.left, out);
+            closure_bodies(&mut b.right, out);
+        }
+        Expression::Ternary(t) => {
+            closure_bodies(&mut t.condition, out);
+            closure_bodies(&mut t.then_expr, out);
+            closure_bodies(&mut t.else_expr, out);
+        }
+        Expression::Elvis(t) => {
+            closure_bodies(&mut t.left, out);
+            closure_bodies(&mut t.right, out);
+        }
+        Expression::Spread(x) => closure_bodies(x, out),
+        Expression::NamedArgument(n) => closure_bodies(&mut n.value, out),
+        Expression::StringInterpolation(s) => {
+            for p in s.parts.iter_mut() {
+                closure_bodies(p, out);
+            }
+        }
         Expression::Struct(st) => {
-            for (_, v) in st.pairs.iter_mut() {
+            for (k, v) in st.pairs.iter_mut() {
+                closure_bodies(k, out);
                 closure_bodies(v, out);
             }
         }
@@ -788,15 +882,19 @@ fn closure_bodies<'a>(e: &'a mut Expression, out: &mut Vec<&'a mut Vec<Statement
                 closure_bodies(v, out);
             }
         }
-        _ => {}
+        Expression::Literal(_) | Expression::Identifier(_) | Expression::This(_) | Expression::Super(_) | Expression::Empty => {}
     }
 }
 
+/// The statement lists nested directly inside `st`.
 fn child_bodies(st: &mut Statement) -> Vec<&mut Vec<Statement>> {
     match st {
         Statement::If(f) => {
-            let mut v: Vec<&mut Vec<Statement>> = vec![&mut f.then_branch];
+            let mut v: Vec<&mut Vec<Statement>> = Vec::new();
+            closure_bodies(&mut f.condition, &mut v);
+            v.push(&mut f.then_branch);
             for e in f.else_if.iter_mut() {
+                closure_bodies(&mut e.condition, &mut v);
                 v.push(&mut e.body);
             }
             if let Some(b) = f.else_branch.as_mut() {
@@ -815,9 +913,31 @@ fn child_bodies(st: &mut Statement) -> Vec<&mut Vec<Statement>> {
             v
         }
         Statement::For(f) => vec![&mut f.body],
-        Statement::ForIn(f) => vec![&mut f.body],
-        Statement::While(w) => vec![&mut w.body],
-        Statement::Do(d) => vec![&mut d.body],
+        Statement::ForIn(f) => {
+            let mut v = Vec::new();
+            closure_bodies(&mut f.iterable, &mut v);
+            v.push(&mut f.body);
+            v
+        }
+        Statement::While(w) => {
+            let mut v = Vec::new();
+            closure_bodies(&mut w.condition, &mut v);
+            v.push(&mut w.body);
+            v
+        }
+        Statement::Do(d) => {
+            let mut v = Vec::new();
+            closure_bodies(&mut d.condition, &mut v);
+            v.push(&mut d.body);
+            v
+        }
+        Statement::Throw(t) => {
+            let mut v = Vec::new();
+            if let Some(m) = t.message.as_mut() {
+                closure_bodies(m, &mut v);
+            }
+            v
+        }
         Statement::Switch(sw) => {
             let mut v: Vec<&mut Vec<Statement>> = sw.cases.iter_mut().map(|c| &mut c.body).collect();
             if let Some(b) = sw.default_case.as_mut() {
@@ -834,6 +954,7 @@ fn child_bodies(st: &mut Statement) -> Vec<&mut Vec<Statement>> {
             v
         }
         Statement::InterfaceDecl(c) => c.interface.functions.iter_mut().map(|f| &mut f.body).collect(),
+        Statement::Output(o) => vec![&mut o.body],
         Statement::Expression(e) => {
             let mut v = Vec::new();
             closure_bodies(&mut e.expr, &mut v);

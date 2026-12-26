@@ -13,6 +13,13 @@ use super::*;
 use cfml_ast::tag_build as build;
 use std::collections::HashMap;
 
+/// `body` with the copies of loop variables into their targets (`Shell::binding`) in front.
+fn with_copies(copies: impl IntoIterator<Item = Statement>, body: Vec<Statement>) -> Vec<Statement> {
+    let mut all: Vec<Statement> = copies.into_iter().collect();
+    all.extend(body);
+    all
+}
+
 struct Shell<'a> {
     t: &'a Template,
     attrs: HashMap<String, String>,
@@ -57,6 +64,22 @@ impl Shell<'_> {
         }
     }
 
+    /// The variable a single-binding loop attribute names: the name the loop
+    /// statement binds, and (when the attribute is something a loop cannot bind
+    /// directly, `request['k']`) the statement that copies the loop's own
+    /// variable into it at the top of every pass.
+    fn binding(&self, attr: &str, raw: &str) -> Result<(String, Option<Statement>), Fallback> {
+        match self.name(attr, raw) {
+            Ok(name) => Ok((name, None)),
+            Err(_) => {
+                let target = self.target(attr, raw)?;
+                let temp = format!("__cfloop_{attr}_{}", self.start);
+                let copy = build::assign(target, build::ident(&temp, self.loc), self.loc);
+                Ok((temp, Some(copy)))
+            }
+        }
+    }
+
     /// The variable a loop attribute names, as something to assign to.
     fn target(&self, attr: &str, raw: &str) -> Result<Expression, Fallback> {
         let text = tp::strip_hashes(raw);
@@ -74,7 +97,13 @@ impl Shell<'_> {
     /// (the attribute is text on Lucee and Adobe CF, so `a|b` is not an expression).
     fn list(&self, raw: &str) -> Result<Expression, Fallback> {
         if raw.contains('#') {
-            self.expr(raw)
+            if tp::single_hash_expr(raw).is_some() {
+                self.expr(raw)
+            } else {
+                // Text around the interpolation (`#ids#,0`): the value is the
+                // interpolated string, not one expression.
+                self.t.expression(&tp::format_attr_value(raw, true), self.start)
+            }
         } else {
             Ok(build::string(raw, self.loc))
         }
@@ -129,8 +158,8 @@ impl Shell<'_> {
                 return Ok(build::array_loop(array, item, index, uniq, body()?, loc));
             }
             if let Some(binding) = self.get("item").or_else(|| self.get("index")) {
-                let name = self.name("item", binding)?;
-                return Ok(vec![build::array_items(array, &name, body()?, loc)]);
+                let (name, copy) = self.binding("item", binding)?;
+                return Ok(vec![build::array_items(array, &name, with_copies(copy, body()?), loc)]);
             }
             return fb("<cfloop> array requires an item or index attribute");
         }
@@ -142,34 +171,35 @@ impl Shell<'_> {
                 let (item, index) = (self.target("item", item)?, self.target("index", index)?);
                 return Ok(build::list_loop(list, delimiters, item, index, uniq, body()?, loc));
             }
-            let name = self.name("index", binding)?;
-            return Ok(vec![build::list_items(list, delimiters, &name, body()?, loc)]);
+            let (name, copy) = self.binding("index", binding)?;
+            return Ok(vec![build::list_items(list, delimiters, &name, with_copies(copy, body()?), loc)]);
         }
         if let Some(query) = self.get("query") {
             // The row loop (no `index`/`item`) is `query_rows`; this binds each row.
             let binding = self.get("index").or_else(|| self.get("item")).expect("a query loop without a binding is the row loop");
             let query = self.expr(query)?;
-            let name = self.name("index", binding)?;
-            return Ok(vec![build::for_in(&name, query, body()?, loc)]);
+            let (name, copy) = self.binding("index", binding)?;
+            return Ok(vec![build::for_in(&name, query, with_copies(copy, body()?), loc)]);
         }
         if let Some(collection) = self.get("collection") {
             let collection = self.expr(collection)?;
-            let item = match self.get("item") {
-                Some(item) => self.name("item", item)?,
-                None => "item".to_string(),
+            let (item, item_copy) = match self.get("item") {
+                Some(item) => self.binding("item", item)?,
+                None => ("item".to_string(), None),
             };
             // `index` is Lucee's alias of `key`.
             return Ok(vec![match self.get("key").or_else(|| self.get("index")) {
                 Some(key) => {
-                    let key = self.name("key", key)?;
-                    build::collection_loop(collection, &item, &key, body()?, loc)
+                    let (key, key_copy) = self.binding("key", key)?;
+                    let copies = item_copy.into_iter().chain(key_copy);
+                    build::collection_loop(collection, &item, &key, with_copies(copies, body()?), loc)
                 }
-                None => build::for_in(&item, collection, body()?, loc),
+                None => build::for_in(&item, collection, with_copies(item_copy, body()?), loc),
             }]);
         }
         if let (Some(file), Some(index)) = (self.get("file"), self.get("index").or_else(|| self.get("item"))) {
             let file = self.expr(file)?;
-            let index = self.name("index", index)?;
+            let (index, copy) = self.binding("index", index)?;
             // Positional options, absent ones `null` (`to="0"` means no lines).
             // `startLine`/`endLine` win over their `from`/`to` aliases.
             let opt = |names: [&str; 2]| match names.iter().find_map(|n| self.get(n)) {
@@ -182,7 +212,7 @@ impl Shell<'_> {
                 Some(v) => build::string(v, loc),
             };
             let options = vec![file, opt(["startline", "from"])?, opt(["endline", "to"])?, opt(["characters", "characters"])?, charset];
-            return Ok(vec![build::file_loop(&index, options, body()?, loc)]);
+            return Ok(vec![build::file_loop(&index, options, with_copies(copy, body()?), loc)]);
         }
         // Lucee: a `<cfloop>` with no loop form (bare, or carrying only `group=` /
         // `groupCaseSensitive=`) runs its body once. Inside a grouped tag the nested
