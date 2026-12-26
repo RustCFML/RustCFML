@@ -82,6 +82,10 @@ pub struct StackFrame {
     pub function: String,
     pub template: String,
     pub line: usize,
+    /// The tag whose handler was running when the frame was captured, as
+    /// written (`cfpdf`): set for an extension tag's failure, so `tagContext`
+    /// can name it. `None` for every other frame.
+    pub tag: Option<String>,
 }
 
 impl CfmlError {

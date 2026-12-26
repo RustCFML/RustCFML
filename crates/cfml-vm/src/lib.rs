@@ -9,6 +9,7 @@ use cfml_common::vfs::{RealFs, Vfs, VfsDirEntry};
 use cfml_common::vm::{CfmlError, CfmlErrorType, CfmlResult};
 use cfml_qoq::function::{QoQFn, QoQFnKind, QoQFunctionRegistry};
 use indexmap::IndexMap;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 /// Fx-hashed maps for the engine's own path/id-keyed caches (GH #425): every
 /// construction probes a dozen of these with an ~80-byte source path, and
@@ -45,10 +46,13 @@ mod intercepts_varpath;
 mod intercepts_paths;
 mod intercepts_queryscope;
 mod intercepts_otel;
+mod intercepts_pagepool;
 mod intercepts_output;
 mod intercepts_realtime;
 mod intercepts_mcp;
 mod host_policy;
+mod target_path;
+mod code_print;
 pub mod application_store;
 pub mod disk_cache;
 /// Host side of the dynamic native-extension ABI (`.rcx`).
@@ -1042,6 +1046,14 @@ impl BytecodeCache {
         }
     }
 
+    /// Drop every cached program (`pagePoolClear()`). Returns how many were held.
+    pub fn clear(&self) -> usize {
+        let mut entries = self.entries.write();
+        let n = entries.len();
+        entries.clear();
+        n
+    }
+
     /// Insert a freshly compiled program into the cache.
     pub fn insert(&self, path: String, program: BytecodeProgram, mtime: SystemTime) {
         self.insert_measured(path, program, mtime, 0);
@@ -1598,31 +1610,27 @@ fn load_or_compile(
         || lower_path.ends_with(".map");
     let needs_tag_parse =
         cfml_compiler::tag_parser::has_cfml_tags(&source_code) || is_template_ext;
-    let source_code = if needs_tag_parse {
-        let converted = cfml_compiler::tag_parser::tags_to_script_checked_at(&source_code, path)
-            .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?;
-        if std::env::var("RUSTCFML_DUMP_TAGS").is_ok() {
-            eprintln!(
-                "=== TAG CONVERTED: {} ===\n{}\n=== END ===",
-                path, converted
-            );
-        }
-        converted
-    } else if source_code.contains(cfml_compiler::tag_parser::FENCE) {
-        cfml_compiler::tag_parser::script_islands_checked_at(&source_code, path)
-            .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?
+    // A tag template is built into the tree straight from its tags (the tag
+    // front-end); everything else is script, parsed as is.
+    let ast = if needs_tag_parse {
+        cfml_compiler::tag_ast::parse_template(&source_code, path)
+            .map_err(|f| CfmlError::runtime(f.compile_message(path)))?
     } else {
-        source_code
+        if source_code.contains(cfml_compiler::tag_parser::FENCE) {
+            // A script with tag islands: the front-end reads the islands.
+            cfml_compiler::tag_ast::parse_script(&source_code, path)
+                .map_err(|f| CfmlError::runtime(f.compile_message(path)))?
+        } else {
+            cfml_compiler::parser::Parser::new(source_code)
+                .parse()
+                .map_err(|e| {
+                    CfmlError::runtime(format!(
+                        "Parse error in '{}' [line {}, col {}]: {}",
+                        path, e.line, e.column, e.message
+                    ))
+                })?
+        }
     };
-    // Parse
-    let ast = cfml_compiler::parser::Parser::new(source_code)
-        .parse()
-        .map_err(|e| {
-            CfmlError::runtime(format!(
-                "Parse error in '{}' [line {}, col {}]: {}",
-                path, e.line, e.column, e.message
-            ))
-        })?;
 
     // Compile. Stamp the source path onto every function so app-scope-reachable
     // functions carry a stable `(source_file, name, ordinal)` identity.
@@ -2802,6 +2810,11 @@ pub struct CfmlVirtualMachine {
     pub source_file: Option<Arc<str>>,
     /// Call stack for tracking execution
     call_stack: Vec<CallFrame>,
+    /// The templates entered by `cfinclude`, `cfmodule` and custom tags, outermost
+    /// first. A template body pushes no `call_stack` frame (it is the stack-trace
+    /// root), so this records where each one was entered from; `tagContext` shows
+    /// the call site after the template's own frame, as Lucee does.
+    template_calls: Vec<TemplateCall>,
     /// Per-frame call context for `build_call_parent_scope`, pushed for EVERY
     /// executing frame — including `__main__`/`__cfc_body__` template frames,
     /// which `call_stack` deliberately omits (they're the stack-trace root).
@@ -3137,6 +3150,10 @@ pub struct CfmlVirtualMachine {
     pub upload_registry: crate::web::UploadRegistry,
     /// Stack of saved output buffers for cfsavecontent
     pub saved_output_buffers: Vec<String>,
+    /// Output a custom tag's END phase has set aside while the phase writes into a fresh buffer.
+    /// Not a capture (nothing here is ever discarded), so it is not in `saved_output_buffers`; it is
+    /// listed (with the capture depth at that moment) so the root buffer can still be found: `cfflush` and `System.exit` need it.
+    pub(crate) parked_outer_output: Vec<(usize, String)>,
     /// Sink that carries `<cfflush>` output to the client while the request is
     /// still running. Installed by the server; `None` in CLI mode, where a
     /// flush goes straight to stdout. See [`crate::flush`].
@@ -3371,9 +3388,14 @@ pub struct CfmlVirtualMachine {
     /// between their start and end ops — the ancestry must also include
     /// self-closing tags and cfmodule invocations while their template runs.
     base_tag_stack: Vec<BaseTagEntry>,
-    /// `base_tag_stack` depth at the moment the running cfthread seeded its own
-    /// `attributes` scope (see `run_thread_body`). A custom tag or `<cfmodule>`
-    /// entered INSIDE the thread body pushes past this mark, and its own
+    /// `saved_output_buffers` depths holding the throwaway buffer of an
+    /// `output="false"` function body: like a `<cfsilent>` body, its text is
+    /// never kept, `cfabort` included.
+    suppress_capture_depths: Vec<usize>,
+    /// Number of data-carrying `base_tag_stack` entries (custom, `cfmodule` and
+    /// extension tags; see [`Self::data_base_tag_count`]) at the moment the
+    /// running cfthread seeded its own `attributes` scope (see `run_thread_body`).
+    /// A custom tag or `<cfmodule>` entered INSIDE the thread body pushes past this mark, and its own
     /// attributes must then win over the thread's — without it, a module
     /// invoked from a thread that carries attributes saw the THREAD's
     /// attributes and lost its own (GH #324).
@@ -3510,6 +3532,10 @@ pub struct CfmlVirtualMachine {
     /// apply these right after the call returns (same pattern as
     /// `arg_ref_writeback`).
     pending_result_writeback: Option<Vec<(String, CfmlValue)>>,
+    /// Set by `cfexecute` when it throws but Lucee has still assigned its
+    /// `variable` / `errorVariable` (to ""): the call sites then apply
+    /// `pending_result_writeback` on the error path too.
+    writeback_on_error: bool,
     /// Named arguments supplied at a callsite that do not match any declared
     /// param on the callee. Each entry is `(positional_index, name)`. Drained
     /// by the next `execute_function_with_args` so the callee's `arguments`
@@ -3614,6 +3640,10 @@ pub struct CfmlVirtualMachine {
     /// refused before dispatch. A call to a banned name raises a runtime
     /// error rather than executing the implementation.
     pub disallowed_functions: std::collections::HashSet<String>,
+    /// `security.sandboxAllowExtensions` of the application's config: the
+    /// extensions this VM may call while sandboxed (lowercase). The process-level
+    /// list is in `cfml_common::host_policy`.
+    pub sandbox_allow_extensions: std::collections::HashSet<String>,
     /// `security.disallowedImports` — regex patterns blocking the path arg
     /// of `createObject("component", path)` and class arg of
     /// `createObject("rust", name)`. Match = refusal.
@@ -5706,6 +5736,22 @@ struct CallFrame {
     caller_line: usize,
 }
 
+/// One template entered from another (`cfinclude`, `cfmodule`, a custom tag).
+#[derive(Debug, Clone)]
+struct TemplateCall {
+    /// The template that made the call, and the line of the call in it.
+    caller_template: Arc<str>,
+    caller_line: usize,
+    /// The template entered.
+    callee: Arc<str>,
+    /// `call_stack.len()` when it was entered: the functions at positions
+    /// `depth..` were called from inside the template.
+    depth: usize,
+    /// Called from inside a function (whose frame is `call_stack[depth - 1]`),
+    /// rather than from the body of the enclosing template.
+    from_function: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TryHandler {
     catch_ip: usize,
@@ -5739,13 +5785,22 @@ pub(crate) struct TryHandler {
 struct BaseTagEntry {
     /// Uppercased ancestry name: `CF_MYTAG` for a `<cf_mytag>` or a
     /// cfimport-prefixed `<p:mytag>` invocation, `CFMODULE` for a
-    /// `<cfmodule>`/`module` one.
-    name: String,
+    /// `<cfmodule>`/`module` one, `CFLOCK` for a built-in tag Lucee lists
+    /// (see [`Self::builtin`]).
+    name: Cow<'static, str>,
     /// The tag's live Arc-backed `variables` scope — what `getBaseTagData()`
     /// hands back. Sharing the Arc (rather than snapshotting) is the whole
     /// point: the fragment/slot pattern DEPOSITS into an ancestor's
     /// `attributes` through this reference and the ancestor must see it.
-    tag_vars: CfmlStruct,
+    /// `None` for a built-in tag (`<cflock>`, `<cfsavecontent>`, …): Lucee
+    /// lists those in `getBaseTagList()` but `getBaseTagData()` only finds
+    /// custom-tag (`CFTag`) ancestors and throws "can't find base tag" for them.
+    tag_vars: Option<CfmlStruct>,
+    /// For a built-in capture tag (`<cfsavecontent>`, `<cfsilent>`, a query or
+    /// mail body…): `saved_output_buffers.len()` once its capture buffer was
+    /// pushed, so the matching `__cfsavecontent_end` removes exactly its own
+    /// entry and never an enclosing one. 0 for every other entry.
+    capture_depth: usize,
     /// The tag TEMPLATE's file stem, lower-cased (`leaf` for `leaf.cfm`) —
     /// what `getBaseTagData(name)` matches on, NOT [`Self::name`].
     ///
@@ -6000,6 +6055,7 @@ impl CfmlVirtualMachine {
             class_generations: FxHashMap::default(),
             source_file: None,
             call_stack: Vec::new(),
+            template_calls: Vec::new(),
             frame_ctx: Vec::new(),
             frame_has_local_scope: false,
             query_scope: Vec::new(),
@@ -6062,6 +6118,7 @@ impl CfmlVirtualMachine {
             http_request_data: None,
             upload_registry: crate::web::UploadRegistry::new(),
             saved_output_buffers: Vec::new(),
+            parked_outer_output: Vec::new(),
             flush_sink: None,
             response_flushed: false,
             flush_interval: None,
@@ -6115,6 +6172,7 @@ impl CfmlVirtualMachine {
             app_local_mode_modern: false,
             custom_tag_stack: Vec::new(),
             base_tag_stack: Vec::new(),
+            suppress_capture_depths: Vec::new(),
             thread_attrs_tag_depth: 0,
             pending_exit: None,
             last_exit_method: None,
@@ -6144,6 +6202,7 @@ impl CfmlVirtualMachine {
             sandbox: false,
             arg_ref_writeback: None,
             pending_result_writeback: None,
+            writeback_on_error: false,
             pending_extra_named_args: None,
             pending_closure_env: None,
             pending_fused_parent: None,
@@ -6167,6 +6226,7 @@ impl CfmlVirtualMachine {
             client_timeout_secs: 604_800,
             csrf_enabled: true,
             disallowed_functions: std::collections::HashSet::new(),
+            sandbox_allow_extensions: std::collections::HashSet::new(),
             disallowed_imports: Vec::new(),
             thread_spawn_fn: None,
             live_threads: HashMap::new(),
@@ -6655,6 +6715,12 @@ impl CfmlVirtualMachine {
         }
         // security.csrfEnabled: gate CSRF token generation/verification.
         self.csrf_enabled = cfg.security.csrf_enabled;
+        self.sandbox_allow_extensions = cfg
+            .security
+            .sandbox_allow_extensions
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
         // security.disallowedFunctions: lower-case all names once for cheap
         // case-insensitive matching at call time.
         self.disallowed_functions = cfg
@@ -7615,7 +7681,7 @@ impl CfmlVirtualMachine {
         // body can out-scope it (GH #324) — see `thread_attrs_tag_depth`.
         if let Some(attrs) = attributes {
             self.globals.insert("attributes".to_string(), attrs);
-            self.thread_attrs_tag_depth = self.base_tag_stack.len();
+            self.thread_attrs_tag_depth = self.data_base_tag_count();
         }
         // Hand the collector the scopes this body can still reach, so a
         // generation pinned by a long-running thread is ATTRIBUTED to that
@@ -8296,8 +8362,14 @@ impl CfmlVirtualMachine {
             // cannot carry which module and entry point to call, so cfml-qoq
             // grew a dynamic slot rather than this being forced through one.
             let fb = *fb;
-            let call: cfml_qoq::function::DynamicQoQFn =
-                Arc::new(move |args: Vec<CfmlValue>| fb.call(args));
+            let call: cfml_qoq::function::DynamicQoQFn = Arc::new(move |args: Vec<CfmlValue>| {
+                // Checked per call, against the VM running the query: the same extension may be
+                // allowed in one application's sandbox and not in another's.
+                if let Some(e) = foreign::sandbox_refusal_for_current_vm(fb.module) {
+                    return Err(e);
+                }
+                fb.call(args)
+            });
             let kind = if *aggregate {
                 cfml_qoq::function::QoQFnKind::Aggregate
             } else {
@@ -8540,6 +8612,9 @@ impl CfmlVirtualMachine {
         // which makes this a single `is_empty` on the hot path.
         if !self.foreign_builtins.is_empty() {
             if let Some(fb) = self.foreign_builtins.get(name.as_str()).copied() {
+                if let Some(e) = self.extension_sandbox_refusal(fb.module) {
+                    return Err(e);
+                }
                 // No frame locals on this op (it is the compile-time-bound fast
                 // path), so an unqualified `ctx.var()` read from here sees the
                 // shared scopes but not `local`/`arguments`.
@@ -8999,45 +9074,73 @@ impl CfmlVirtualMachine {
         None
     }
 
+    /// Record that the running template was entered from `caller` (the template
+    /// it replaced), at the current line. Returns the mark to truncate back to
+    /// when the template ends, on every exit.
+    fn enter_template_call(&mut self, caller: Option<Arc<str>>) -> usize {
+        let mark = self.template_calls.len();
+        let enclosing_depth = self.template_calls.last().map_or(0, |t| t.depth);
+        let depth = self.call_stack.len();
+        self.template_calls.push(TemplateCall {
+            caller_template: caller.unwrap_or_else(|| Arc::from("")),
+            caller_line: self.current_line,
+            callee: self.source_file.clone().unwrap_or_else(|| Arc::from("")),
+            depth,
+            from_function: depth > enclosing_depth,
+        });
+        mark
+    }
+
+    /// The frames of the running stack, innermost first, as `tagContext` lists
+    /// them. A template body has no `call_stack` frame of its own, so the stack
+    /// is read as segments: the page body, then one body per template entered
+    /// through `cfinclude`/`cfmodule`/a custom tag, each followed by the
+    /// functions called from it. A segment's body frame names its template at
+    /// the line it was last at, which is where it called the next frame.
     pub(crate) fn build_stack_trace(&self) -> Vec<cfml_common::vm::StackFrame> {
         use cfml_common::vm::StackFrame;
         let mut frames = Vec::new();
-        let template = self.source_file.as_deref().unwrap_or_default().to_string();
-
-        if self.call_stack.is_empty() {
-            // Error in __main__ — single frame
-            frames.push(StackFrame {
-                function: "__main__".to_string(),
-                template,
-                line: self.current_line,
-            });
-        } else {
-            // Innermost frame: the function currently executing, at the current line
-            frames.push(StackFrame {
-                function: self.call_stack.last().unwrap().function_name.to_string(),
-                template: template.clone(),
-                line: self.current_line,
-            });
-            // Intermediate frames in reverse (skip the last/current)
-            for frame in self.call_stack.iter().rev().skip(1) {
-                frames.push(StackFrame {
-                    function: frame.function_name.to_string(),
-                    template: frame.template.to_string(),
-                    line: frame.line,
-                });
+        let current = self.source_file.as_deref().unwrap_or_default();
+        let calls = &self.template_calls;
+        let n = self.call_stack.len();
+        let page = calls.first().map_or(current, |t| &*t.caller_template);
+        // One segment per template: segment 0 is the page body, segment j > 0
+        // the body of calls[j - 1]'s template.
+        let mut seg_end = n;
+        for j in (0..=calls.len()).rev() {
+            let first = if j == 0 { 0 } else { calls[j - 1].depth };
+            let inner_call = calls.get(j);
+            for p in (first..seg_end).rev() {
+                let f = &self.call_stack[p];
+                // The innermost frame of all reads the live position; a function
+                // that called into a template was left at that template's lines
+                // (the line op writes the top frame), so it reads the call line.
+                let (template, line) = if frames.is_empty() {
+                    (current.to_string(), self.current_line)
+                } else if inner_call.is_some_and(|c| c.from_function && p + 1 == c.depth) {
+                    (f.template.to_string(), inner_call.unwrap().caller_line)
+                } else {
+                    (f.template.to_string(), f.line)
+                };
+                frames.push(StackFrame { function: f.function_name.to_string(), template, line, tag: None });
             }
-            // Root frame: __main__ at the line where the outermost function was called
-            frames.push(StackFrame {
-                function: "__main__".to_string(),
-                template,
-                line: self.call_stack.first().unwrap().caller_line,
-            });
+            let template = if j == 0 { page } else { &*calls[j - 1].callee };
+            let line = if seg_end > first {
+                self.call_stack[first].caller_line
+            } else if let Some(c) = inner_call {
+                c.caller_line
+            } else {
+                self.current_line
+            };
+            let template = if frames.is_empty() { current } else { template };
+            frames.push(StackFrame { function: "__main__".to_string(), template: template.to_string(), line, tag: None });
+            seg_end = first;
         }
         frames
     }
 
     pub(crate) fn build_tag_context(&self) -> CfmlValue {
-        Self::tag_context_from_frames(&self.build_stack_trace())
+        Self::tag_context_from_frames(&self.build_stack_trace(), &self.vfs)
     }
 
     /// Build a CFML `tagContext` array from a captured stack-frame list. Used
@@ -9045,7 +9148,7 @@ impl CfmlVirtualMachine {
     /// frames snapshotted at throw time on `CfmlError::stack_trace`, so that an
     /// error caught after the Rust call stack has unwound still reports the deep
     /// throw site rather than a single shallow frame at the catch point.
-    fn tag_context_from_frames(frames: &[cfml_common::vm::StackFrame]) -> CfmlValue {
+    fn tag_context_from_frames(frames: &[cfml_common::vm::StackFrame], vfs: &Arc<dyn Vfs>) -> CfmlValue {
         let context: Vec<CfmlValue> = frames
             .iter()
             .map(|f| {
@@ -9061,6 +9164,16 @@ impl CfmlVirtualMachine {
                     CfmlValue::string(format!("at {}({}:{})", f.function, f.template, f.line)),
                 );
                 entry.insert("column".to_string(), CfmlValue::Int(0));
+                entry.insert("type".to_string(), CfmlValue::string("cfml".to_string()));
+                // The failing line and its neighbours, when the template can be read.
+                if let Some((plain, html)) = code_print::code_print(vfs, &f.template, f.line) {
+                    entry.insert("codePrintPlain".to_string(), CfmlValue::string(plain));
+                    entry.insert("codePrintHTML".to_string(), CfmlValue::string(html));
+                }
+                // The tag an extension's handler was running for, when it is one.
+                if let Some(tag) = &f.tag {
+                    entry.insert("tag".to_string(), CfmlValue::string(tag.clone()));
+                }
                 CfmlValue::strukt(entry)
             })
             .collect();
@@ -9074,7 +9187,7 @@ impl CfmlVirtualMachine {
         if e.stack_trace.is_empty() {
             self.build_tag_context()
         } else {
-            Self::tag_context_from_frames(&e.stack_trace)
+            Self::tag_context_from_frames(&e.stack_trace, &self.vfs)
         }
     }
 
@@ -9219,10 +9332,20 @@ impl CfmlVirtualMachine {
     // fresh error struct. Avoids cloning the whole exception just to compare
     // a message string.
     fn resolve_catch_error_val(&mut self, e: &CfmlError) -> CfmlValue {
+        // The message alone does not identify an exception: `cfexecute` throws
+        // the same message for every failing process and tells them apart by
+        // `detail`, so a stale `last_exception` with another detail must not be
+        // reused.
+        let want_detail = e
+            .extras
+            .as_ref()
+            .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case("detail")))
+            .map(|(_, v)| v.as_string());
         let matched = matches!(
             self.last_exception.as_ref(),
             Some(CfmlValue::Struct(s))
                 if matches!(s.get("message"), Some(CfmlValue::String(msg)) if msg.as_str() == e.message)
+                    && want_detail.as_ref().is_none_or(|d| s.get("detail").is_some_and(|v| v.as_string() == *d))
         );
         if matched {
             // last_exception already holds the right value; clone once for the stack
@@ -9256,6 +9379,15 @@ impl CfmlVirtualMachine {
         event_name: &str,
     ) -> CfmlResult {
         let exc = self.resolve_catch_error_val(&e);
+        // An exception that unwound out of an open capture (`cfsilent`, `cfsavecontent`, an
+        // `output=false` function, a custom tag body) leaves that capture's buffer on the stack, and
+        // the handler would write into it, where `System.exit` (and anything else that looks at the
+        // page's own output) cannot see it. onError runs at the top of the request, so every capture
+        // still open belongs to the failed code: close them, dropping their text as an abandoned
+        // capture's text is dropped.
+        while let Some(outer) = self.saved_output_buffers.pop() {
+            self.output_buffer = outer;
+        }
         match self.call_lifecycle_method(
             template,
             "onError",
@@ -9929,6 +10061,40 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// Abandon the innermost `n` open output captures: discard each captured
+    /// buffer and restore the enclosing one. A `break`/`continue` jumping out of a `<cfsavecontent>` /
+    /// `<cfsilent>` / query or mail body never reaches its end call, so without
+    /// this the buffer stays open and swallows every later write. The body's
+    /// text is dropped and its `variable=` is never assigned, as in Lucee.
+    pub(crate) fn abandon_captures(&mut self, n: usize) {
+        for _ in 0..n {
+            let Some(outer) = self.saved_output_buffers.pop() else { break };
+            self.output_buffer = outer;
+        }
+    }
+
+    /// `cfabort` inside an open output capture: fold every capture buffer into
+    /// the one that encloses it, innermost first, so the response is the page
+    /// text followed by what each capture had collected (Lucee prints
+    /// `before|o1|i1|` for a `before|` page with two nested captures). A
+    /// `<cfsilent>` body, and the output of an `output="false"` function, is
+    /// dropped, as in Lucee. Their `getBaseTagList()
+    /// entries go with them.
+    pub(crate) fn flush_open_captures_into_page(&mut self) {
+        while !self.saved_output_buffers.is_empty() {
+            let depth = self.saved_output_buffers.len();
+            let outer = self.saved_output_buffers.pop().unwrap_or_default();
+            // A `<cfsilent>` body is the one capture whose text is never kept.
+            let silent = self.base_tag_stack.iter().any(|e| e.capture_depth == depth && e.name == "CFSILENT")
+                || self.suppress_capture_depths.contains(&depth);
+            let inner = std::mem::replace(&mut self.output_buffer, outer);
+            if !silent {
+                self.output_buffer.push_str(&inner);
+            }
+        }
+        self.base_tag_stack.retain(|e| e.capture_depth == 0);
+    }
+
     /// Frame-exit backstop: drop any custom-tag pair this frame left open, and
     /// the body buffer that went with it. Only unwinds buffers pushed at or
     /// above `entry_buffers_depth`, so a legitimately nested capture belonging
@@ -10318,6 +10484,7 @@ impl CfmlVirtualMachine {
             && (custom_tag_frame || frame_args_explicit_only_before);
         let try_depth_before = self.try_stack.len();
         let saved_buffers_before = self.saved_output_buffers.len();
+        let base_tags_before = self.base_tag_stack.len();
         // GH #544: a query loop pops its query in a `finally`, but an exit
         // that skips the `finally` (`cfexit` from a custom tag or an include,
         // `abort`) would leave it pinned and its columns visible for the rest
@@ -10340,6 +10507,7 @@ impl CfmlVirtualMachine {
         if suppress_body_output {
             self.saved_output_buffers
                 .push(std::mem::take(&mut self.output_buffer));
+            self.suppress_capture_depths.push(self.saved_output_buffers.len());
         }
 
         // Function enter/exit hook (Phase 3 — OTel spans). Fired from the call
@@ -10385,6 +10553,9 @@ impl CfmlVirtualMachine {
         self.local_watch = local_watch_before;
         self.try_stack.truncate(try_depth_before);
         self.query_scope.truncate(query_scope_before);
+        if suppress_body_output {
+            self.suppress_capture_depths.retain(|d| *d <= saved_buffers_before);
+        }
         // Reclaim output-capture buffers orphaned by an early `return` out of a
         // `cfsilent`/`cfsavecontent` block inside this function (e.g. Preside's
         // `<cfsilent><cfreturn …></cfsilent>` helpers — booleanUtils `isTrue`,
@@ -10406,6 +10577,11 @@ impl CfmlVirtualMachine {
         if result.is_ok() {
             while self.saved_output_buffers.len() > saved_buffers_before {
                 self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
+            }
+            // Same for a built-in tag a `return` left open (`<cflock>`,
+            // `<cfsavecontent>`, …): it must not stay in getBaseTagList().
+            if self.base_tag_stack.len() > base_tags_before {
+                self.base_tag_stack.truncate(base_tags_before);
             }
         }
 
@@ -12500,7 +12676,7 @@ impl CfmlVirtualMachine {
                         }
                     } else if reserved && name_lower == "attributes"
                         && self.globals.contains_key("attributes")
-                        && self.base_tag_stack.len() <= self.thread_attrs_tag_depth
+                        && self.data_base_tag_count() <= self.thread_attrs_tag_depth
                         && !(locals.contains_key("attributes")
                             && !inherited_or_param_keys.contains("attributes"))
                     {
@@ -12538,10 +12714,9 @@ impl CfmlVirtualMachine {
                         self.attach_session_scope();
                         self.get_session_scope()
                     } else if reserved && name_lower == "cookie" {
-                        self.globals
-                            .get("cookie")
-                            .cloned()
-                            .unwrap_or(CfmlValue::strukt(ValueMap::default()))
+                        // A missing scope (the CLI has none) is created once, so a
+                        // write through the handle and the next read see the same one.
+                        self.live_cookie_scope()
                     } else if reserved && name_lower == "server" {
                         CfmlValue::Struct(self.live_server_scope())
                     } else if scope_name_shadow_attempt
@@ -14527,17 +14702,46 @@ impl CfmlVirtualMachine {
                                         }
                                     }
                                 }
-                                // queryExecute result=/cfquery name= delivery
-                                self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern)?;
-                                // Reconcile any nested-closure writeback that reached
-                                // the shared env behind an intermediate frame (see the
-                                // CallMethod arm / reconcile_closure_env_into_locals).
-                                Self::reconcile_closure_env_into_locals(&closure_env, &mut locals, &declared_locals, &func.params, parent_scope, &mut env_reconciled_version);
-                                stack.push(result);
+                                // queryExecute result=/cfquery name= delivery. A target
+                                // that cannot be written (`name="a[i]"`, a simple value
+                                // indexed as an array) is an error of the CALL, so an
+                                // enclosing try catches it like any other.
+                                match self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern) {
+                                    Ok(()) => {
+                                        // Reconcile any nested-closure writeback that reached
+                                        // the shared env behind an intermediate frame (see the
+                                        // CallMethod arm / reconcile_closure_env_into_locals).
+                                        Self::reconcile_closure_env_into_locals(&closure_env, &mut locals, &declared_locals, &func.params, parent_scope, &mut env_reconciled_version);
+                                        stack.push(result);
+                                    }
+                                    Err(e) => {
+                                        self.pending_result_writeback = None;
+                                        if Self::is_control_flow_error(&e) {
+                                            return Err(e);
+                                        }
+                                        if let Some(handler) = self.try_stack.pop() {
+                                            while stack.len() > handler.stack_depth {
+                                                stack.pop();
+                                            }
+                                            self.restore_capture_state(&handler);
+                                            let error_val = self.resolve_catch_error_val(&e);
+                                            stack.push(error_val);
+                                            ip = handler.catch_ip;
+                                        } else {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 if Self::is_control_flow_error(&e) {
                                     return Err(e);
+                                }
+                                if std::mem::take(&mut self.writeback_on_error) {
+                                    if !slots.is_empty() {
+                                        Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                    }
+                                    let _ = self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern);
                                 }
                                 self.pending_result_writeback = None;
                                 // Route error through try-catch mechanism
@@ -15033,6 +15237,14 @@ impl CfmlVirtualMachine {
                                     stack.push(result);
                                 }
                                 Err(e) => {
+                                    if !Self::is_control_flow_error(&e)
+                                        && std::mem::take(&mut self.writeback_on_error)
+                                    {
+                                        if !slots.is_empty() {
+                                            Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                        }
+                                        let _ = self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern);
+                                    }
                                     self.pending_result_writeback = None;
                                     if Self::is_control_flow_error(&e) {
                                         return Err(e);
@@ -15239,6 +15451,12 @@ impl CfmlVirtualMachine {
                             Err(e) => {
                                 if Self::is_control_flow_error(&e) {
                                     return Err(e);
+                                }
+                                if std::mem::take(&mut self.writeback_on_error) {
+                                    if !slots.is_empty() {
+                                        Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                    }
+                                    let _ = self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern);
                                 }
                                 self.pending_result_writeback = None;
                                 if let Some(handler) = self.try_stack.pop() {
@@ -18300,6 +18518,7 @@ impl CfmlVirtualMachine {
                             let old_program = self.push_program_swap(sub_program);
                             let old_source = self.source_file.clone();
                             self.source_file = Some(Arc::from(resolved.as_str()));
+                            let template_call_mark = self.enter_template_call(old_source.clone());
                             let main_idx = self
                                 .program
                                 .functions
@@ -18412,6 +18631,7 @@ impl CfmlVirtualMachine {
                             // the old program-relative indices valid).
                             self.pop_program_swap(old_program);
                             self.source_file = old_source;
+                            self.template_calls.truncate(template_call_mark);
                             // Propagate include errors through try-catch
                             if let Err(e) = result {
                                 if Self::is_control_flow_error(&e) {
@@ -18508,6 +18728,7 @@ impl CfmlVirtualMachine {
                             let old_program = self.push_program_swap(sub_program);
                             let old_source = self.source_file.clone();
                             self.source_file = Some(Arc::from(resolved.as_str()));
+                            let template_call_mark = self.enter_template_call(old_source.clone());
                             let main_idx = self
                                 .program
                                 .functions
@@ -18607,6 +18828,7 @@ impl CfmlVirtualMachine {
                             // stored Function values carry stable global_ids.
                             self.pop_program_swap(old_program);
                             self.source_file = old_source;
+                            self.template_calls.truncate(template_call_mark);
                             if let Err(e) = result {
                                 if Self::is_control_flow_error(&e) {
                                     return Err(e);
@@ -18686,6 +18908,7 @@ impl CfmlVirtualMachine {
                     ops::effect::op_tag_loop_back(self, &mut stack, &mut ip, *body_start);
                 }
                 BytecodeOp::AbandonTagPairs(n) => { ops::effect::op_abandon_tag_pairs(self, *n); }
+                BytecodeOp::AbandonCapture(n) => { ops::effect::op_abandon_capture(self, *n); }
                 BytecodeOp::LineInfo(line, col) => { ops::locals::op_line_info(self, *line, *col); }
 
                 BytecodeOp::CallRustSuperCtor(arg_count) => { ops::locals::op_call_rust_super_ctor(self, &mut stack, &mut locals, *arg_count)?; }
@@ -19279,6 +19502,7 @@ impl CfmlVirtualMachine {
         let old_program = self.push_program_swap(sub_program);
         let old_source = self.source_file.clone();
         self.source_file = Some(Arc::from(resolved.as_str()));
+        let template_call_mark = self.enter_template_call(old_source.clone());
         let main_idx = self
             .program
             .functions
@@ -19293,6 +19517,7 @@ impl CfmlVirtualMachine {
         self.try_stack = saved_try_stack;
         self.captured_locals.take();
         self.source_file = old_source;
+        self.template_calls.truncate(template_call_mark);
         self.pop_program_swap(old_program);
         result.map(|_| ())
     }
@@ -20040,6 +20265,14 @@ impl CfmlVirtualMachine {
                 return self.dispatch_query_scope(&name_lower, args);
             }
 
+            if intercepts_pagepool::handles(&name_lower) {
+                // An application's own `pagePoolClear` wins over the built-in.
+                if let Some(user_func) = self.user_defined_override(parent_locals, &name_lower) {
+                    return self.execute_function_with_args(&user_func, args, Some(parent_locals));
+                }
+                return Ok(self.page_pool_clear());
+            }
+
             if intercepts_otel::handles(&name_lower) {
                 // A function the application defines under this name wins: a
                 // new, non-standard built-in must not change existing code.
@@ -20231,6 +20464,9 @@ impl CfmlVirtualMachine {
                     // existing "the registrar may override a builtin" contract.
                     if !self.foreign_builtins.is_empty() {
                         if let Some(fb) = self.foreign_builtins.get(&name_lower).copied() {
+                            if let Some(e) = self.extension_sandbox_refusal(fb.module) {
+                                return Err(e);
+                            }
                             // Publish the VM for the duration, so the extension
                             // can reach scopes and locks (tier 2).
                             let _vm = foreign::VmScope::new(self, Some(parent_locals));
@@ -23148,6 +23384,9 @@ impl CfmlVirtualMachine {
                                 return ctor(ctor_args);
                             }
                             if let Some(class) = self.foreign_classes.get(&key).copied() {
+                                if let Some(e) = self.extension_sandbox_refusal(class.module) {
+                                    return Err(e);
+                                }
                                 let ctor_args: Vec<CfmlValue> =
                                     args.iter().skip(2).cloned().collect();
                                 let _vm = foreign::VmScope::new(self, None);
@@ -23741,6 +23980,15 @@ impl CfmlVirtualMachine {
                             return Err(CfmlError::runtime(m));
                         }
                     }
+                    // Lucee keeps the page text and flushes what every open
+                    // `<cfsavecontent>`/`<cfsilent>` body wrote so far, outermost
+                    // first. The unwind that follows only hands the innermost
+                    // buffer to the response, so the text before the capture
+                    // would be lost. (A `cfthread` body has its own capture and
+                    // is left alone.)
+                    if self.in_thread_body == 0 {
+                        self.flush_open_captures_into_page();
+                    }
                     return Err(CfmlError::new(
                         "__cfabort".to_string(),
                         CfmlErrorType::Custom("abort".to_string()),
@@ -24065,11 +24313,19 @@ impl CfmlVirtualMachine {
                 "__cfsavecontent_start" => {
                     self.saved_output_buffers
                         .push(std::mem::take(&mut self.output_buffer));
+                    // An optional tag key names a built-in tag Lucee lists in
+                    // getBaseTagList() while its body runs; every capture
+                    // without one (cfhtmlhead, cfmarkdown, …) stays unlisted.
+                    if let Some(name) = args.first().and_then(|a| Self::builtin_base_tag_name(a)) {
+                        self.push_builtin_base_tag(name, self.saved_output_buffers.len());
+                    }
                     return Ok(CfmlValue::Null);
                 }
                 "__cfsavecontent_end" => {
+                    let depth = self.saved_output_buffers.len();
                     let captured = std::mem::take(&mut self.output_buffer);
                     self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
+                    self.end_capture_base_tag(depth);
                     return Ok(CfmlValue::string(captured));
                 }
                 "invoke" => {
@@ -24355,6 +24611,22 @@ impl CfmlVirtualMachine {
                             &attr_sources,
                         )?
                     } else {
+                        // A datasource an extension's driver serves runs that extension's native code.
+                        if self.sandbox {
+                            let ds = match args.get(2) {
+                                Some(CfmlValue::Struct(opts)) => {
+                                    opts.get_ci("datasource").map(|v| Self::datasource_arg_to_name(&v))
+                                }
+                                _ => None,
+                            }
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| self.get_default_datasource(parent_locals));
+                            if let Some(module) = foreign::extension_datasource_module(&ds) {
+                                if let Some(e) = self.extension_sandbox_refusal(module) {
+                                    return Err(e);
+                                }
+                            }
+                        }
                         // Resolve a per-application datasource (this.datasources /
                         // per-app cfconfig) to its connection URL before any path
                         // below sees the args. No-op when this request has none.
@@ -24833,6 +25105,7 @@ impl CfmlVirtualMachine {
                         // `finally` still runs, and its `end` must find its own
                         // mark rather than pop an enclosing block's.
                         self.transaction_block_marks.push(self.transaction_depth);
+                        self.push_builtin_base_tag("CFTRANSACTION", 0);
                     }
                     return result;
                 }
@@ -24848,6 +25121,7 @@ impl CfmlVirtualMachine {
                         Some(m) => m,
                         None => return Ok(CfmlValue::Null),
                     };
+                    self.end_builtin_base_tag("CFTRANSACTION");
                     while self.transaction_depth >= mark && self.transaction_depth > 0 {
                         self.cftransaction_commit()?;
                     }
@@ -25116,9 +25390,15 @@ impl CfmlVirtualMachine {
                 }
                 "__cflock_start" => {
                     let opts = self.parse_lock_opts(&args)?;
-                    return self.acquire_named_lock(&opts).map(CfmlValue::Bool);
+                    let acquired = self.acquire_named_lock(&opts)?;
+                    // The body (and `__cflock_end`) only runs when it was acquired.
+                    if acquired {
+                        self.push_builtin_base_tag("CFLOCK", 0);
+                    }
+                    return Ok(CfmlValue::Bool(acquired));
                 }
                 "__cflock_end" => {
+                    self.end_builtin_base_tag("CFLOCK");
                     // Release the most recently acquired lock. The argument is the same
                     // attribute set `__cflock_start` was given, so the effective name is
                     // derived identically (a `scope=` lock has no `name` attribute).
@@ -26049,6 +26329,18 @@ impl CfmlVirtualMachine {
                         let err_target = opts.data_get("errorvariable").map(|v| v.as_string())
                             .filter(|t| !t.trim().is_empty())
                             .map(|t| t.trim().to_string());
+                        // The TAG form assigns the variables itself after the call
+                        // returns, which never happens when the call raises. It names
+                        // them here (`__outvar` / `__errvar`) so that the error path
+                        // can still assign them (to "", as Lucee does).
+                        let named = |key: &str| {
+                            opts.data_get(key)
+                                .map(|v| v.as_string())
+                                .filter(|t| !t.trim().is_empty())
+                                .map(|t| t.trim().to_string())
+                        };
+                        let tag_out_name = named("__outvar");
+                        let tag_err_name = named("__errvar");
                         let body = opts.data_get("body").map(|v| v.as_string());
 
                         // Lucee tokenizes this string shell-style: a quoted
@@ -26064,79 +26356,195 @@ impl CfmlVirtualMachine {
                         };
 
                         self.host_exec_guard("cfexecute()")?;
+                        // Lucee: `timeout` is in seconds, 0 / absent waits forever.
+                        let timeout_ms: u64 = opts
+                            .data_get("timeout")
+                            .and_then(|v| v.as_string().trim().parse::<f64>().ok())
+                            .filter(|t| *t > 0.0)
+                            .map(|t| (t * 1000.0) as u64)
+                            .unwrap_or(0);
+                        let display_cmd = std::iter::once(cmd_name.clone())
+                            .chain(cmd_args.iter().cloned())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let exec_error = |detail: String| {
+                            CfmlError::application("Error invoking external process".to_string())
+                                .with_extras([("detail".to_string(), CfmlValue::string(detail))])
+                        };
                         let mut command = std::process::Command::new(&cmd_name);
                         command.args(&cmd_args);
-                        if body.is_some() {
-                            command.stdin(std::process::Stdio::piped());
-                        }
+                        command.stdin(if body.is_some() {
+                            std::process::Stdio::piped()
+                        } else {
+                            std::process::Stdio::null()
+                        });
                         command.stdout(std::process::Stdio::piped());
                         command.stderr(std::process::Stdio::piped());
+                        // With a timeout, an own process group lets it take the whole
+                        // tree down (`sh -c "sleep 5"` must not leave `sleep` behind).
+                        // Without one the child stays in the server's group: a Ctrl-C
+                        // typed at the terminal reaches it too, and it can still read
+                        // /dev/tty. (The price of the group is that a signal sent to
+                        // the server's group no longer reaches a child that has a
+                        // timeout; it ends at its timeout, or when it finishes.)
+                        #[cfg(unix)]
+                        if timeout_ms > 0 {
+                            use std::os::unix::process::CommandExt;
+                            command.process_group(0);
+                        }
 
-                        match command.spawn() {
-                            Ok(mut child) => {
-                                if let Some(ref stdin_data) = body {
-                                    if let Some(ref mut stdin) = child.stdin {
-                                        use std::io::Write;
-                                        let _ = stdin.write_all(cfml_common::utf16::lossy_java(stdin_data).as_bytes());
-                                    }
-                                    // Drop stdin to signal EOF
-                                    child.stdin.take();
-                                }
-                                match child.wait_with_output() {
-                                    Ok(output) => {
-                                        let stdout =
-                                            String::from_utf8_lossy(&output.stdout).to_string();
-                                        let stderr =
-                                            String::from_utf8_lossy(&output.stderr).to_string();
-                                        if let Some(target) = out_target {
-                                            // Script form: deliver stdout (and
-                                            // stderr, if asked) straight into the
-                                            // caller's scope, matching the tag
-                                            // form's generated assignment. Lucee
-                                            // keeps the trailing newline.
-                                            let mut deliveries =
-                                                vec![(target, CfmlValue::string(stdout))];
-                                            if let Some(et) = err_target {
-                                                deliveries
-                                                    .push((et, CfmlValue::string(stderr)));
-                                            }
-                                            self.pending_result_writeback = Some(deliveries);
-                                            return Ok(CfmlValue::Null);
-                                        } else if has_variable {
-                                            let mut result = ValueMap::default();
-                                            result.insert(
-                                                "output".to_string(),
-                                                CfmlValue::string(stdout),
-                                            );
-                                            result.insert(
-                                                "error".to_string(),
-                                                CfmlValue::string(stderr),
-                                            );
-                                            return Ok(CfmlValue::strukt(result));
-                                        } else {
-                                            cfml_common::utf16::push_joined(&mut self.output_buffer, &stdout);
-                                            return Ok(CfmlValue::Null);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        return Err(CfmlError::runtime(format!(
-                                            "cfexecute: {}",
-                                            e
-                                        )));
-                                    }
-                                }
-                            }
+                        let mut child = match command.spawn() {
+                            Ok(c) => c,
                             Err(e) => {
-                                // Lucee raises this as `application`, and code
-                                // shelling out writes `catch( application e )`.
-                                // As a generic `runtime` error it was uncatchable
-                                // by type. The detail is kept in the message,
-                                // which Lucee does not supply.
-                                return Err(CfmlError::application(format!(
-                                    "Error invoking external process: failed to spawn '{}': {}",
-                                    cmd_name, e
+                                // Lucee raises this as `application`; the detail is
+                                // the Java exception it wraps.
+                                let why = match e.kind() {
+                                    std::io::ErrorKind::NotFound => {
+                                        "error=2, No such file or directory".to_string()
+                                    }
+                                    std::io::ErrorKind::PermissionDenied => {
+                                        "error=13, Permission denied".to_string()
+                                    }
+                                    _ => e.to_string(),
+                                };
+                                return Err(exec_error(format!(
+                                    "java.io.IOException: Cannot run program \"{}\": {}",
+                                    cmd_name, why
                                 )));
                             }
+                        };
+                        if let Some(stdin_data) = body.clone() {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                std::thread::spawn(move || {
+                                    use std::io::Write;
+                                    let _ = stdin.write_all(cfml_common::utf16::lossy_java(&stdin_data).as_bytes());
+                                });
+                            }
+                        }
+                        // Drain both pipes on their own threads, or a chatty child
+                        // fills a pipe and blocks while we wait on it. Each reader
+                        // appends to a shared buffer, so what has arrived can be taken
+                        // even when a pipe never reaches end-of-file (a background
+                        // child the command started still holds it open).
+                        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+                            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+                            let (tx, rx) = std::sync::mpsc::channel::<()>();
+                            let shared = buf.clone();
+                            std::thread::spawn(move || {
+                                if let Some(mut p) = pipe {
+                                    let mut chunk = [0u8; 8192];
+                                    loop {
+                                        match std::io::Read::read(&mut p, &mut chunk) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => shared.lock().unwrap().extend_from_slice(&chunk[..n]),
+                                        }
+                                    }
+                                }
+                                let _ = tx.send(());
+                            });
+                            (buf, rx)
+                        };
+                        let (out_buf, out_rx) = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+                        let (err_buf, err_rx) = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+
+                        let deadline = (timeout_ms > 0)
+                            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+                        let status = loop {
+                            match child.try_wait() {
+                                Ok(Some(st)) => break Ok(st),
+                                Ok(None) => {}
+                                Err(e) => break Err(e),
+                            }
+                            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                                // Kill the whole group, then the child itself, and
+                                // reap it: nothing is left running.
+                                #[cfg(unix)]
+                                {
+                                    let _ = std::process::Command::new("kill")
+                                        .args(["-KILL", "--", &format!("-{}", child.id())])
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .status();
+                                }
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err(CfmlError::application(format!(
+                                    "timeout [{} ms] expired while executing [{}]",
+                                    timeout_ms, display_cmd
+                                )));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        };
+                        let status = match status {
+                            Ok(st) => st,
+                            Err(e) => return Err(exec_error(format!("java.io.IOException: {}", e))),
+                        };
+                        // The command has ended. Wait for each pipe's end-of-file, but
+                        // only while bytes are still arriving: when nothing has come
+                        // for 300 ms, a background child of the command holds the pipe
+                        // open and what we have is all there will be (Lucee returns at
+                        // the command's exit and does the same).
+                        let grab = |buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>, rx: std::sync::mpsc::Receiver<()>| {
+                            let mut seen = usize::MAX;
+                            let mut quiet = 0u32;
+                            loop {
+                                if rx.recv_timeout(std::time::Duration::from_millis(50)).is_ok() {
+                                    break;
+                                }
+                                let now = buf.lock().unwrap().len();
+                                if now == seen {
+                                    quiet += 1;
+                                    if quiet >= 6 {
+                                        break;
+                                    }
+                                } else {
+                                    seen = now;
+                                    quiet = 0;
+                                }
+                            }
+                            let bytes = buf.lock().unwrap().clone();
+                            bytes
+                        };
+                        let stdout = String::from_utf8_lossy(&grab(out_buf, out_rx)).to_string();
+                        let stderr = String::from_utf8_lossy(&grab(err_buf, err_rx)).to_string();
+
+                        // Lucee's rule: a NON-ZERO exit that also wrote to stderr
+                        // is an error (stderr rides in the detail). Its variables
+                        // are still assigned, to "". Any other outcome is not an
+                        // error, whatever the exit code.
+                        if !status.success() && !stderr.is_empty() {
+                            if let Some(target) = out_target.clone().or(tag_out_name) {
+                                let mut deliveries = vec![(target, CfmlValue::string(String::new()))];
+                                if let Some(et) = err_target.clone().or(tag_err_name) {
+                                    deliveries.push((et, CfmlValue::string(String::new())));
+                                }
+                                self.pending_result_writeback = Some(deliveries);
+                                self.writeback_on_error = true;
+                            }
+                            return Err(exec_error(format!(
+                                "lucee.commons.cli.CommandException: {}",
+                                stderr
+                            )));
+                        }
+                        if let Some(target) = out_target {
+                            // Script form: deliver stdout (and stderr, if asked)
+                            // straight into the caller's scope, matching the tag
+                            // form's generated assignment. Lucee keeps the
+                            // trailing newline.
+                            let mut deliveries = vec![(target, CfmlValue::string(stdout))];
+                            if let Some(et) = err_target {
+                                deliveries.push((et, CfmlValue::string(stderr)));
+                            }
+                            self.pending_result_writeback = Some(deliveries);
+                            return Ok(CfmlValue::Null);
+                        } else if has_variable {
+                            let mut result = ValueMap::default();
+                            result.insert("output".to_string(), CfmlValue::string(stdout));
+                            result.insert("error".to_string(), CfmlValue::string(stderr));
+                            return Ok(CfmlValue::strukt(result));
+                        } else {
+                            cfml_common::utf16::push_joined(&mut self.output_buffer, &stdout);
+                            return Ok(CfmlValue::Null);
                         }
                     }
                     return Ok(CfmlValue::Null);
@@ -26651,7 +27059,7 @@ impl CfmlVirtualMachine {
                         .base_tag_stack
                         .iter()
                         .rev()
-                        .map(|e| e.name.clone())
+                        .map(|e| e.name.as_ref())
                         .collect::<Vec<_>>()
                         .join(&delim);
                     return Ok(CfmlValue::string(list));
@@ -26686,12 +27094,15 @@ impl CfmlVirtualMachine {
                     };
                     let mut seen = 0usize;
                     for entry in self.base_tag_stack.iter().rev() {
+                        // Built-in tags (`<cflock>`, `<cfsavecontent>`, …) are listed
+                        // by getBaseTagList() but carry no data to find, as on Lucee.
+                        let Some(vars) = &entry.tag_vars else { continue };
                         if !entry.stem.eq_ignore_ascii_case(want_stem) {
                             continue;
                         }
                         seen += 1;
                         if seen == instance {
-                            return Ok(CfmlValue::Struct(entry.tag_vars.clone()));
+                            return Ok(CfmlValue::Struct(vars.clone()));
                         }
                     }
                     // The requested name is echoed AS WRITTEN (Lucee-measured);
@@ -26780,8 +27191,9 @@ impl CfmlVirtualMachine {
                         Self::base_tag_identity(&path_spec, import_tag.as_deref())
                     };
                     self.base_tag_stack.push(BaseTagEntry {
-                        name: bt_name,
-                        tag_vars: tag_vars.clone(),
+                        name: Cow::Owned(bt_name),
+                        tag_vars: Some(tag_vars.clone()),
+                        capture_depth: 0,
                         stem: Self::base_tag_stem(&resolved),
                     });
 
@@ -26812,7 +27224,7 @@ impl CfmlVirtualMachine {
                         }
                         Self::refresh_this_tag(&tag_vars, "end", true, String::new());
 
-                        let outer_output = std::mem::take(&mut self.output_buffer);
+                        self.park_outer_output();
                         self.tag_phase_stack.push(true);
                         let end_result = self.execute_custom_tag_template(&resolved, &frame);
                         self.tag_phase_stack.pop();
@@ -26821,12 +27233,12 @@ impl CfmlVirtualMachine {
                         // clear the signal so it can't leak into a later tag.
                         self.last_exit_method = None;
                         if let Err(e) = end_result {
-                            self.output_buffer = outer_output;
+                            self.output_buffer = self.unpark_outer_output();
                             self.base_tag_stack.truncate(base_depth);
                             return Err(e);
                         }
                         let end_output = std::mem::take(&mut self.output_buffer);
-                        self.output_buffer = outer_output;
+                        self.output_buffer = self.unpark_outer_output();
 
                         if let Some(CfmlValue::Struct(tag_info)) = tag_vars.get("thistag") {
                             if let Some(CfmlValue::String(content)) =
@@ -26893,8 +27305,9 @@ impl CfmlVirtualMachine {
                     let import_tag = args.get(2).map(|v| v.as_string());
                     let bt_name = Self::base_tag_identity(&path_spec, import_tag.as_deref());
                     self.base_tag_stack.push(BaseTagEntry {
-                        name: bt_name,
-                        tag_vars: tag_vars.clone(),
+                        name: Cow::Owned(bt_name),
+                        tag_vars: Some(tag_vars.clone()),
+                        capture_depth: 0,
                         stem: Self::base_tag_stem(&resolved),
                     });
 
@@ -26987,7 +27400,7 @@ impl CfmlVirtualMachine {
                     );
                     let frame = Self::custom_tag_frame(parent_locals, &state.tag_vars);
 
-                    let outer_output = std::mem::take(&mut self.output_buffer);
+                    self.park_outer_output();
                     self.tag_phase_stack.push(true);
                     let end_result = self.execute_custom_tag_template(&state.template_path, &frame);
                     self.tag_phase_stack.pop();
@@ -26995,7 +27408,7 @@ impl CfmlVirtualMachine {
                         // Put the page's output back before propagating, or
                         // everything rendered before this tag is lost when an
                         // enclosing try/catch resumes.
-                        self.output_buffer = outer_output;
+                        self.output_buffer = self.unpark_outer_output();
                         self.base_tag_stack.truncate(state.base_tag_depth);
                         return Err(e);
                     }
@@ -27004,7 +27417,7 @@ impl CfmlVirtualMachine {
                     // an unrelated tag later in the request.
                     let loop_again = matches!(self.last_exit_method.take().as_deref(), Some("loop"));
                     let end_output = std::mem::take(&mut self.output_buffer);
-                    self.output_buffer = outer_output;
+                    self.output_buffer = self.unpark_outer_output();
 
                     // Emission order, per iteration: generatedContent (as the end
                     // phase may have rewritten it) and then the end phase's own
@@ -27345,6 +27758,20 @@ impl CfmlVirtualMachine {
         None
     }
 
+    /// The cookie scope, created (empty, flagged as the cookie scope) on first use
+    /// when the request has none, so every reader and writer shares one handle.
+    fn live_cookie_scope(&mut self) -> CfmlValue {
+        if let Some(c) = self.globals.get("cookie") {
+            return c.clone();
+        }
+        let scope = CfmlValue::strukt(ValueMap::default());
+        if let CfmlValue::Struct(ref st) = scope {
+            st.mark_cookie_scope();
+        }
+        self.globals.insert("cookie".to_string(), scope.clone());
+        scope
+    }
+
     fn scope_aware_load(
         &mut self,
         name: &str,
@@ -27408,6 +27835,13 @@ impl CfmlVirtualMachine {
         }
         if name_lower == "request" {
             return Some(CfmlValue::Struct(self.request_scope.clone()));
+        }
+        // `cookie` names the cookie scope for a bare read even when a local of that
+        // name exists (see the reserved-name rule in the LoadLocal arm); the write
+        // base must be the same scope, or `var cookie = {}; cookie.a = 1; return
+        // cookie.a` stored into the local and read from the scope.
+        if name_lower == "cookie" {
+            return Some(self.live_cookie_scope());
         }
         if name_lower == "server" {
             // `server.x = v` / `server[k] = v` load base: the live handle, so
@@ -28711,8 +29145,41 @@ impl CfmlVirtualMachine {
         locals: &mut ValueMap,
         local_mode_modern: bool,
     ) -> Result<(), CfmlError> {
+        if path.contains('[') {
+            return self.store_bracket_path(path, value, locals, local_mode_modern);
+        }
         let parts: Vec<&str> = path.split('.').collect();
         self.store_runtime_path_parts(path, &parts, value, locals, local_mode_modern)
+    }
+
+    /// Store through a target written with brackets (`a[2]`, `s['k']`,
+    /// `s.list[1].name`): the dotted walk below cannot step into an array, and
+    /// would have stored the value under the literal key `a[2]`.
+    fn store_bracket_path(
+        &mut self,
+        path: &str,
+        value: CfmlValue,
+        locals: &mut ValueMap,
+        local_mode_modern: bool,
+    ) -> Result<(), CfmlError> {
+        let (scope, segs) = target_path::parse(path).map_err(CfmlError::expression)?;
+        let root = match self.scope_aware_load(&scope, locals) {
+            Some(r @ (CfmlValue::Struct(_) | CfmlValue::Array(_))) => r,
+            Some(_) => {
+                return Err(CfmlError::expression(format!(
+                    "Invalid target [{path}]: [{scope}] is a simple value, not a struct or an array"
+                )));
+            }
+            // A struct is created for a first key, as a dotted assignment does;
+            // there is no array to create a position in.
+            None if matches!(segs.first(), Some(target_path::Seg::Key(_))) => CfmlValue::strukt(ValueMap::default()),
+            None => {
+                return Err(CfmlError::expression(format!("Invalid target [{path}]: variable [{scope}] is not defined")));
+            }
+        };
+        target_path::assign(&root, &segs, value)?;
+        self.commit_scope_root(&scope, root, locals, local_mode_modern);
+        Ok(())
     }
 
     /// Store through an ALREADY-SPLIT path. `path` is the joined form, needed
@@ -28818,65 +29285,73 @@ impl CfmlVirtualMachine {
                 }
                 cur.insert(parts[parts.len() - 1].as_ref(), value);
             }
-            // Write the (possibly copied) scope container back. For
-            // reference-typed scopes (a CFC's __variables) the leaf is
-            // already mutated in place; for page scope this commits the
-            // new key into locals.
-            //
-            // A brand-new BARE (non-reserved) root inside a CFC method under
-            // classic localmode belongs to the component (variables) scope, so
-            // sibling methods/closures see it — exactly like StoreLocal's
-            // unscoped-write rule. Otherwise (reserved scope, already-present
-            // root, or modern localmode) defer to scope_aware_store.
-            // `eq_ignore_ascii_case`, not `to_lowercase()`: this runs on every
-            // scope-path write and the allocation bought nothing.
-            let is_reserved_store_scope = [
-                "local", "variables", "application", "request",
-                "thread", "session", "static", "arguments",
-            ]
-            .iter()
-            .any(|s| scope.eq_ignore_ascii_case(s));
-            // Undeclared named argument (ColdBox `preHandler` prc/rc): the modified
-            // root belongs in the arguments scope, mirroring the read cascade + the
-            // StoreLocal / StoreLocalProperty rules. scope_aware_load returned the
-            // live arguments struct, so the walk already mutated it in place; commit
-            // it back to arguments — NOT the component `__variables` (where it would
-            // leak per-request data onto a singleton) or a phantom local. Guarded to
-            // names already present in arguments and not a frame local.
-            let is_undeclared_arg = !is_reserved_store_scope
-                && !locals.contains_key(scope)
-                && !self.frame_args_explicit_only
-                && locals
-                    .get(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
-                    .and_then(|v| v.as_cfml_struct())
-                    .is_some_and(|a| a.get_ci(scope).is_some());
-            if is_undeclared_arg {
-                if let Some(args) = locals
-                    .get_mut(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
-                    .and_then(|v| v.as_cfml_struct())
-                {
-                    args.insert(scope.to_string(), root);
-                }
-            } else if !is_reserved_store_scope
-                && !local_mode_modern
-                && !locals.contains_key(scope)
-                && !self.globals.contains_key(scope)
-            {
-                if let Some(vars) =
-                    locals.get_mut(&*cfml_common::key::well_known::VARIABLES).and_then(|v| v.as_cfml_struct())
-                {
-                    vars.insert(scope.to_string(), root);
-                } else {
-                    self.scope_aware_store(scope, root, locals, local_mode_modern);
-                }
-            } else {
-                self.scope_aware_store(scope, root, locals, local_mode_modern);
-            }
+            self.commit_scope_root(scope, root, locals, local_mode_modern);
         } else {
             // Bare name (no scope prefix) — single-variable store.
             self.scope_aware_store(path, value, locals, local_mode_modern);
         }
         Ok(())
+    }
+
+    /// Put a scope's root container back after a path walk changed it. For
+    /// reference-typed scopes the leaf is already mutated in place; for page
+    /// scope this commits the new key into locals. See the comments below for
+    /// the classic-localmode and undeclared-argument rules.
+    fn commit_scope_root(&mut self, scope: &str, root: CfmlValue, locals: &mut ValueMap, local_mode_modern: bool) {
+        // Write the (possibly copied) scope container back. For
+        // reference-typed scopes (a CFC's __variables) the leaf is
+        // already mutated in place; for page scope this commits the
+        // new key into locals.
+        //
+        // A brand-new BARE (non-reserved) root inside a CFC method under
+        // classic localmode belongs to the component (variables) scope, so
+        // sibling methods/closures see it — exactly like StoreLocal's
+        // unscoped-write rule. Otherwise (reserved scope, already-present
+        // root, or modern localmode) defer to scope_aware_store.
+        // `eq_ignore_ascii_case`, not `to_lowercase()`: this runs on every
+        // scope-path write and the allocation bought nothing.
+        let is_reserved_store_scope = [
+            "local", "variables", "application", "request",
+            "thread", "session", "static", "arguments",
+        ]
+        .iter()
+        .any(|s| scope.eq_ignore_ascii_case(s));
+        // Undeclared named argument (ColdBox `preHandler` prc/rc): the modified
+        // root belongs in the arguments scope, mirroring the read cascade + the
+        // StoreLocal / StoreLocalProperty rules. scope_aware_load returned the
+        // live arguments struct, so the walk already mutated it in place; commit
+        // it back to arguments — NOT the component `__variables` (where it would
+        // leak per-request data onto a singleton) or a phantom local. Guarded to
+        // names already present in arguments and not a frame local.
+        let is_undeclared_arg = !is_reserved_store_scope
+            && !locals.contains_key(scope)
+            && !self.frame_args_explicit_only
+            && locals
+                .get(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
+                .and_then(|v| v.as_cfml_struct())
+                .is_some_and(|a| a.get_ci(scope).is_some());
+        if is_undeclared_arg {
+            if let Some(args) = locals
+                .get_mut(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
+                .and_then(|v| v.as_cfml_struct())
+            {
+                args.insert(scope.to_string(), root);
+            }
+        } else if !is_reserved_store_scope
+            && !local_mode_modern
+            && !locals.contains_key(scope)
+            && !self.globals.contains_key(scope)
+        {
+            if let Some(vars) =
+                locals.get_mut(&*cfml_common::key::well_known::VARIABLES).and_then(|v| v.as_cfml_struct())
+            {
+                vars.insert(scope.to_string(), root);
+            } else {
+                self.scope_aware_store(scope, root, locals, local_mode_modern);
+            }
+        } else {
+            self.scope_aware_store(scope, root, locals, local_mode_modern);
+        }
     }
 
     /// Delete a scope-qualified / nested variable path, the deletion half of
@@ -33198,6 +33673,9 @@ impl CfmlVirtualMachine {
                     "java.net.inetaddress" => handle_java_inetaddress(&m, all_args, object),
                     "java.net.url" => java_shims::handle_java_url(&m, all_args, object),
                     "java.io.file" => handle_java_file(&m, all_args, object),
+                    "java.lang.system" if matches!(m.as_str(), "exit") => {
+                        self.java_system_exit(all_args)
+                    }
                     "java.lang.system" => handle_java_system(&m, all_args, object),
                     "java.lang.system.out" | "java.lang.system.err" => {
                         java_shims::handle_java_printstream(&m, all_args, object)
@@ -37868,6 +38346,7 @@ impl CfmlVirtualMachine {
         let old_program = self.push_program_swap(sub_program);
         let old_source = self.source_file.clone();
         self.source_file = Some(Arc::from(template_path));
+        let template_call_mark = self.enter_template_call(old_source.clone());
 
         let main_idx = self
             .program
@@ -37884,6 +38363,7 @@ impl CfmlVirtualMachine {
         self.try_stack = saved_try_stack;
         self.pop_program_swap(old_program);
         self.source_file = old_source;
+        self.template_calls.truncate(template_call_mark);
 
         result.map(|_| ())
     }
@@ -39465,6 +39945,21 @@ impl CfmlVirtualMachine {
                 g.class.static_scope.clone(),
             )
         };
+        // `this.FLAGS = [...]` REPLACES the member function `flags` of the public
+        // scope (Lucee). The lookup above then fell through to the same-named
+        // function in `variables`, which is not reachable as a member: calling it
+        // through the instance is an error, as on Lucee.
+        if func.is_some() {
+            if let Some(member) = this_members.get_ci(method_key) {
+                if !matches!(member, CfmlValue::Function(_)) {
+                    return Err(CfmlError::expression(format!(
+                        "Member [{}] of component [{}] is not a function",
+                        method,
+                        inst.read().class.name
+                    )));
+                }
+            }
+        }
         // Only the fallback paths below (no resolvable method) need to know
         // whether the class defines onMissingMethod; a direct dispatch — the
         // common case — must not pay a case-insensitive probe for it.
@@ -43728,6 +44223,16 @@ impl CfmlVirtualMachine {
             scope_vars(parent_map.get(&*cfml_common::key::well_known::VARIABLES).cloned());
         let child_vars: ValueMap =
             scope_vars(child_map.get(&*cfml_common::key::well_known::VARIABLES));
+        // Names the CHILD's own pseudo-constructor left holding a non-function
+        // value in `variables` (`variables.FLAGS = [...]` next to a function
+        // `flags()`): that assignment REPLACED the function in the child's own
+        // `variables` scope, as it does without a parent (Lucee). The method
+        // re-registration below must not put the function back over it.
+        let child_data_over_fn: std::collections::HashSet<String> = child_vars
+            .iter()
+            .filter(|(_, v)| !matches!(v, CfmlValue::Function(_)))
+            .map(|(k, _)| k.as_str().to_lowercase())
+            .collect();
         if !parent_vars.is_empty() || !child_vars.is_empty() {
             let mut merged_vars = parent_vars;
             for (k, v) in child_vars {
@@ -43844,7 +44349,10 @@ impl CfmlVirtualMachine {
             parent_map.insert(k.clone(), v.clone());
             // Also update __variables when child overrides a method, so
             // unqualified calls within CFC methods resolve to the override
-            if matches!(v, CfmlValue::Function(_)) && !is_engine_function_name(k.as_str()) {
+            if matches!(v, CfmlValue::Function(_))
+                && !is_engine_function_name(k.as_str())
+                && !child_data_over_fn.contains(&k.to_lowercase())
+            {
                 if let Some(vars) = parent_map.get_mut(&*cfml_common::key::well_known::VARIABLES).and_then(|v| v.as_cfml_struct()) {
                     // A plain insert overwrites a same-cased entry in place. Only
                     // a DIFFERENTLY-cased ancestor entry needs removing first (so
@@ -44046,6 +44554,9 @@ impl CfmlVirtualMachine {
         let parent = if let Some(ctor) = self.native_classes.get(&key).copied() {
             ctor(Vec::new())?
         } else if let Some(class) = self.foreign_classes.get(&key).copied() {
+            if let Some(e) = self.extension_sandbox_refusal(class.module) {
+                return Err(e);
+            }
             let _vm = foreign::VmScope::new(self, None);
             class.construct(Vec::new())?
         } else {
@@ -50024,6 +50535,7 @@ fn stack_effect(op: &BytecodeOp) -> (usize, usize) {
         // Stands in for the trailing `Pop` of the end call it follows.
         BytecodeOp::TagLoopBack(_) => (0, 1),
         BytecodeOp::AbandonTagPairs(_) => (0, 0),
+        BytecodeOp::AbandonCapture(_) => (0, 0),
     }
 }
 

@@ -52,7 +52,10 @@ use std::sync::Arc;
 /// - 6: in-block transaction actions compile to `__cftransaction_action`;
 ///   `__cftransaction_commit`/`_rollback` now only end a block (bytecode from
 ///   the old lowering would run an in-block rollback as a block end)
-pub const BYTECODE_FORMAT_VERSION: u32 = 6;
+/// - 7: a `break`/`continue` out of a `<cfsavecontent>`/`<cfsilent>` body
+///   compiles to `AbandonCapture` (cached bytecode from before would leave the
+///   capture buffer open and swallow the rest of the page)
+pub const BYTECODE_FORMAT_VERSION: u32 = 7;
 
 /// Compute cache key for a source file, optionally including the source path.
 /// The path component ensures that the same file compiled via different paths
@@ -62,6 +65,13 @@ fn compute_cache_key(source_bytes: &[u8], source_file: Option<&str>) -> [u8; 32]
     hasher.update(source_bytes);
     if let Some(path) = source_file {
         hasher.update(path.as_bytes());
+    }
+    // Tags an extension declares change how a script parses, so the set they
+    // form is part of what the bytecode was compiled against.
+    let tags = cfml_compiler::ext_tags::digest();
+    if tags != 0 {
+        hasher.update(b"ext-tags:");
+        hasher.update(tags.to_le_bytes());
     }
     hasher.finalize().into()
 }

@@ -43,7 +43,7 @@ escape hatch on current upstream.
 
 ## Where the divergence lives
 
-The tag preprocessor (`crates/cfml-compiler/src/tag_parser.rs`) dispatches a
+The tag preprocessor (`crates/cfml-tags/src/tag_parser.rs`) dispatches a
 separate hand-written arm per tag, and those arms emit attribute values through
 **different** helpers:
 

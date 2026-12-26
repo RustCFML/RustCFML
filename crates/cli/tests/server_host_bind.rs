@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-mod common;
+use crate::common;
 
 /// Kills and reaps the child when the test ends, however it ends.
 struct KillOnDrop(std::process::Child);

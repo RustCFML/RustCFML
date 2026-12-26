@@ -94,6 +94,22 @@ server log.
 Behind a reverse proxy, set `trustForwardedFor` so the gate resolves the real
 client IP rather than the proxy's (see the config reference below).
 
+### Source lines in `cfcatch.tagContext`
+
+Each `tagContext` entry carries `codePrintPlain` and `codePrintHTML`: the failing
+line of the template and two lines either side, as Lucee does. That is template
+source, not just a path. The generic error page above never shows it, but code
+of your own that sends the caught error to a client does: `serializeJSON(cfcatch)`
+in an API error handler, `writeDump(cfcatch)`, or an `onError` that returns the
+struct. Return a message and an id to the client, and keep the exception
+(`cfcatch`, `tagContext`) in the log.
+
+The excerpt is built when `tagContext` is read, not when the error is thrown, so
+an error that is caught and never inspected pays nothing. It is left out, not
+empty, when the template cannot be read (for example code run through
+`evaluate()` or `astFromString()`). There is no setting to turn the excerpt off:
+whether to add one for production is an open question.
+
 ## What the footer shows
 
 | Section | Contents |

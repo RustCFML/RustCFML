@@ -12,7 +12,6 @@ use std::sync::Arc;
 use cfml_codegen::{compiler::CfmlCompiler, BytecodeProgram};
 use cfml_common::dynamic::{CfmlStruct, CfmlValue, ValueMap};
 use cfml_common::vfs::{EmbeddedFs, Vfs};
-use cfml_compiler::{parser::Parser, tag_parser};
 use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
 use cfml_vm::{foreign, CfmlVirtualMachine, ServerState};
 use rustcfml_module::{module, Ctx, Response, Result, Value};
@@ -235,9 +234,7 @@ fn fixtures() -> HashMap<String, Vec<u8>> {
 }
 
 fn compile(source: &str) -> BytecodeProgram {
-    let processed =
-        if tag_parser::has_cfml_tags(source) { tag_parser::tags_to_script(source) } else { source.to_string() };
-    let ast = Parser::new(processed).parse().unwrap();
+    let ast = cfml_compiler::tag_ast::program_from_source(&source, "index.cfm").unwrap();
     CfmlCompiler::new().compile(ast)
 }
 
@@ -459,7 +456,11 @@ fn a_child_outside_its_parent_is_refused() {
 #[test]
 fn a_tag_no_extension_provides_still_refuses() {
     let out = catching(r##"ldap action="query";"##);
-    assert_eq!(out, "raised|Tag <cfldap> is not implemented, and no loaded extension provides it.");
+    assert_eq!(
+        out,
+        "raised|Tag <cfldap> is not implemented, and no loaded extension provides it. \
+         It is a tag an extension provides: install one with `rustcfml ext install <file.rcx>`."
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -595,6 +596,16 @@ fn a_start_hook_sets_what_the_body_reads_and_the_body_repeats() {
     let out = run(r##"<cfreport times="3"><cfoutput>p#cfrepeat.n#</cfoutput></cfreport>
 <cfoutput>/starts=#starts#</cfoutput>"##);
     assert_eq!(out, "p1|p2|p3#0\n/starts=1", "the start hook runs once, the body three times");
+}
+
+#[test]
+fn a_repeated_body_still_sees_its_tag_in_getbasetaglist() {
+    // The tag is an ancestor of its body on every pass, not only the first: it
+    // leaves the base-tag stack while its handler runs and has to be put back
+    // when the handler asks for another pass.
+    let out = run(r##"<cfreport times="3"><cfoutput>[#getBaseTagList()#]</cfoutput></cfreport>
+<cfoutput>/after=[#getBaseTagList()#]</cfoutput>"##);
+    assert_eq!(out, "[CFREPORT]|[CFREPORT]|[CFREPORT]#0\n/after=[]");
 }
 
 #[test]

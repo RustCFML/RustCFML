@@ -360,6 +360,8 @@ In sandbox mode:
 
 The sandbox is decided before any CFML runs, from `--sandbox` or from `"security": { "sandbox": true }` in the binary's configuration, and cannot be turned off from application code.
 
+**Extensions (`.rcx`) do not load in sandbox mode.** An extension is native code with full process privilege; the checks above recognise the engine's own file and process functions by name and cannot see what an extension does with the host. So a sandboxed process loads no extension, and says so at startup (`extension [pdf] was not loaded: sandbox mode refuses extensions…`). An operator who accepts an extension's code anyway names it in `security.sandboxAllowExtensions` (`["pdf"]`, by declared name, in the server-level `.cfconfig.json` or the binary's embedded one); each extension that loads that way is logged at startup as not confined. `extensions.enabled` / `extensions.disabled` still apply on top. Extensions load once per process, so a per-application config that turns `sandbox` on later does not unload one.
+
 `security.sandbox` on an ordinary `--serve` (an application served from disk) refuses writes and process execution the same way, but cannot hide the host filesystem from reads — the application itself lives there.
 
 Even if application code is compromised (e.g. via a code-injection vulnerability), the attacker cannot read sensitive host files, write persistent backdoors/web shells, or modify host files. The embedded virtual filesystem is **read-only and non-persistent** — any state the application needs to persist should use external services (databases, APIs).
