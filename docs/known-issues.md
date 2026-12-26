@@ -899,8 +899,12 @@ drive row iteration. Supported: per-row looping, `startrow`/`maxrows` (and
 `endrow` on `<cfloop>`), `#q.col#` row scalars, and
 `#q.currentRow#`/`#q.recordCount#`/`#q.columnList#`. `group` (control-break)
 output with a nested detail `<cfoutput>` or bare `<cfloop>` is supported,
-including multi-level grouping; `groupCaseSensitive` defaults to `Yes`
-(case-sensitive), matching the CFML spec.
+including multi-level grouping; `groupCaseSensitive` defaults to **no**
+(case-insensitive), as on Lucee 7.1.2. `startrow`, `maxrows` and (on
+`<cfloop>`) `endrow` window a grouped loop; the group the window's last row
+lands in is finished, as on Lucee (`endrow="2"` over groups at rows 1-3 and 4-6
+visits rows 1-3). `tests/tags/test_loop_group.cfm` and
+`test_loop_group_mixed.cfm` pin all of this against Lucee.
 
 **Bare names (GH #544).** Inside any query loop a bare column, `currentRow`,
 `recordCount` or `columnList` reads the looping query's current row, as on
@@ -932,9 +936,11 @@ Known edges:
 
 | Behaviour | Notes |
 |---|---|
-| Nested detail block placement | The detail `<cfoutput>` must sit **directly** in the group body. Wrapping it in `<cfif>`/`<cfloop>` is not supported (the pre/detail/post split would straddle the control-flow block). |
-| Multiple sibling detail blocks | Only the **first** nested `<cfoutput>` at a given group level is treated as the detail loop; later siblings render once. |
-| `group` + `startrow`/`maxrows` | `startrow`/`maxrows` apply to the **non-grouped** form only; the grouped form ignores them. |
+| Detail block placement | The detail block (a `<cfoutput>` in a grouped `<cfoutput>`, a bare or `group=` `<cfloop>` in a grouped `<cfloop>`) may stand anywhere in the group body, inside a `<cfif>` or a tag of the other kind included: the body is walked once and the detail put where the block stands. |
+| Multiple sibling detail blocks | Only the **first** nested block of the grouped tag's own kind at a given group level is the detail loop; later siblings render once. |
+| Grouped `<cfoutput>` and `<cfloop>` in each other | Lucee walks a group with the nested tag of the **same kind** as the grouped tag. A `<cfloop>` with no loop form (bare, or with only `group=`) inside a grouped `<cfoutput>` runs its body **once**; a `<cfoutput group=>` without `query=` inside a grouped `<cfloop>` is plain output. RustCFML does the same (this was an error, `has no recognised loop form` or the misleading `No matching end tag found`, before). The results look odd (`<cfoutput query group>` containing `<cfloop group="team">` shows only the first team) but are Lucee's. |
+| Bare `<cfloop>` | Runs its body once (Lucee). One Lucee quirk is **not** copied: a bare `<cfloop>` inside an ungrouped `<cfloop query>` iterates the query rows from the current row on there. Here it runs once. |
+| `group="dept,team"` | A list is not two columns. Both engines throw (RustCFML: `Column [dept,team] not found`). Nest one group per column instead. |
 | Query of queries table names | Lucee resolves an UNSCOPED table name in a query of queries through the same lookup, so inside a loop whose query has a column of that name it finds the column's string and the query of queries throws. RustCFML resolves the table name as before and finds the query. Left as is: matching it would only turn working code into an error. A scoped name (`variables.t`) behaves the same on both engines. |
 
 <a id="14"></a>
@@ -4858,3 +4864,42 @@ Still different: a `<cfexit method="exittemplate">` at page level inside an open
 written (`a` for `<cfsavecontent>a<cfexit …>b</cfsavecontent>`); RustCFML drops it, because the frame that owns the exit
 discards the buffers it opened. Fixing it means recording each frame's capture depth on every call, which is a cost the
 call path does not otherwise pay. Rare in practice; not done.
+
+## 133. Tag error wording: the tag front-end's own, with the tag's line and column 🏗
+
+Every tag handler of the front-end is total, so a malformed tag reports what the front-end found, not what
+the retired text lowering used to print when it parsed the generated script. What changed:
+
+- A result / target attribute that is not a variable: `<cfhttp>: result="f()" is not a variable`, with
+  `[line L, col C]` of the tag (one wording for cfparam, cfdirectory, cfhttp, cfimage, cffile, cfinvoke, cfzip,
+  cfexecute, cfsavecontent).
+- An attribute value that does not parse: the parser's message at the tag's position. The column is the tag's
+  start, not the offset inside the attribute value.
+- `<cfstatic>` outside a `<cfcomponent>` is a compile error (`<cfstatic> is only allowed inside <cfcomponent>`);
+  the lowering produced a bare `static { ... }` block that the script parser then did not place anywhere.
+- A body tag with no closer keeps Lucee's `No matching end tag found for tag [x]`.
+
+- `<cfproperty>` outside a `<cfcomponent>` is the same kind of error (`<cfproperty> is only allowed inside
+  <cfcomponent>`); the lowering wrote a bare `property …;` that the script parser did not place either.
+- A `<cffunction>` with no `name` is `<cffunction> needs a name`.
+
+`crates/cfml-compiler/tests/tag_errors.rs` pins these. Nothing is lowered to script text any more: `<cfloop>` in all its
+forms and `<cfoutput query=...>` are built as nodes too (`tag_ast/loops.rs`, constructors in `tag_build.rs`), with the
+same bytecode as the text they replaced (`crates/cfml-vm/tests/fixtures/tag_loops/` pins every form). What changed on
+the way:
+
+- `<cfloop array="…">` with neither `item` nor `index` is a compile error (`<cfloop> array requires an item or index
+  attribute`). The lowering threw at run time and left the body unreachable behind a stray `}`.
+- `<cfoutput query="q" encodeFor="html">` encodes the `#expr#` of its body, as the plain `<cfoutput encodeFor>` does.
+  The lowering pushed the encoding only while it lowered the open tag, so the body, built after it, was not encoded.
+- A loop variable that is not a variable (`index="a b"`, `item="f()"`) reads `Parse error [line L, col C]: <cfloop>:
+  index="a b" is not a variable`, as for the result attributes above.
+- `<cfoutput group="x">` with no `query` is plain output, as before; the `group` is ignored.
+- Existing limit, unchanged: `<cfloop file=…>` reads its `file` as an expression (`file="#path#"`), so a literal path
+  (`file="/tmp/x.txt"`) is a parse error; `list=` is the one attribute read as a literal when it has no `#`.
+
+Declarations: a component's, interface's and property's `name`-less / filename-named header, and the order of the
+attributes that become metadata, now follow the tag's source order for every attribute (the lowering wrote a component's
+attributes in `HashMap` order, so two runs could differ). A `<cffunction>` / `<cfargument>` attribute whose value held
+`##` or a `#expr#` reaches the metadata as written for a function (`hint="a ## b"` stays `a ## b`) and with `##` read as
+one `#` for a component, interface, property or argument annotation, as the generated script's string literal made it.

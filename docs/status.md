@@ -152,9 +152,9 @@ Believed feature-complete. cgi.remote_addr, cgi.server_name (from Host header), 
 ## Architecture
 
 ```
-CFML Source → Tag Preprocessor (tag_parser.rs) → CFScript
-  → Lexer (lexer.rs) → Tokens
-  → Parser (parser.rs) → AST (ast.rs)
+CFML tags    → Tag front-end (tag_ast.rs) ─────────────────┐
+CFScript     → Lexer (lexer.rs) → Parser (parser.rs) ──────┴→ AST (ast.rs)
+                 (both build declarations through decl.rs)
   → Compiler (compiler.rs) → Bytecode
   → VM (lib.rs) → Execution
 ```
@@ -165,8 +165,8 @@ crates/
 ├── cfml-source/     # Positions, lowering names, source scanners
 ├── cfml-ast/        # The syntax tree
 ├── cfml-script/     # CFScript front end: token, lexer, parser
-├── cfml-tags/       # Tag front end: tag preprocessor
-├── cfml-compiler/   # Facade over the four above
+├── cfml-tags/       # Tag front end: tag templates and tag islands → AST
+├── cfml-compiler/   # Facade over the four above (+ AST-to-value conversion)
 ├── cfml-codegen/    # AST → BytecodeOp
 ├── cfml-vm/         # Stack-based VM
 ├── cfml-stdlib/     # 400+ built-in functions

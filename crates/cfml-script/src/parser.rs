@@ -1,9 +1,10 @@
 //! CFML Parser - Converts tokens to AST
 
 use cfml_ast::ast::*;
+use cfml_ast::decl::*;
 use crate::lexer::{Lexer, TokenWithLoc};
 use crate::token::Token;
-use cfml_source::position::SourceLocation;
+use cfml_source::position::{Position, SourceLocation};
 
 pub struct Parser {
     tokens: Vec<TokenWithLoc>,
@@ -104,35 +105,28 @@ const UNSUPPORTED_TAG_STATEMENTS: &[&str] = &[
 ];
 
 impl Parser {
-    /// Parser over plain script. A tag island (a ``` fence) is NOT expanded
-    /// here, because lowering tags is the tag front end's job: callers that
-    /// accept islands use [`Parser::with_island_expander`].
+    /// Parser over plain script. A tag island (a ``` fence) is not this
+    /// parser's: a script that holds one is read by the tag front end
+    /// (`cfml_tags::tag_ast::parse_script`), which parses the script around the
+    /// island with this parser and builds the island itself.
     pub fn new(source: String) -> Self {
-        Self::from_expanded(source, None)
-    }
-
-    /// Parser over script that may contain tag islands. `expand` lowers every
-    /// island to script (the tag front end's `script_islands_checked`); a
-    /// malformed island becomes an error token so the parse fails with its
-    /// message. Source with no fence never calls `expand`.
-    pub fn with_island_expander(
-        source: String,
-        expand: impl FnOnce(&str) -> Result<String, String>,
-    ) -> Self {
-        if !source.contains(cfml_source::scan::FENCE) {
-            return Self::from_expanded(source, None);
-        }
-        match expand(&source) {
-            Ok(script) => Self::from_expanded(script, None),
-            Err(message) => Self::from_expanded(String::new(), Some(message)),
-        }
-    }
-
-    fn from_expanded(expanded: String, error: Option<String>) -> Self {
-        let mut lexer = Lexer::new(expanded);
+        // Tag islands (```` ```<cfset …>``` ````) are not this parser's: a script
+        // that holds one is read by `tag_ast::parse_script`. Handed one anyway,
+        // fail loudly where it stands; never skip it or read it as script text.
+        let island = cfml_source::scan::find_tag_island(&source).map(|at| {
+            let before = &source[..at];
+            let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u32 + 1;
+            let offset = before.chars().count() as u32;
+            let start = Position { line, column, offset };
+            SourceLocation::new(start, Position { line, column: column + 3, offset: offset + 3 })
+        });
+        let mut lexer = Lexer::new(source);
         let mut tokens = lexer.tokenize();
-        if let Some(message) = error {
-            tokens.insert(0, TokenWithLoc { token: Token::Error(message), location: SourceLocation::default() });
+        if let Some(location) = island {
+            let message = "tag island (```) in script read without the tag front end: \
+                           parse it with cfml_tags::tag_ast::parse_script";
+            tokens.insert(0, TokenWithLoc { token: Token::Error(message.to_string()), location });
         }
         let doc_comments = lexer.doc_comments().iter().cloned().collect();
         let raw_spellings = lexer.take_raw_spellings();
@@ -176,6 +170,16 @@ impl Parser {
     }
 
     pub fn parse(&mut self) -> Result<Program, ParseError> {
+        let mut program = self.parse_unresolved()?;
+        Self::resolve_template_classes(&mut program.statements)?;
+        Ok(program)
+    }
+
+    /// Parse without deciding which top-level components are template classes
+    /// ([`Self::resolve_template_classes`]). That decision needs the whole file's
+    /// top-level statements, so the tag front-end, which reads a template in
+    /// pieces, parses each piece with this and resolves once over the result.
+    pub fn parse_unresolved(&mut self) -> Result<Program, ParseError> {
         // Surface any lexer error token at its own (correct) location before
         // the grammar trips over it and reports a misleading downstream error
         // (e.g. an unterminated '#' interpolation that ran to EOF — GitHub #181).
@@ -194,7 +198,6 @@ impl Parser {
         while !self.is_at_end() {
             statements.push(self.parse_statement()?);
         }
-        Self::resolve_template_classes(&mut statements)?;
 
         Ok(Program {
             statements,
@@ -213,7 +216,7 @@ impl Parser {
     /// its NAME — `component Dog { … }  new Dog()` — as it was before that
     /// change and as BoxLang has it. Two template classes may not share a name
     /// (case-insensitively).
-    fn resolve_template_classes(statements: &mut [CfmlNode]) -> Result<(), ParseError> {
+    pub fn resolve_template_classes(statements: &mut [CfmlNode]) -> Result<(), ParseError> {
         let is_ws_text = |st: &Statement| {
             let Statement::Expression(es) = st else { return false };
             let Expression::FunctionCall(fc) = &es.expr else { return false };
@@ -392,27 +395,20 @@ impl Parser {
             // declared return type must surface in getMetadata().
             let captured_rt = self.capture_dotted_return_type_before_function();
             if self.match_token(&Token::Function) {
-                let mut func = self.parse_function()?;
-                func.access = access;
-                if func.return_type.is_none() {
-                    func.return_type = captured_rt;
-                }
+                let mut spec = self.parse_function()?;
+                spec.declared(access, false, captured_rt);
                 return Ok(CfmlNode::Statement(Statement::FunctionDecl(Box::new(FunctionDecl {
-                    func,
+                    func: spec.build(),
                 }))));
             }
             if self.match_token(&Token::Static) {
                 // Capture optional return type after static (including dotted names)
                 let captured_rt = self.capture_dotted_return_type_before_function();
                 if self.match_token(&Token::Function) {
-                    let mut func = self.parse_function()?;
-                    func.access = access;
-                    func.is_static = true;
-                    if func.return_type.is_none() {
-                        func.return_type = captured_rt;
-                    }
+                    let mut spec = self.parse_function()?;
+                    spec.declared(access, true, captured_rt);
                     return Ok(CfmlNode::Statement(Statement::FunctionDecl(Box::new(FunctionDecl {
-                        func,
+                        func: spec.build(),
                     }))));
                 }
             }
@@ -549,7 +545,7 @@ impl Parser {
 
         if self.match_token(&Token::Function) {
             return Ok(CfmlNode::Statement(Statement::FunctionDecl(Box::new(FunctionDecl {
-                func: self.parse_function()?,
+                func: self.parse_function()?.build(),
             }))));
         }
 
@@ -581,12 +577,12 @@ impl Parser {
                     self.advance();
                 }
                 self.advance(); // consume `function`
-                let mut func = self.parse_function()?;
-                if func.return_type.is_none() && !captured_rt.is_empty() {
-                    func.return_type = Some(captured_rt);
+                let mut spec = self.parse_function()?;
+                if spec.return_type.is_none() && !captured_rt.is_empty() {
+                    spec.return_type = Some(captured_rt);
                 }
                 return Ok(CfmlNode::Statement(Statement::FunctionDecl(Box::new(FunctionDecl {
-                    func,
+                    func: spec.build(),
                 }))));
             }
         }
@@ -2413,6 +2409,16 @@ impl Parser {
             Expression::Identifier(_)
             | Expression::MemberAccess(_)
             | Expression::ArrayAccess(_) => Some(expr),
+            _ => None,
+        }
+    }
+
+    /// The assignment target `expr` names, when it names one.
+    pub fn assign_target_of(expr: &Expression) -> Option<AssignTarget> {
+        match expr {
+            Expression::Identifier(id) => Some(AssignTarget::Variable(id.name.clone())),
+            Expression::ArrayAccess(acc) => Some(AssignTarget::ArrayAccess(acc.array.clone(), acc.index.clone())),
+            Expression::MemberAccess(acc) => Some(AssignTarget::StructAccess(acc.object.clone(), acc.member.clone())),
             _ => None,
         }
     }
@@ -5018,15 +5024,10 @@ impl Parser {
                 if let Some(action_call) = Self::transaction_action_call(&attrs, loc) {
                     body.insert(0, action_call);
                 }
-                let action_expr = Expression::Literal(Literal {
-                    value: LiteralValue::String("begin".to_string()),
-                    location: loc,
-                });
                 // `isolation` and `datasource` used to be dropped here — the
                 // BLOCK form `transaction datasource="other" { … }` silently ran
                 // on the DEFAULT datasource while the tag form honoured the
-                // attribute (docs known-issues §27). Emitted in fixed positions
-                // (action, isolation, datasource) with empty-string placeholders.
+                // attribute (docs known-issues §27).
                 let attr_or_empty = |name: &str| {
                     attrs
                         .iter()
@@ -5037,85 +5038,8 @@ impl Parser {
                             location: loc,
                         }))
                 };
-                let start = Statement::Expression(ExpressionStatement {
-                    expr: Expression::FunctionCall(Box::new(FunctionCall {
-                        name: Box::new(Expression::Identifier(Identifier {
-                            name: "__cftransaction_start".to_string(), location: loc,
-                        })),
-                        arguments: vec![
-                            action_expr,
-                            attr_or_empty("isolation"),
-                            attr_or_empty("datasource"),
-                            // Marks the BLOCK form, whose start is paired with
-                            // the `__cftransaction_end()` in the finally below.
-                            Expression::Literal(Literal {
-                                value: LiteralValue::String("block".to_string()),
-                                location: loc,
-                            }),
-                        ],
-                        location: loc,
-                    })),
-                    location: loc,
-                });
-                // Ends the block however control leaves it. Without this a
-                // `return`/`break` out of the body ran neither the commit nor
-                // the rollback: the work was never committed and the raised
-                // depth plus the still-open connection poisoned every later
-                // transaction in the request (GH #308).
-                let end = Statement::Expression(ExpressionStatement {
-                    expr: Expression::FunctionCall(Box::new(FunctionCall {
-                        name: Box::new(Expression::Identifier(Identifier {
-                            name: "__cftransaction_end".to_string(), location: loc,
-                        })),
-                        arguments: vec![],
-                        location: loc,
-                    })),
-                    location: loc,
-                });
-                let commit = Statement::Expression(ExpressionStatement {
-                    expr: Expression::FunctionCall(Box::new(FunctionCall {
-                        name: Box::new(Expression::Identifier(Identifier {
-                            name: "__cftransaction_commit".to_string(), location: loc,
-                        })),
-                        arguments: vec![],
-                        location: loc,
-                    })),
-                    location: loc,
-                });
-                let rollback = Statement::Expression(ExpressionStatement {
-                    expr: Expression::FunctionCall(Box::new(FunctionCall {
-                        name: Box::new(Expression::Identifier(Identifier {
-                            name: "__cftransaction_rollback".to_string(), location: loc,
-                        })),
-                        arguments: vec![],
-                        location: loc,
-                    })),
-                    location: loc,
-                });
-                let rethrow = Statement::Throw(Throw {
-                    message: Some(Expression::Identifier(Identifier {
-                        name: "__txn_e".to_string(), location: loc,
-                    })),
-                    type_: None,
-                    location: loc,
-                });
-                let mut try_body = body;
-                try_body.push(commit);
-                let try_stmt = Statement::Try(Try {
-                    body: try_body,
-                    catches: vec![Catch {
-                        var_type: Some("any".to_string()),
-                        var_name: "__txn_e".to_string(),
-                        body: vec![rollback, rethrow],
-                        location: SourceLocation::SYNTHETIC,
-                    }],
-                    finally_body: Some(vec![end]),
-                    finally_location: Some(SourceLocation::SYNTHETIC),
-                    generated: false,
-                    location: loc,
-                });
                 CfmlNode::Statement(Statement::Output(Output {
-                    body: vec![start, try_stmt],
+                    body: cfml_ast::tag_build::transaction_block(attr_or_empty("isolation"), attr_or_empty("datasource"), body, loc),
                     location: loc,
                 }))
             }
@@ -5535,7 +5459,7 @@ impl Parser {
         })
     }
 
-    fn parse_function(&mut self) -> Result<Function, ParseError> {
+    fn parse_function(&mut self) -> Result<FunctionSpec, ParseError> {
         let loc = self.current_location();
         // Optional return type before function name
         let mut return_type = None;
@@ -5566,7 +5490,7 @@ impl Parser {
         }
 
         self.consume(&Token::LParen)?;
-        let params = self.parse_param_list()?;
+        let params = self.parse_param_specs()?;
         self.consume(&Token::RParen)?;
 
         // Parse function metadata attributes (e.g., httpmethod="GET" restpath="/users",
@@ -5620,13 +5544,12 @@ impl Parser {
             Vec::new()
         };
 
-        Ok(Function {
+        Ok(FunctionSpec {
             name,
             params,
             return_type,
             access: AccessModifier::Public,
             is_static: false,
-            is_abstract: false,
             body,
             location: loc,
             metadata,
@@ -5709,20 +5632,7 @@ impl Parser {
             return;
         };
         let (decl, params) = Self::parse_doc_comment(text);
-        for (k, v) in decl {
-            if !func.metadata.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
-                func.metadata.push((k, v));
-            }
-        }
-        for p in func.params.iter_mut() {
-            if let Some(annos) = params.get(&p.name.to_lowercase()) {
-                for (k, v) in annos {
-                    if !p.annotations.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
-                        p.annotations.push((k.clone(), v.clone()));
-                    }
-                }
-            }
-        }
+        merge_doc(func, decl, params);
     }
 
     /// Fold a preceding javadoc comment's declaration-level annotations into a
@@ -5732,11 +5642,7 @@ impl Parser {
             return;
         };
         let (decl, _params) = Self::parse_doc_comment(text);
-        for (k, v) in decl {
-            if !metadata.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
-                metadata.push((k, v));
-            }
-        }
+        merge_doc_metadata(metadata, decl);
     }
 
     fn parse_component(&mut self) -> Result<Component, ParseError> {
@@ -5752,17 +5658,16 @@ impl Parser {
         // before `{` or another ident is a bare-bool attribute (e.g.
         // `component singleton {`, `component singleton serializable {`),
         // which we let the metadata loop below pick up.
-        let mut name = if matches!(self.peek(0), Token::Identifier(_))
+        let mut spec = ComponentSpec::new(loc);
+        if matches!(self.peek(0), Token::Identifier(_))
             && matches!(self.peek(1), Token::Extends | Token::Implements)
             && !matches!(self.peek(0), Token::Extends | Token::Implements)
         {
-            self.extract_identifier().unwrap_or_else(|_| "Anonymous".to_string())
-        } else {
-            "Anonymous".to_string()
-        };
+            spec.name = self.extract_identifier().unwrap_or_else(|_| "Anonymous".to_string());
+        }
 
         // Check for name="..." attribute before other metadata
-        if name == "Anonymous" && matches!(self.peek(0), Token::Identifier(_))
+        if spec.name == "Anonymous" && matches!(self.peek(0), Token::Identifier(_))
             && self.peek(0).to_string() == "name"
             && matches!(self.peek(1), Token::Equal)
         {
@@ -5770,12 +5675,9 @@ impl Parser {
             self.consume(&Token::Equal)?;
             if let Token::String(val) = self.peek(0).clone() {
                 self.advance();
-                name = val.clone();
+                spec.name = val.clone();
             }
         }
-
-        let mut extends = None;
-        let mut implements = Vec::new();
 
         if self.match_token(&Token::Extends) {
             // Handle `extends Animal`, `extends="Animal"`, and the unquoted
@@ -5784,12 +5686,12 @@ impl Parser {
             if self.match_token(&Token::Equal) {
                 if let Token::String(val) = self.peek(0).clone() {
                     self.advance();
-                    extends = Some(val);
+                    spec.extends = Some(val);
                 } else {
-                    extends = self.extract_dotted_identifier().ok();
+                    spec.extends = self.extract_dotted_identifier().ok();
                 }
             } else {
-                extends = self.extract_dotted_identifier().ok();
+                spec.extends = self.extract_dotted_identifier().ok();
             }
         }
 
@@ -5799,17 +5701,12 @@ impl Parser {
                 if let Token::String(val) = self.peek(0).clone() {
                     self.advance();
                     // May be comma-separated: "IFoo,IBar"
-                    for iface in val.split(',') {
-                        let trimmed = iface.trim().to_string();
-                        if !trimmed.is_empty() {
-                            implements.push(trimmed);
-                        }
-                    }
+                    spec.implements.extend(split_list(&val));
                 } else {
                     // Unquoted dotted form: `implements=foo.IBar`
                     loop {
                         if let Ok(iface) = self.extract_dotted_identifier() {
-                            implements.push(iface);
+                            spec.implements.push(iface);
                         } else {
                             break;
                         }
@@ -5821,7 +5718,7 @@ impl Parser {
             } else {
                 loop {
                     if let Ok(iface) = self.extract_dotted_identifier() {
-                        implements.push(iface);
+                        spec.implements.push(iface);
                     }
                     if !self.match_token(&Token::Comma) {
                         break;
@@ -5834,7 +5731,6 @@ impl Parser {
         // Accepts both identifiers and keyword tokens as attribute keys, plus
         // namespaced colon-separated keys like `taffy:uri` (lex'd as three
         // tokens: ident, `:`, ident).
-        let mut metadata = Vec::new();
         loop {
             // Determine whether the upcoming tokens form a metadata attribute.
             // Patterns we recognise as a key:
@@ -5875,7 +5771,7 @@ impl Parser {
                 let key = match self.peek(0).clone() {
                     Token::Identifier(s) => {
                         self.advance();
-                        if at_header_start && name == "Anonymous" {
+                        if at_header_start && spec.name == "Anonymous" {
                             leading_bare_name = Some(s.clone());
                         }
                         s
@@ -5889,7 +5785,7 @@ impl Parser {
                         }
                     }
                 };
-                metadata.push((key, "true".to_string()));
+                spec.metadata.push((key, "true".to_string()));
                 continue;
             }
             let mut key = match self.peek(0).clone() {
@@ -5926,8 +5822,7 @@ impl Parser {
                 } else {
                     break;
                 };
-                key.push('_');
-                key.push_str(&suffix);
+                key = namespaced_key(&key, &suffix);
             }
             self.consume(&Token::Equal)?;
             // The value may be quoted OR unquoted (e.g. `output=false`).
@@ -5935,34 +5830,10 @@ impl Parser {
                 Some(v) => v,
                 None => break,
             };
-            if key.eq_ignore_ascii_case("extends") {
-                // Only fill from the attribute form if a leading `extends` (handled
-                // above) didn't already set it.
-                if extends.is_none() {
-                    extends = Some(val);
-                }
-            } else if key.eq_ignore_ascii_case("implements") {
-                for iface in val.split(',') {
-                    let trimmed = iface.trim().to_string();
-                    if !trimmed.is_empty() {
-                        implements.push(trimmed);
-                    }
-                }
-            } else {
-                // If this is the name attribute and we have an Anonymous component, use it as the name
-                if key.eq_ignore_ascii_case("name") && name == "Anonymous" {
-                    name = val.clone();
-                }
-                metadata.push((key, val));
-            }
+            spec.attribute(key, val);
         }
 
         self.consume(&Token::LBrace)?;
-
-        let mut properties = Vec::new();
-        let mut functions = Vec::new();
-        let mut body = Vec::new();
-        let mut static_body = Vec::new();
 
         while !self.check(&Token::RBrace) && !self.is_at_end() {
             // Index of the first token of this member — a preceding javadoc
@@ -6012,7 +5883,7 @@ impl Parser {
                 while !self.check(&Token::RBrace) && !self.is_at_end() {
                     let node = self.parse_statement()?;
                     if let CfmlNode::Statement(s) = node {
-                        static_body.push(s);
+                        spec.static_body.push(s);
                     }
                 }
                 self.consume(&Token::RBrace)?;
@@ -6027,35 +5898,25 @@ impl Parser {
             let captured_rt = self.capture_dotted_return_type_before_function();
 
             if self.match_token(&Token::Property) {
-                properties.push(self.parse_property()?);
+                spec.properties.push(self.parse_property()?);
             } else if self.match_token(&Token::Function) {
-                let mut func = self.parse_function()?;
-                func.access = access;
-                func.is_static = is_static;
+                let mut func_spec = self.parse_function()?;
+                func_spec.declared(access, is_static, captured_rt);
                 if let Some(m) = fn_modifier {
-                    // Surfaces as the function's `modifier` metadata (Lucee) and
-                    // is what the class-link abstract/final checks read.
-                    func.metadata.retain(|(k, _)| !k.eq_ignore_ascii_case("modifier"));
-                    func.metadata.push(("modifier".to_string(), m.to_string()));
-                    func.is_abstract = m == "abstract";
-                } else if func
-                    .metadata
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case("modifier") && v.trim().eq_ignore_ascii_case("abstract"))
-                {
-                    func.is_abstract = true;
+                    // Surfaces as the function's `modifier` metadata (Lucee) and is what the
+                    // class-link abstract/final checks read; `build()` derives `is_abstract` from it.
+                    func_spec.metadata.retain(|(k, _)| !k.eq_ignore_ascii_case("modifier"));
+                    func_spec.metadata.push(("modifier".to_string(), m.to_string()));
                 }
-                if func.return_type.is_none() {
-                    func.return_type = captured_rt;
-                }
+                let mut func = func_spec.build();
                 self.apply_doc_to_function(member_start, &mut func);
-                functions.push(func);
+                spec.functions.push(func);
             } else if self.match_token(&Token::Var) {
-                body.push(self.parse_var()?);
+                spec.body.push(self.parse_var()?);
             } else {
                 let node = self.parse_statement()?;
                 if let CfmlNode::Statement(s) = node {
-                    body.push(s);
+                    spec.body.push(s);
                 }
             }
         }
@@ -6066,8 +5927,8 @@ impl Parser {
         // code. Like a template class it is always named by the word after its
         // keyword (`class Inner {`), and two may not share a name.
         let mut inner_classes: Vec<Component> = Vec::new();
-        let mut rest = Vec::with_capacity(body.len());
-        for st in body {
+        let mut rest = Vec::with_capacity(spec.body.len());
+        for st in std::mem::take(&mut spec.body) {
             match st {
                 Statement::ComponentDecl(cd) => {
                     let mut inner = cd.component;
@@ -6087,7 +5948,7 @@ impl Parser {
                         });
                     }
                     if inner_classes.iter().any(|c| c.name.eq_ignore_ascii_case(&inner.name))
-                        || inner.name.eq_ignore_ascii_case(&name)
+                        || inner.name.eq_ignore_ascii_case(&spec.name)
                     {
                         return Err(ParseError {
                             message: format!("Duplicate class name [{}]: a class of that name is already declared here", inner.name),
@@ -6100,59 +5961,36 @@ impl Parser {
                 other => rest.push(other),
             }
         }
-        let body = rest;
+        spec.body = rest;
+        spec.inner_classes = inner_classes;
+        spec.leading_bare_name = leading_bare_name;
 
-        // Check for accessors="true" attribute
-        let accessors = metadata.iter()
-            .any(|(key, value)| key.to_lowercase() == "accessors" && value.to_lowercase() == "true");
-
-        Ok(Component {
-            name,
-            extends,
-            implements,
-            properties,
-            functions,
-            body,
-            static_body,
-            location: loc,
-            metadata,
-            accessors,
-            leading_bare_name,
-            is_template_class: false,
-            inner_classes,
-        })
+        Ok(spec.build())
     }
 
     fn parse_interface(&mut self) -> Result<Interface, ParseError> {
         let loc = self.current_location();
         // Optional name (same logic as component — skip if followed by '=')
-        let name = if matches!(self.peek(0), Token::Identifier(_))
+        let mut spec = InterfaceSpec::new(loc);
+        if matches!(self.peek(0), Token::Identifier(_))
             && !matches!(self.peek(1), Token::Equal)
             && !matches!(self.peek(0), Token::Extends)
         {
-            self.extract_identifier().unwrap_or_else(|_| "Anonymous".to_string())
-        } else {
-            "Anonymous".to_string()
-        };
+            spec.name = self.extract_identifier().unwrap_or_else(|_| "Anonymous".to_string());
+        }
 
         // interfaces can extend multiple other interfaces, in either the
         // bareword form (`interface extends Base, Other`) or the attribute form
         // (`interface extends="Base"` / `extends="A,B"`), matching Lucee/ACF.
-        let mut extends = Vec::new();
         if self.match_token(&Token::Extends) {
             if self.match_token(&Token::Equal) {
                 if let Some(val) = self.parse_decl_attr_value() {
-                    for parent in val.split(',') {
-                        let trimmed = parent.trim().to_string();
-                        if !trimmed.is_empty() {
-                            extends.push(trimmed);
-                        }
-                    }
+                    spec.extends.extend(split_list(&val));
                 }
             } else {
                 loop {
                     if let Ok(parent) = self.extract_dotted_identifier() {
-                        extends.push(parent);
+                        spec.extends.push(parent);
                     }
                     if !self.match_token(&Token::Comma) {
                         break;
@@ -6164,7 +6002,6 @@ impl Parser {
         // Parse metadata attributes (same order-independent rules as component:
         // values may be quoted or unquoted, and `extends` may appear here too —
         // e.g. `interface displayname="x" extends="Base" {`).
-        let mut metadata = Vec::new();
         loop {
             let head_is_keyish = matches!(self.peek(0), Token::Identifier(_) | Token::Extends)
                 || self.token_as_string(&self.peek(0).clone()).is_some();
@@ -6194,21 +6031,11 @@ impl Parser {
                 Some(v) => v,
                 None => break,
             };
-            if key.eq_ignore_ascii_case("extends") {
-                for parent in val.split(',') {
-                    let trimmed = parent.trim().to_string();
-                    if !trimmed.is_empty() {
-                        extends.push(trimmed);
-                    }
-                }
-            } else {
-                metadata.push((key, val));
-            }
+            spec.attribute(key, val);
         }
 
         self.consume(&Token::LBrace)?;
 
-        let mut functions = Vec::new();
 
         while !self.check(&Token::RBrace) && !self.is_at_end() {
             // Consume optional semicolons between signatures
@@ -6231,12 +6058,9 @@ impl Parser {
             let captured_rt = self.capture_dotted_return_type_before_function();
 
             if self.match_token(&Token::Function) {
-                let mut func = self.parse_function()?;
-                func.access = access;
-                if func.return_type.is_none() {
-                    func.return_type = captured_rt;
-                }
-                functions.push(func);
+                let mut func_spec = self.parse_function()?;
+                func_spec.declared(access, false, captured_rt);
+                spec.functions.push(func_spec.build());
             } else {
                 // Skip unexpected tokens
                 self.advance();
@@ -6245,13 +6069,7 @@ impl Parser {
 
         self.consume(&Token::RBrace)?;
 
-        Ok(Interface {
-            name,
-            extends,
-            functions,
-            metadata,
-            location: loc,
-        })
+        Ok(spec.build())
     }
 
     fn parse_property(&mut self) -> Result<Property, ParseError> {
@@ -6309,23 +6127,12 @@ impl Parser {
 
         self.match_token(&Token::Semicolon);
 
-        Ok(Property {
-            name,
-            prop_type,
-            default,
-            required,
-            attributes: Vec::new(),
-            location: loc,
-        })
+        Ok(PropertySpec { name, prop_type, default, required, attributes: Vec::new(), location: loc }.build())
     }
 
     /// Parse key-value property syntax: property name="x" type="string" inject="Service" default="val";
     fn parse_property_kv(&mut self, loc: SourceLocation) -> Result<Property, ParseError> {
-        let mut name = String::new();
-        let mut prop_type = None;
-        let mut default = None;
-        let mut required = false;
-        let mut attributes = Vec::new();
+        let mut spec = PropertySpec::new(loc);
 
         loop {
             let next_is_eq = matches!(self.peek(1), Token::Equal);
@@ -6351,7 +6158,7 @@ impl Parser {
                 // For "default", parse as an expression (number, string, boolean, …).
                 if key.eq_ignore_ascii_case("default") {
                     let expr = self.parse_expression()?;
-                    default = Some(expr);
+                    spec.default = Some(expr);
                 } else {
                     // name, type, inject="X", delegateSuffix="disk", … — string value.
                     // Lucee also accepts UNQUOTED scalar values on property attributes
@@ -6386,46 +6193,27 @@ impl Parser {
                         _ => break,
                     };
 
-                    match key.to_lowercase().as_str() {
-                        "name" => name = val,
-                        "type" => prop_type = Some(val),
-                        // `required` with an explicit value (`required="false"`)
-                        // is metadata that must be PRESERVED verbatim in
-                        // getMetadata().properties — Lucee keeps `required:
-                        // "false"`. Storing it as a normal attribute (rather than
-                        // collapsing to the bool field, which codegen only emits
-                        // when true) keeps the literal and its declared position.
-                        // The bool field stays false here, so codegen won't also
-                        // emit a duplicate `required` key.
-                        "required" => attributes.push(("required".to_string(), val)),
-                        _ => attributes.push((key.to_lowercase(), val)),
-                    }
+                    spec.attribute(&key, val);
                 }
             } else {
                 // Bare annotation with no value (e.g. `inject delegate delegatePrefix`).
                 // Lucee records these with an empty-string value; parsing MUST continue
                 // past them so following annotations aren't dropped.
                 self.advance(); // consume key
-                match key.to_lowercase().as_str() {
-                    "required" => required = true,
-                    _ => attributes.push((key.to_lowercase(), String::new())),
-                }
+                spec.flag(&key);
             }
         }
 
         self.match_token(&Token::Semicolon);
 
-        Ok(Property {
-            name,
-            prop_type,
-            default,
-            required,
-            attributes,
-            location: loc,
-        })
+        Ok(spec.build())
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
+        Ok(self.parse_param_specs()?.into_iter().map(ParamSpec::build).collect())
+    }
+
+    fn parse_param_specs(&mut self) -> Result<Vec<ParamSpec>, ParseError> {
         let mut params = Vec::new();
 
         if self.check(&Token::RParen) {
@@ -6531,13 +6319,7 @@ impl Parser {
                 }
             }
 
-            params.push(Param {
-                name,
-                param_type,
-                default,
-                required,
-                annotations,
-            });
+            params.push(ParamSpec { name, param_type, required, default, annotations });
 
             if !self.match_token(&Token::Comma) {
                 // Lucee/ACF/BoxLang treat a newline between parameters as a soft

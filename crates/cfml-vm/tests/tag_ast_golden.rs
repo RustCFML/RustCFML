@@ -69,13 +69,11 @@ fn compile(source: &str, path: &str) -> Result<BytecodeProgram, String> {
     let template_ext = lower.ends_with(".cfm");
     let ast = if tag_parser::has_cfml_tags(source) || template_ext {
         tag_ast::parse_template(source, path).map_err(|f| f.0)?
+    } else if source.contains(tag_parser::FENCE) {
+        // A script with tag islands: the front end reads the islands.
+        tag_ast::parse_script(source, path).map_err(|f| f.0)?
     } else {
-        let script = if source.contains(tag_parser::FENCE) {
-            tag_parser::script_islands_marked_at(source, path)?
-        } else {
-            source.to_string()
-        };
-        Parser::new(script)
+        Parser::new(source.to_string())
             .parse()
             .map_err(|e| format!("Parse error [line {}, col {}]: {}", e.line, e.column, e.message))?
     };
@@ -175,7 +173,7 @@ type Row = (String, String, String, bool);
 fn current(detect_jitter: bool) -> (Vec<Row>, usize) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
-    for dir in ["tests", "examples", "bench"] {
+    for dir in ["tests", "examples", "bench", "crates/cfml-vm/tests/fixtures/tag_loops"] {
         collect(&repo.join(dir), &mut files);
     }
     files.sort();

@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-CFML (ColdFusion Markup Language) interpreter written in Rust. Compiles CFML source through a pipeline: **Tag Preprocessor -> Lexer -> Parser -> AST -> Bytecode Compiler -> Stack-based VM**. Inspired by RustPython.
+CFML (ColdFusion Markup Language) interpreter written in Rust. Compiles CFML source through a pipeline: **Tag front end (tags -> AST) / Lexer -> Parser (script -> AST) -> Bytecode Compiler -> Stack-based VM**. Inspired by RustPython.
 
 ## Build & Test
 
@@ -136,10 +136,13 @@ crates/
   cfml-source/      # Positions, lowering names, source scanners (no deps; compiles first)
   cfml-ast/         # The syntax tree (ast.rs); depends only on cfml-source
   cfml-script/      # CFScript front end: token, lexer, parser; depends on source, ast
-  cfml-tags/        # Tag front end: tag_parser (tag -> script text); depends on source
+  cfml-tags/        # Tag front end: tag_ast (tags -> AST), tag_parser (shared helpers); depends on
+                    # source, ast and script (it parses every script island)
   cfml-compiler/    # Facade: re-exports the above at their old paths, so cfml-codegen,
                     # cfml-vm, cli, wasm and cfml-worker import `cfml_compiler::{ast,lexer,
-                    # parser,tag_parser,token}` unchanged. Also `param_metadata_default`.
+                    # parser,tag_ast,tag_parser,token}` unchanged. Also `param_metadata_default`,
+                    # `ast_value` (astFromString/astFromPath) and the process-wide coverage
+                    # setting passed down to the tag front end.
   cfml-codegen/     # AST -> BytecodeOp compiler (~1,850 lines)
   cfml-vm/          # Stack-based bytecode VM (~6,900 lines) - THE BIG FILE
   cfml-stdlib/      # 400+ built-in functions (~9,800 lines) - THE OTHER BIG FILE
@@ -149,11 +152,11 @@ crates/
 
 ### Compilation Pipeline
 
-1. **Tag Preprocessor** (`crates/cfml-tags/src/tag_parser.rs`): Converts `<cfset x=1>` style tags to CFScript (`x=1;`). All CFML tags become function calls or script constructs. Body tags use `find_closing_tag` to extract content.
+1. **Tag front-end** (`tag_ast.rs`, `tag_ast/native.rs`): Builds the AST of a tag template straight from its tags (positions are the template's). Declarations (`<cffunction>`/`<cfargument>`/`<cfcomponent>`/`<cfproperty>`/`<cfinterface>`) are read into the plain-data specs of `decl.rs` and built by the same builders the script parser uses (`FunctionSpec`, `ParamSpec`, `ComponentSpec`, `PropertySpec`, `InterfaceSpec`): a rule about what a declaration *means* lives there once. The iterating shells (`<cfloop>` in all its forms, `<cfoutput query=...>`) are built by `tag_ast/loops.rs` with the constructors of `tag_build.rs`. No tag is lowered to CFScript text; `tag_parser.rs` keeps only the helpers the front-end uses (attribute reading, extents, source marks, argument builders).
 
 2. **Lexer** (`crates/cfml-script/src/lexer.rs`): Tokenizes CFScript source. Tokens defined in `token.rs`.
 
-3. **Parser** (`crates/cfml-script/src/parser.rs`): Recursive descent parser producing AST nodes defined in `crates/cfml-ast/src/ast.rs`. It does not lower tag islands (a ``` fence inside script) itself: `cfml_compiler::parser::Parser::new` passes them to `tag_parser::script_islands_checked` through `Parser::with_island_expander`, which is how the script crate stays independent of the tag crate.
+3. **Parser** (`crates/cfml-script/src/parser.rs`): Recursive descent parser producing AST nodes defined in `crates/cfml-ast/src/ast.rs`. It does not read tag islands (a ``` fence inside script): `cfml_tags::tag_ast::parse_script` parses the script around each island with it and builds the island itself, so the script crate does not depend on the tag crate.
 
 4. **Codegen** (`compiler.rs`): Walks AST and emits `BytecodeOp` instructions defined in `bytecode.rs`.
 
@@ -202,8 +205,8 @@ Examples of VM-intercepted: `writeOutput`, `writeDump`, `sleep`, `include`, all 
 
 ### Adding a New CFML Tag
 
-1. Add the tag name match arm in `crates/cfml-tags/src/tag_parser.rs` → `tags_to_script_impl()`
-2. Convert to CFScript equivalent (function call, block, or statement)
+1. Build the tag in `tag_ast/native.rs` (a simple tag) or `tag_ast.rs` (a body tag), constructing the AST nodes directly (`tag_build.rs` has the shared constructors); `tag_parser.rs` has no arm for a new tag, and its lowering is not a place to add one
+2. Build the statements (function call, block, or statement) from the attributes
 3. Body tags: use `find_closing_tag(chars, tag_end, len, "tagname")` to find `</cftagname>`
 4. For tags needing VM support: register stub functions + add VM intercepts (see cfthread, cfsavecontent patterns)
 
@@ -277,7 +280,7 @@ Explicit scope prefix (`variables.x`, `request.x`) bypasses the search chain.
 
 - `lib.rs` and `builtins.rs` are very large files (~7k and ~10k lines). Use grep to find specific handlers rather than reading the whole file.
 - The VM intercept pattern means some "builtin" functions are actually handled in `lib.rs`, not `builtins.rs`. Always check both.
-- Tag preprocessing happens before parsing — the parser only sees CFScript. Debug tag issues by checking the tag_parser output first.
+- A tag template never becomes CFScript text as a whole: debug it with `cargo run --example dump_bytecode -p cfml-vm -- file.cfm`.
 - `crates/cfml-vm/tests/tag_ast_golden.rs` pins the bytecode every template in `tests/`, `examples/` and `bench/` compiles to (hash per file in `tests/fixtures/tag_ast_golden.txt`). A red row is a regression or an intended change of the generated code: `GOLDEN_DUMP=<path substring>` prints the instructions of the matching templates (diff before/after), `BLESS_ONLY=<path substring>` re-records those rows only, `BLESS=1` re-records everything. The commit that moves a row says why.
 - Query column access via dot notation (`q.name`) returns an Array of column values. Bracket notation (`q["name"]`) is different.
 - The `request` scope persists across includes within a single execution — tests use it for state (harness counters).

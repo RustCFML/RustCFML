@@ -7,7 +7,7 @@
 //!   * statement nesting  — `if(true){...}` / `function f(){...}` and the
 //!     `<cfif>`/`<cfloop>` tags that lower to them, which recurse through
 //!     `parse_statement` without re-entering `parse_expression`;
-//!   * tag nesting        — nested body tags recurse in `tags_to_script`,
+//!   * tag nesting        — nested body tags recurse in the tag front-end,
 //!     overflowing *before* the parser runs, so no parser guard can help;
 //!   * unary chains       — `!!!!x` / `----x` self-recurse inside
 //!     `parse_not` / `parse_unary`.
@@ -16,13 +16,12 @@
 //!
 //! Every case runs on an explicit 8 MiB stack — the size of the real main
 //! thread. That matters: a *debug* build's parser frames are ~20x larger than a
-//! release build's (a `tags_to_script_inner` frame is ~63 KB in debug vs ~1 KB
-//! in release), so on libtest's smaller default thread stack even legitimate
+//! release build's (a tag front-end frame is far larger in debug than in
+//! release), so on libtest's smaller default thread stack even legitimate
 //! 30-deep nesting overflows. The depth limits are calibrated for the shipped
 //! release binary, where the margin is ~12x.
 
-use cfml_compiler::parser::Parser;
-use cfml_compiler::tag_parser;
+use cfml_compiler::tag_ast::program_from_source;
 
 /// Compile `source` on a thread with the same 8 MiB stack as the real main
 /// thread. Returns false if the thread died (i.e. the stack overflowed).
@@ -30,9 +29,7 @@ fn compiles_without_aborting(source: String) -> bool {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let script = tag_parser::tags_to_script(&source);
-            let mut parser = Parser::new(script);
-            let _ = parser.parse();
+            let _ = program_from_source(&source, "t.cfm");
         })
         .expect("spawn compile thread")
         .join()
@@ -107,7 +104,7 @@ fn an_over_deep_tag_nest_is_a_compile_error_not_silent_truncation() {
                 "<cfoutput>".repeat(500),
                 "</cfoutput>".repeat(500)
             );
-            tag_parser::tags_to_script_checked(&src).is_err()
+            program_from_source(&src, "t.cfm").is_err()
         })
         .expect("spawn preprocess thread")
         .join()
@@ -121,8 +118,7 @@ fn parses_ok(source: String) -> bool {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let mut parser = Parser::new(tag_parser::tags_to_script(&source));
-            parser.parse().is_ok()
+            program_from_source(&source, "t.cfm").is_ok()
         })
         .expect("spawn parse thread")
         .join()
@@ -146,7 +142,7 @@ fn realistic_nesting_still_compiles() {
         "</cfoutput>".repeat(20)
     );
     assert!(
-        tag_parser::tags_to_script_checked(&tags).is_ok(),
+        program_from_source(&tags, "t.cfm").is_ok(),
         "20-deep tag nesting must still preprocess"
     );
 

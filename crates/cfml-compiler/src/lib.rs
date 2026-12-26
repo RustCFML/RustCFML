@@ -6,10 +6,9 @@
 
 // The syntax tree lives in `cfml-ast`, the script front end in `cfml-script`;
 // re-exported at their old paths.
-pub use cfml_ast::ast;
-pub use cfml_script::{lexer, token};
+pub use cfml_ast::{ast, decl, tag_build};
+pub use cfml_script::{lexer, parser, token};
 pub mod param_meta;
-pub mod parser;
 pub use cfml_tags::{tag_ast, tag_parser};
 
 pub use param_meta::param_metadata_default;

@@ -1911,6 +1911,9 @@ fn compile_and_run(
         let ast = if is_template {
             cfml_compiler::tag_ast::program_from_source(source, source_file.as_deref().unwrap_or("inline.cfm"))
                 .map_err(|message| CfmlRunError { output: String::new(), message })?
+        } else if source.contains(cfml_compiler::tag_parser::FENCE) {
+            cfml_compiler::tag_ast::program_from_source(source, source_file.as_deref().unwrap_or("inline.cfm"))
+                .map_err(|message| CfmlRunError { output: String::new(), message })?
         } else {
             let mut parser = CfmlParser::new(source.to_string());
             match parser.parse() {

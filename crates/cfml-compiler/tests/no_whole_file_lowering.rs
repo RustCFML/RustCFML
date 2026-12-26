@@ -1,8 +1,7 @@
-//! The whole-file tag-to-script conversion is retired: a tag template is built
-//! into the tree by `tag_ast`. `tag_parser`'s `tags_to_script*` functions remain
-//! only as the oracle the differential tests compare the front-end against and as
-//! the leaf lowering `tag_ast` delegates single tags to. No product code may call
-//! them.
+//! The whole-file tag-to-script conversion is gone: a tag template is built into
+//! the tree by `tag_ast`, and what remains of the tag lowering is the scaffolding
+//! of a few shell tags. Nothing may bring the entry points (`tags_to_script*`) or
+//! the `text-lowering` feature back.
 
 use std::path::Path;
 
@@ -19,8 +18,10 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+const RETIRED: &str = "tags_to_script";
+
 #[test]
-fn product_code_does_not_use_the_whole_file_conversion() {
+fn the_whole_file_conversion_does_not_exist() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     for c in std::fs::read_dir(&crates).unwrap().flatten() {
@@ -32,18 +33,25 @@ fn product_code_does_not_use_the_whole_file_conversion() {
     assert!(files.len() > 50, "found {} sources", files.len());
     let mut offenders = Vec::new();
     for f in files {
-        let name = f.file_name().unwrap().to_string_lossy().to_string();
-        let in_compiler = f.to_string_lossy().contains("cfml-compiler/src/");
-        if in_compiler && matches!(name.as_str(), "tag_parser.rs" | "tag_ast.rs") {
-            continue;
-        }
         let text = std::fs::read_to_string(&f).unwrap();
         for (n, line) in text.lines().enumerate() {
-            let t = line.trim_start();
-            if !t.starts_with("//") && line.contains("tags_to_script") {
+            if !line.trim_start().starts_with("//") && line.contains(RETIRED) {
                 offenders.push(format!("{}:{}", f.display(), n + 1));
             }
         }
     }
-    assert!(offenders.is_empty(), "whole-file conversion used by: {offenders:?}");
+    assert!(offenders.is_empty(), "the retired whole-file conversion is used by: {offenders:?}");
+}
+
+#[test]
+fn no_crate_declares_or_enables_text_lowering() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut offenders = Vec::new();
+    for c in std::fs::read_dir(&crates).unwrap().flatten() {
+        let Ok(toml) = std::fs::read_to_string(c.path().join("Cargo.toml")) else { continue };
+        if toml.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("text-lowering")) {
+            offenders.push(c.path().display().to_string());
+        }
+    }
+    assert!(offenders.is_empty(), "text-lowering named by: {offenders:?}");
 }

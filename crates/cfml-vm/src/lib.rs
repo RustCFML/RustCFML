@@ -1613,20 +1613,20 @@ fn load_or_compile(
         cfml_compiler::tag_ast::parse_template(&source_code, path)
             .map_err(|f| CfmlError::runtime(f.compile_message(path)))?
     } else {
-        let source_code = if source_code.contains(cfml_compiler::tag_parser::FENCE) {
-            cfml_compiler::tag_parser::script_islands_marked_at(&source_code, path)
-                .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?
+        if source_code.contains(cfml_compiler::tag_parser::FENCE) {
+            // A script with tag islands: the front-end reads the islands.
+            cfml_compiler::tag_ast::parse_script(&source_code, path)
+                .map_err(|f| CfmlError::runtime(f.compile_message(path)))?
         } else {
-            source_code
-        };
-        cfml_compiler::parser::Parser::new(source_code)
-            .parse()
-            .map_err(|e| {
-                CfmlError::runtime(format!(
-                    "Parse error in '{}' [line {}, col {}]: {}",
-                    path, e.line, e.column, e.message
-                ))
-            })?
+            cfml_compiler::parser::Parser::new(source_code)
+                .parse()
+                .map_err(|e| {
+                    CfmlError::runtime(format!(
+                        "Parse error in '{}' [line {}, col {}]: {}",
+                        path, e.line, e.column, e.message
+                    ))
+                })?
+        }
     };
 
     // Compile. Stamp the source path onto every function so app-scope-reachable

@@ -685,6 +685,10 @@ if ( !isRustCFML() ) {
 <cf_runtest file="tags/test_include_udf_no_caller_locals.cfm" />
 <cf_runtest file="tags/test_tags_basic.cfm" />
 <cf_runtest file="tags/test_tags_control.cfm" />
+<!--- Grouped query loops (cfloop group / cfoutput group): levels, window, mixed nesting; every expectation is Lucee 7.1.2's. --->
+<cf_runtest file="tags/test_loop_group.cfm" />
+<!--- A grouped <cfoutput> and <cfloop> nested in each other, and a <cfloop> with no loop form: Lucee's rule is in the file. --->
+<cf_runtest file="tags/test_loop_group_mixed.cfm" />
 <cf_runtest file="tags/test_tags_include.cfm" />
 <cf_runtest file="tags/test_cookie_scope_write_sets_header.cfm" />
 <cf_runtest file="tags/test_cfhttp_repeated_response_headers.cfm" />
