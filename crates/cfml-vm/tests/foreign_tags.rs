@@ -599,6 +599,16 @@ fn a_start_hook_sets_what_the_body_reads_and_the_body_repeats() {
 }
 
 #[test]
+fn a_repeated_body_still_sees_its_tag_in_getbasetaglist() {
+    // The tag is an ancestor of its body on every pass, not only the first: it
+    // leaves the base-tag stack while its handler runs and has to be put back
+    // when the handler asks for another pass.
+    let out = run(r##"<cfreport times="3"><cfoutput>[#getBaseTagList()#]</cfoutput></cfreport>
+<cfoutput>/after=[#getBaseTagList()#]</cfoutput>"##);
+    assert_eq!(out, "[CFREPORT]|[CFREPORT]|[CFREPORT]#0\n/after=[]");
+}
+
+#[test]
 fn every_syntax_repeats_and_writes_back_only_the_last_pass() {
     let out = run(r##"<cfscript>
     report times=2 name="a" { writeOutput( "s" & cfrepeat.n ); }

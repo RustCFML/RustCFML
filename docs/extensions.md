@@ -763,10 +763,15 @@ refused.
 
 **Write-back.** The handler returns null, or a struct keyed by `writeback`
 attributes. For each key the caller actually wrote, the value is assigned to
-the variable that attribute names, in the caller's frame, with dotted paths
-(`local.doc`, `variables.x`, `arguments.y`) resolved as an assignment would. A
-key that is not a declared write-back attribute is an error, and so is a
-non-struct return from a tag that declares any.
+the variable that attribute names, in the caller's frame, with dotted and
+bracket paths (`local.doc`, `variables.x`, `arguments.y`, `a[2]`, `s['k']`,
+`s.list[1].name`) resolved as an assignment would: a missing struct on the way
+is created, a position past the end of an array grows it. A bracket holds a
+literal position or a quoted key only (`a[i]` is refused: a target is data, not
+code), and a target that cannot be followed (a simple value indexed as an array,
+position 0) is a catchable error. A key that is not a declared write-back
+attribute is an error, and so is a non-struct return from a tag that declares
+any.
 
 **Start hooks.** A tag can name a function to run when it starts, before its
 body, for setting up what the body reads. `<cfdocumentitem>` sets
@@ -857,8 +862,23 @@ and raises a catchable CFML error. Any extension function may call it, not only
 a tag handler. It needs an engine that has the `respond` host entry; on an
 older one it returns an error saying so.
 
-`getBaseTagList()` does not list extension tags, as it does not list built-in
-ones.
+An open extension tag is an ancestor of everything in its body, so
+`getBaseTagList()` lists it, innermost first, as `CF<NAME>` (`CFDOCUMENTSECTION,CFDOCUMENT`),
+and `getBaseTagData("cfdocument")` returns a struct with its `attributes` and
+`thistag.hasEndTag`. It is gone when the tag ends or a throw leaves its body.
+Built-in tags such as `<cfoutput>` are still not listed: the engine does not
+track them, and this has not been compared with Lucee. A custom tag is listed as
+`CF_NAME`, as before.
+
+**Errors.** When a handler (or the refusal in front of it) fails, the innermost
+`tagContext` frame carries `tag`, the tag as written (`cfpdf`), next to
+`template` and `line`. A frame that is not an extension tag's has no `tag` key.
+A failure in the tag's body is not the handler's: the body runs in the caller.
+
+**`astFromString` / `astFromPath`.** In tag mode every `cf` tag reports
+`isBuiltIn: true`, as on Lucee (whose own `cfpdf` is an extension tag too). A tag
+that a loaded extension provides additionally carries `extension`, the name of
+the module that does.
 
 ## Writing files
 

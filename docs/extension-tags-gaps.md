@@ -2,8 +2,7 @@
 
 Proof of concept on `poc/extension-tags`, built on `feat/tag-ast-coverage`. The
 PoC fixture and expectations are `crates/cfml-vm/tests/foreign_tags_poc.rs`
-(35 tests: every syntax, nesting, write-back, policy, coverage, cache). Tests
-marked `#[ignore = "GAP-n: ..."]` are the gaps still open.
+(47 tests: every syntax, nesting, write-back, policy, coverage, cache). No test is ignored any more; what is left open is listed below.
 
 Verdict: the mechanism shipped in v0.757.0 is sound and covers the issue's list.
 What was missing is around its edges, mostly **names the engine does not know in
@@ -34,20 +33,28 @@ two extensions declaring one tag (case-insensitive) refused at load
 | GAP-6 | A child's record had no `children`, so a nested family (`chart` > `chartseries` > `chartdata`) was unreachable unless every intermediate handler re-exported its children as `result`. | The child record carries the children it collected itself. | `n1` |
 | GAP-11 | `rustcfml ext list` showed counts only. | It names the tags each loaded extension provides. | (cli, manual) |
 
-## Open: small, clear (not done here)
+## Fixed afterwards
 
-| # | Gap | Evidence | Proposed fix | Effort |
-|---|-----|----------|--------------|--------|
-| GAP-7 | Write-back accepts dotted paths only. `name="a[2]"` / `name="s['k']"` is silently not assigned. The channel (`pending_result_writeback` -> `store_runtime_path`) is shared with `cfquery name=`, so both have it. | `w3` (ignored) | Teach `store_runtime_path` bracket segments. | S |
-| GAP-8 | `tagContext` frames carry `template`/`line` only: no tag name, no `type`, no code print. Not specific to extensions, but the issue asks for the tag name. | `r3` (ignored); `r2` passes (template, line) | `StackFrame` gains an optional tag name set by `__cftag_start`/custom tags; emit `tag` + Lucee's `type` and `codePrintPlain`. | M |
-| GAP-9 | `getBaseTagList()` / `getBaseTagData()` do not see open extension tags (documented). | `i1` (ignored) | Decide first: Lucee lists only custom tags. If extension tags should appear, push onto `base_tag_stack` in `ext_tag_start`. | S |
+| # | Gap | Fix | Test |
+|---|-----|-----|------|
+| GAP-7 | Write-back accepted dotted paths only: `name="a[2]"` / `name="s['k']"` was stored under that literal text, and an array root was replaced by a struct. Shared with `cfquery name=`. | `target_path.rs` parses `a[2]`, `s['k']`, `s.list[1].name` and assigns through structs and arrays in place (creating structs, growing arrays); `store_runtime_path` uses it when the target holds a bracket. A target that cannot be followed is an error, and the `Call` arm now routes a write-back error through the enclosing `try` instead of returning past it. | `w3`-`w6`, unit tests in `target_path.rs` |
+| GAP-8 | `tagContext` frames carried `template`/`line` only. | `StackFrame` gains `tag`, set on the innermost frame when an extension tag's start or end fails; `tagContext` emits it (`tag: "cfpdfparam"`). Not added: Lucee's `type` and `codePrintPlain`. | `r3`-`r5` |
+| GAP-9 | `getBaseTagList()` / `getBaseTagData()` did not see open extension tags. | `ext_tag_start` pushes a `base_tag_stack` entry (`CF<NAME>`, `attributes`, `thistag`) that the existing unwinding drops. Built-in tags are still not listed. | `i1`, `i4`-`i6` |
+| GAP-10 | `astFromString` could not say that an extension provides a tag. | Decided: `isBuiltIn` stays `true` for every `cf` tag (Lucee parity); the node gets `extension` naming the providing module. `ext_tags::register` now records the module. | `i2`, `i3`, `i7` |
+
+## Still open
+
+* **`tagContext` fidelity.** Lucee's frames also carry `type` and `codePrintPlain`;
+  neither is emitted (for any frame). Custom tags (`<cf_x>`, `<cfmodule>`) are not
+  named in `tagContext` either: only extension tags are.
+* **Write-back error timing.** Only the plain `Call` arm hands a write-back error
+  to the enclosing `try`. The other call arms (method calls, named-argument
+  calls) still return it past the handler, as they always did for dotted targets.
+* **Built-in tags in `getBaseTagList()`.** Not listed. Whether Lucee lists them
+  was not measured here.
 
 ## Open: decisions needed
 
-* **GAP-10 `astFromString` `isBuiltIn`.** Every `cf`-prefixed tag is `isBuiltIn:true`,
-  including `<cfpdf>` that this engine delegates to an extension. Lucee's PDF is
-  also extension-provided yet `isBuiltIn:true` there; probably leave, but it is
-  an observable. (`i2`, ignored.)
 * **GAP-12 sandbox mode.** `sandbox` refuses file/network BIFs by name. An
   extension tag (`cfpdf destination=`) or BIF is native code and is not policed
   by that gate at all (foreign BIFs take the fast path before the policy check;

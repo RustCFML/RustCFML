@@ -50,6 +50,7 @@ mod intercepts_output;
 mod intercepts_realtime;
 mod intercepts_mcp;
 mod host_policy;
+mod target_path;
 pub mod application_store;
 pub mod disk_cache;
 /// Host side of the dynamic native-extension ABI (`.rcx`).
@@ -9045,6 +9046,7 @@ impl CfmlVirtualMachine {
                 function: "__main__".to_string(),
                 template,
                 line: self.current_line,
+                tag: None,
             });
         } else {
             // Innermost frame: the function currently executing, at the current line
@@ -9052,6 +9054,7 @@ impl CfmlVirtualMachine {
                 function: self.call_stack.last().unwrap().function_name.to_string(),
                 template: template.clone(),
                 line: self.current_line,
+                tag: None,
             });
             // Intermediate frames in reverse (skip the last/current)
             for frame in self.call_stack.iter().rev().skip(1) {
@@ -9059,6 +9062,7 @@ impl CfmlVirtualMachine {
                     function: frame.function_name.to_string(),
                     template: frame.template.to_string(),
                     line: frame.line,
+                    tag: None,
                 });
             }
             // Root frame: __main__ at the line where the outermost function was called
@@ -9066,6 +9070,7 @@ impl CfmlVirtualMachine {
                 function: "__main__".to_string(),
                 template,
                 line: self.call_stack.first().unwrap().caller_line,
+                tag: None,
             });
         }
         frames
@@ -9096,6 +9101,10 @@ impl CfmlVirtualMachine {
                     CfmlValue::string(format!("at {}({}:{})", f.function, f.template, f.line)),
                 );
                 entry.insert("column".to_string(), CfmlValue::Int(0));
+                // The tag an extension's handler was running for, when it is one.
+                if let Some(tag) = &f.tag {
+                    entry.insert("tag".to_string(), CfmlValue::string(tag.clone()));
+                }
                 CfmlValue::strukt(entry)
             })
             .collect();
@@ -14593,13 +14602,36 @@ impl CfmlVirtualMachine {
                                         }
                                     }
                                 }
-                                // queryExecute result=/cfquery name= delivery
-                                self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern)?;
-                                // Reconcile any nested-closure writeback that reached
-                                // the shared env behind an intermediate frame (see the
-                                // CallMethod arm / reconcile_closure_env_into_locals).
-                                Self::reconcile_closure_env_into_locals(&closure_env, &mut locals, &declared_locals, &func.params, parent_scope, &mut env_reconciled_version);
-                                stack.push(result);
+                                // queryExecute result=/cfquery name= delivery. A target
+                                // that cannot be written (`name="a[i]"`, a simple value
+                                // indexed as an array) is an error of the CALL, so an
+                                // enclosing try catches it like any other.
+                                match self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern) {
+                                    Ok(()) => {
+                                        // Reconcile any nested-closure writeback that reached
+                                        // the shared env behind an intermediate frame (see the
+                                        // CallMethod arm / reconcile_closure_env_into_locals).
+                                        Self::reconcile_closure_env_into_locals(&closure_env, &mut locals, &declared_locals, &func.params, parent_scope, &mut env_reconciled_version);
+                                        stack.push(result);
+                                    }
+                                    Err(e) => {
+                                        self.pending_result_writeback = None;
+                                        if Self::is_control_flow_error(&e) {
+                                            return Err(e);
+                                        }
+                                        if let Some(handler) = self.try_stack.pop() {
+                                            while stack.len() > handler.stack_depth {
+                                                stack.pop();
+                                            }
+                                            self.restore_capture_state(&handler);
+                                            let error_val = self.resolve_catch_error_val(&e);
+                                            stack.push(error_val);
+                                            ip = handler.catch_ip;
+                                        } else {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 if Self::is_control_flow_error(&e) {
@@ -28956,8 +28988,41 @@ impl CfmlVirtualMachine {
         locals: &mut ValueMap,
         local_mode_modern: bool,
     ) -> Result<(), CfmlError> {
+        if path.contains('[') {
+            return self.store_bracket_path(path, value, locals, local_mode_modern);
+        }
         let parts: Vec<&str> = path.split('.').collect();
         self.store_runtime_path_parts(path, &parts, value, locals, local_mode_modern)
+    }
+
+    /// Store through a target written with brackets (`a[2]`, `s['k']`,
+    /// `s.list[1].name`): the dotted walk below cannot step into an array, and
+    /// would have stored the value under the literal key `a[2]`.
+    fn store_bracket_path(
+        &mut self,
+        path: &str,
+        value: CfmlValue,
+        locals: &mut ValueMap,
+        local_mode_modern: bool,
+    ) -> Result<(), CfmlError> {
+        let (scope, segs) = target_path::parse(path).map_err(CfmlError::expression)?;
+        let root = match self.scope_aware_load(&scope, locals) {
+            Some(r @ (CfmlValue::Struct(_) | CfmlValue::Array(_))) => r,
+            Some(_) => {
+                return Err(CfmlError::expression(format!(
+                    "Invalid target [{path}]: [{scope}] is a simple value, not a struct or an array"
+                )));
+            }
+            // A struct is created for a first key, as a dotted assignment does;
+            // there is no array to create a position in.
+            None if matches!(segs.first(), Some(target_path::Seg::Key(_))) => CfmlValue::strukt(ValueMap::default()),
+            None => {
+                return Err(CfmlError::expression(format!("Invalid target [{path}]: variable [{scope}] is not defined")));
+            }
+        };
+        target_path::assign(&root, &segs, value)?;
+        self.commit_scope_root(&scope, root, locals, local_mode_modern);
+        Ok(())
     }
 
     /// Store through an ALREADY-SPLIT path. `path` is the joined form, needed
@@ -29063,65 +29128,73 @@ impl CfmlVirtualMachine {
                 }
                 cur.insert(parts[parts.len() - 1].as_ref(), value);
             }
-            // Write the (possibly copied) scope container back. For
-            // reference-typed scopes (a CFC's __variables) the leaf is
-            // already mutated in place; for page scope this commits the
-            // new key into locals.
-            //
-            // A brand-new BARE (non-reserved) root inside a CFC method under
-            // classic localmode belongs to the component (variables) scope, so
-            // sibling methods/closures see it — exactly like StoreLocal's
-            // unscoped-write rule. Otherwise (reserved scope, already-present
-            // root, or modern localmode) defer to scope_aware_store.
-            // `eq_ignore_ascii_case`, not `to_lowercase()`: this runs on every
-            // scope-path write and the allocation bought nothing.
-            let is_reserved_store_scope = [
-                "local", "variables", "application", "request",
-                "thread", "session", "static", "arguments",
-            ]
-            .iter()
-            .any(|s| scope.eq_ignore_ascii_case(s));
-            // Undeclared named argument (ColdBox `preHandler` prc/rc): the modified
-            // root belongs in the arguments scope, mirroring the read cascade + the
-            // StoreLocal / StoreLocalProperty rules. scope_aware_load returned the
-            // live arguments struct, so the walk already mutated it in place; commit
-            // it back to arguments — NOT the component `__variables` (where it would
-            // leak per-request data onto a singleton) or a phantom local. Guarded to
-            // names already present in arguments and not a frame local.
-            let is_undeclared_arg = !is_reserved_store_scope
-                && !locals.contains_key(scope)
-                && !self.frame_args_explicit_only
-                && locals
-                    .get(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
-                    .and_then(|v| v.as_cfml_struct())
-                    .is_some_and(|a| a.get_ci(scope).is_some());
-            if is_undeclared_arg {
-                if let Some(args) = locals
-                    .get_mut(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
-                    .and_then(|v| v.as_cfml_struct())
-                {
-                    args.insert(scope.to_string(), root);
-                }
-            } else if !is_reserved_store_scope
-                && !local_mode_modern
-                && !locals.contains_key(scope)
-                && !self.globals.contains_key(scope)
-            {
-                if let Some(vars) =
-                    locals.get_mut(&*cfml_common::key::well_known::VARIABLES).and_then(|v| v.as_cfml_struct())
-                {
-                    vars.insert(scope.to_string(), root);
-                } else {
-                    self.scope_aware_store(scope, root, locals, local_mode_modern);
-                }
-            } else {
-                self.scope_aware_store(scope, root, locals, local_mode_modern);
-            }
+            self.commit_scope_root(scope, root, locals, local_mode_modern);
         } else {
             // Bare name (no scope prefix) — single-variable store.
             self.scope_aware_store(path, value, locals, local_mode_modern);
         }
         Ok(())
+    }
+
+    /// Put a scope's root container back after a path walk changed it. For
+    /// reference-typed scopes the leaf is already mutated in place; for page
+    /// scope this commits the new key into locals. See the comments below for
+    /// the classic-localmode and undeclared-argument rules.
+    fn commit_scope_root(&mut self, scope: &str, root: CfmlValue, locals: &mut ValueMap, local_mode_modern: bool) {
+        // Write the (possibly copied) scope container back. For
+        // reference-typed scopes (a CFC's __variables) the leaf is
+        // already mutated in place; for page scope this commits the
+        // new key into locals.
+        //
+        // A brand-new BARE (non-reserved) root inside a CFC method under
+        // classic localmode belongs to the component (variables) scope, so
+        // sibling methods/closures see it — exactly like StoreLocal's
+        // unscoped-write rule. Otherwise (reserved scope, already-present
+        // root, or modern localmode) defer to scope_aware_store.
+        // `eq_ignore_ascii_case`, not `to_lowercase()`: this runs on every
+        // scope-path write and the allocation bought nothing.
+        let is_reserved_store_scope = [
+            "local", "variables", "application", "request",
+            "thread", "session", "static", "arguments",
+        ]
+        .iter()
+        .any(|s| scope.eq_ignore_ascii_case(s));
+        // Undeclared named argument (ColdBox `preHandler` prc/rc): the modified
+        // root belongs in the arguments scope, mirroring the read cascade + the
+        // StoreLocal / StoreLocalProperty rules. scope_aware_load returned the
+        // live arguments struct, so the walk already mutated it in place; commit
+        // it back to arguments — NOT the component `__variables` (where it would
+        // leak per-request data onto a singleton) or a phantom local. Guarded to
+        // names already present in arguments and not a frame local.
+        let is_undeclared_arg = !is_reserved_store_scope
+            && !locals.contains_key(scope)
+            && !self.frame_args_explicit_only
+            && locals
+                .get(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
+                .and_then(|v| v.as_cfml_struct())
+                .is_some_and(|a| a.get_ci(scope).is_some());
+        if is_undeclared_arg {
+            if let Some(args) = locals
+                .get_mut(&*cfml_common::key::well_known::ARGUMENTS_SCOPE)
+                .and_then(|v| v.as_cfml_struct())
+            {
+                args.insert(scope.to_string(), root);
+            }
+        } else if !is_reserved_store_scope
+            && !local_mode_modern
+            && !locals.contains_key(scope)
+            && !self.globals.contains_key(scope)
+        {
+            if let Some(vars) =
+                locals.get_mut(&*cfml_common::key::well_known::VARIABLES).and_then(|v| v.as_cfml_struct())
+            {
+                vars.insert(scope.to_string(), root);
+            } else {
+                self.scope_aware_store(scope, root, locals, local_mode_modern);
+            }
+        } else {
+            self.scope_aware_store(scope, root, locals, local_mode_modern);
+        }
     }
 
     /// Delete a scope-qualified / nested variable path, the deletion half of
