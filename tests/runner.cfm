@@ -4,6 +4,23 @@ writeOutput("RustCFML Test Suite" & chr(10));
 writeOutput("============================================================" & chr(10) & chr(10));
 
 include "harness.cfm";
+
+// Lucee only. On a freshly started Lucee JVM the first exceptions of each kind are the
+// expensive ones: the runtime resolves its exception classes lazily (including
+// InvocationTargetException, which a reflective call unwraps). A run that meets them
+// for the first time deep in the suite can stop PERMANENTLY partway, at
+// core/test_recursion_and_depth_limits.cfm, and then prints no SUMMARY. Throwing and
+// catching a few ordinary exceptions before the first test gets that out of the way.
+if ( !isRustCFML() ) {
+    try { createObject( "java", "java.lang.Integer" ).parseInt( "x" ); } catch ( any e ) {}
+    try { throw( type = "warmup.custom", message = "warmup" ); } catch ( any e ) {}
+    try { warmupDivision = 1 / 0; } catch ( any e ) {}
+    // A reflective Method.invoke whose target throws: InvocationTargetException.
+    try {
+        warmupMethod = createObject( "java", "java.lang.Integer" ).getClass().getMethod( "parseInt", [ "".getClass() ] );
+        warmupMethod.invoke( javacast( "null", "" ), [ "x" ] );
+    } catch ( any e ) {}
+}
 </cfscript>
 
 
@@ -225,6 +242,7 @@ include "harness.cfm";
 <cf_runtest file="types/test_struct_literal_yesno_null_enum.cfm" rustcfmlOnly="true" />
 <cf_runtest file="types/test_struct_reference_semantics.cfm" />
 <cf_runtest file="types/test_ordered_struct_literals.cfm" />
+<cf_runtest file="types/test_bracket_assign_struct_literals.cfm" />
 <cf_runtest file="types/test_dotted_key_struct_literals.cfm" />
 <cf_runtest file="types/test_nested_writeback.cfm" />
 <cf_runtest file="types/test_query.cfm" />
@@ -439,6 +457,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_lucee_json_date_form.cfm" />
 <cf_runtest file="stdlib/test_parse_offset_uses_request_timezone.cfm" />
 <cf_runtest file="stdlib/test_refind_scope_all.cfm" />
+<cf_runtest file="stdlib/test_refind_positions_and_posix.cfm" />
 <cf_runtest file="stdlib/test_image_exif_baseline_keys.cfm" />
 <cf_runtest file="stdlib/test_locale_functions.cfm" />
 <cf_runtest file="stdlib/test_lsparsenumber_grouping.cfm" />
@@ -695,6 +714,7 @@ include "harness.cfm";
 <cf_runtest file="tags/test_getbasetag_instance_numbers.cfm" />
 <cf_runtest file="tags/test_cffunction_output_true_body.cfm" />
 <cf_runtest file="tags/test_getbasetag_functions.cfm" />
+<cf_runtest file="tags/test_capture_break_continue.cfm" />
 <cf_runtest file="tags/test_custom_tag_attribute_collection.cfm" />
 <cf_runtest file="tags/test_cfthread_module_attributes.cfm" />
 <cf_runtest file="tags/test_tags_customtag_lifecycle.cfm" />
@@ -1438,5 +1458,14 @@ include "harness.cfm";
 <!--- A long-form cookie overwritten with a plain value sent the FIRST value:
       the parked attributes outlived the write that replaced them (GH #486). --->
 <cf_runtest file="server/test_cookie_overwrite_after_struct_form.cfm" />
+
+<!--- Engine difference from Lucee: a variables.X assignment beside a function x() under `extends`. --->
+<cf_runtest file="oop/test_extends_variables_fn_same_name.cfm" />
+
+<!--- cfexecute with a failing or slow process: Lucee's error rules, spawn failures and timeout. --->
+<cf_runtest file="tags/test_cfexecute_nonzero_exit.cfm" />
+
+<!--- pagePoolClear(): drop every compiled-page cache. --->
+<cf_runtest file="stdlib/test_pagepoolclear.cfm" />
 
 <cfscript> printSummary(); </cfscript>

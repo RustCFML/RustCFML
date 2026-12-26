@@ -19,6 +19,9 @@
 //!
 //! Both switches only ever turn ON: there is no way for application code to
 //! relax them once the process has started.
+//!
+//! The CLI script flag (see [`enter_cli_script_mode`]) is one-way too. Only the
+//! one-shot run paths set it, and each ends the process without ever serving.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +29,33 @@ use crate::vm::{CfmlError, CfmlErrorType};
 
 static SANDBOX: AtomicBool = AtomicBool::new(false);
 static HOST_READS_CONFINED: AtomicBool = AtomicBool::new(false);
+static CLI_SCRIPT: AtomicBool = AtomicBool::new(false);
+static EXIT_FINALIZER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Register what the host must finish before the process ends abruptly (`System.exit`): the CLI
+/// flushes its buffered logs, removes upload temp files, and so on. The first registration wins.
+pub fn set_exit_finalizer(f: fn()) {
+    let _ = EXIT_FINALIZER.set(f);
+}
+
+/// Run the host's exit finalizer, if one was registered.
+pub fn run_exit_finalizer() {
+    if let Some(f) = EXIT_FINALIZER.get() {
+        f();
+    }
+}
+
+/// Mark this process as a one-shot CLI script run (`rustcfml file.cfs`, `-c`, a bundled CLI app,
+/// `--repl`), as opposed to `--serve` or an MCP stdio server. Only then may `System.exit(code)` end the process.
+pub fn enter_cli_script_mode() {
+    CLI_SCRIPT.store(true, Ordering::Release);
+}
+
+/// Whether [`enter_cli_script_mode`] has been called.
+#[inline]
+pub fn is_cli_script_mode() -> bool {
+    CLI_SCRIPT.load(Ordering::Acquire)
+}
 
 /// Refuse host writes and process execution for the rest of the process.
 pub fn enable_sandbox() {
