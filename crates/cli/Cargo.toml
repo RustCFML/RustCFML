@@ -17,6 +17,9 @@ license.workspace = true
 # generated notice churn on every version bump (breaking the CI staleness
 # gate on every release). Our own terms live in the top-level LICENSE.
 publish = false
+# The files under tests/ are modules of one target (tests/main.rs), not one
+# executable each. Add new files to tests/main.rs.
+autotests = false
 
 [lib]
 name = "rustcfml_cli"
@@ -25,6 +28,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "rustcfml"
 path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [dependencies]
 cfml-common = { workspace = true }

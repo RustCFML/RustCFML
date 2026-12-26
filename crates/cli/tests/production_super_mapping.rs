@@ -29,7 +29,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-mod common;
+use crate::common;
 
 fn webroot() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/production_super_mapping_app/www")
