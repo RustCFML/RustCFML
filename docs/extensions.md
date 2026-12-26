@@ -1011,7 +1011,12 @@ answer.
   activate" and means it.
 - **An extension is trusted code**, exactly like a Lucee `.lex`: arbitrary
   native code with full process privilege. The manifest digests protect against
-  a corrupted download, not a hostile author. This is not a sandbox.
+  a corrupted download, not a hostile author. This is not a sandbox. In sandbox
+  mode (`--sandbox`, `security.sandbox`) **no extension loads** unless
+  `security.sandboxAllowExtensions` names it, because the sandbox cannot see what
+  native code does with the host; every extension that does load that way is
+  logged at startup. `security.disallowedFunctions` applies to an extension's
+  BIFs and tags by name, as it does to built-ins.
 - **Tier 4 today** — the full surface. An extension can compute over CFML values,
   hold Rust state, read and write scopes, take the locks CFML takes, keep values
   — closures included — alive across requests, and **run CFML**: call functions

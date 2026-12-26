@@ -3627,6 +3627,10 @@ pub struct CfmlVirtualMachine {
     /// refused before dispatch. A call to a banned name raises a runtime
     /// error rather than executing the implementation.
     pub disallowed_functions: std::collections::HashSet<String>,
+    /// `security.sandboxAllowExtensions` of the application's config: the
+    /// extensions this VM may call while sandboxed (lowercase). The process-level
+    /// list is in `cfml_common::host_policy`.
+    pub sandbox_allow_extensions: std::collections::HashSet<String>,
     /// `security.disallowedImports` — regex patterns blocking the path arg
     /// of `createObject("component", path)` and class arg of
     /// `createObject("rust", name)`. Match = refusal.
@@ -6182,6 +6186,7 @@ impl CfmlVirtualMachine {
             client_timeout_secs: 604_800,
             csrf_enabled: true,
             disallowed_functions: std::collections::HashSet::new(),
+            sandbox_allow_extensions: std::collections::HashSet::new(),
             disallowed_imports: Vec::new(),
             thread_spawn_fn: None,
             live_threads: HashMap::new(),
@@ -6670,6 +6675,12 @@ impl CfmlVirtualMachine {
         }
         // security.csrfEnabled: gate CSRF token generation/verification.
         self.csrf_enabled = cfg.security.csrf_enabled;
+        self.sandbox_allow_extensions = cfg
+            .security
+            .sandbox_allow_extensions
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
         // security.disallowedFunctions: lower-case all names once for cheap
         // case-insensitive matching at call time.
         self.disallowed_functions = cfg
@@ -8311,8 +8322,14 @@ impl CfmlVirtualMachine {
             // cannot carry which module and entry point to call, so cfml-qoq
             // grew a dynamic slot rather than this being forced through one.
             let fb = *fb;
-            let call: cfml_qoq::function::DynamicQoQFn =
-                Arc::new(move |args: Vec<CfmlValue>| fb.call(args));
+            let call: cfml_qoq::function::DynamicQoQFn = Arc::new(move |args: Vec<CfmlValue>| {
+                // Checked per call, against the VM running the query: the same extension may be
+                // allowed in one application's sandbox and not in another's.
+                if let Some(e) = foreign::sandbox_refusal_for_current_vm(fb.module) {
+                    return Err(e);
+                }
+                fb.call(args)
+            });
             let kind = if *aggregate {
                 cfml_qoq::function::QoQFnKind::Aggregate
             } else {
@@ -8555,6 +8572,9 @@ impl CfmlVirtualMachine {
         // which makes this a single `is_empty` on the hot path.
         if !self.foreign_builtins.is_empty() {
             if let Some(fb) = self.foreign_builtins.get(name.as_str()).copied() {
+                if let Some(e) = self.extension_sandbox_refusal(fb.module) {
+                    return Err(e);
+                }
                 // No frame locals on this op (it is the compile-time-bound fast
                 // path), so an unqualified `ctx.var()` read from here sees the
                 // shared scopes but not `local`/`arguments`.
@@ -20306,6 +20326,9 @@ impl CfmlVirtualMachine {
                     // existing "the registrar may override a builtin" contract.
                     if !self.foreign_builtins.is_empty() {
                         if let Some(fb) = self.foreign_builtins.get(&name_lower).copied() {
+                            if let Some(e) = self.extension_sandbox_refusal(fb.module) {
+                                return Err(e);
+                            }
                             // Publish the VM for the duration, so the extension
                             // can reach scopes and locks (tier 2).
                             let _vm = foreign::VmScope::new(self, Some(parent_locals));
@@ -23223,6 +23246,9 @@ impl CfmlVirtualMachine {
                                 return ctor(ctor_args);
                             }
                             if let Some(class) = self.foreign_classes.get(&key).copied() {
+                                if let Some(e) = self.extension_sandbox_refusal(class.module) {
+                                    return Err(e);
+                                }
                                 let ctor_args: Vec<CfmlValue> =
                                     args.iter().skip(2).cloned().collect();
                                 let _vm = foreign::VmScope::new(self, None);
@@ -24430,6 +24456,22 @@ impl CfmlVirtualMachine {
                             &attr_sources,
                         )?
                     } else {
+                        // A datasource an extension's driver serves runs that extension's native code.
+                        if self.sandbox {
+                            let ds = match args.get(2) {
+                                Some(CfmlValue::Struct(opts)) => {
+                                    opts.get_ci("datasource").map(|v| Self::datasource_arg_to_name(&v))
+                                }
+                                _ => None,
+                            }
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| self.get_default_datasource(parent_locals));
+                            if let Some(module) = foreign::extension_datasource_module(&ds) {
+                                if let Some(e) = self.extension_sandbox_refusal(module) {
+                                    return Err(e);
+                                }
+                            }
+                        }
                         // Resolve a per-application datasource (this.datasources /
                         // per-app cfconfig) to its connection URL before any path
                         // below sees the args. No-op when this request has none.
@@ -44280,6 +44322,9 @@ impl CfmlVirtualMachine {
         let parent = if let Some(ctor) = self.native_classes.get(&key).copied() {
             ctor(Vec::new())?
         } else if let Some(class) = self.foreign_classes.get(&key).copied() {
+            if let Some(e) = self.extension_sandbox_refusal(class.module) {
+                return Err(e);
+            }
             let _vm = foreign::VmScope::new(self, None);
             class.construct(Vec::new())?
         } else {
