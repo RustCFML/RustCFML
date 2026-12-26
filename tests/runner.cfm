@@ -1442,4 +1442,7 @@ include "harness.cfm";
 <!--- Engine difference from Lucee: a variables.X assignment beside a function x() under `extends`. --->
 <cf_runtest file="oop/test_extends_variables_fn_same_name.cfm" />
 
+<!--- cfexecute with a failing or slow process: Lucee's error rules, spawn failures and timeout. --->
+<cf_runtest file="tags/test_cfexecute_nonzero_exit.cfm" />
+
 <cfscript> printSummary(); </cfscript>
