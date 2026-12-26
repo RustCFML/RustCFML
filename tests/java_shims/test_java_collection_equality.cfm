@@ -55,8 +55,14 @@ assert( "the same closure twice is one element", s.size(), 1 );
 for ( bad in [ { a: 1 }, new java_shims.JavaEqThing() ] ) {
 	t = createObject( "java", TS ).init();
 	threw = "";
-	try { t.add( bad ); t.add( isStruct( bad ) ? { a: 2 } : new java_shims.JavaEqThing() ); } catch ( any e ) { threw = e.message; }
-	assertTrue( "TreeSet rejects a non-Comparable element (" & threw & ")", findNoCase( "cannot be cast to class java.lang.Comparable", threw ) > 0 );
+	thrownType = "";
+	try { t.add( bad ); t.add( isStruct( bad ) ? { a: 2 } : new java_shims.JavaEqThing() ); } catch ( any e ) { threw = e.message; thrownType = e.type; }
+	matched = findNoCase( "cannot be cast to class java.lang.Comparable", threw ) > 0;
+	// A reused Lucee server loses the message: once the JIT has seen enough of
+	// these throws, the JVM raises a preallocated exception without one
+	// (OmitStackTraceInFastThrow). Its class is still the right one.
+	if ( !isRustCFML() ) matched = matched || thrownType == "java.lang.ClassCastException";
+	assertTrue( "TreeSet rejects a non-Comparable element (" & threw & ")", matched );
 }
 
 suiteEnd();
