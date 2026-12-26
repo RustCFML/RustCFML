@@ -2875,6 +2875,15 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
             }
             if variable.is_some() {
                 opts.push("variable: true".to_string());
+                // The generated assignments below do not run when the call raises;
+                // the names let the handler assign the variables on that path.
+                let literal = |n: &str| format!("\"{}\"", n.trim().replace('"', "\"\""));
+                if let Some(v) = variable.as_ref().filter(|v| !v.contains('#')) {
+                    opts.push(format!("__outvar: {}", literal(v)));
+                }
+                if let Some(e) = error_variable.as_ref().filter(|e| !e.contains('#')) {
+                    opts.push(format!("__errvar: {}", literal(e)));
+                }
             }
 
             // Check for body (stdin input)
