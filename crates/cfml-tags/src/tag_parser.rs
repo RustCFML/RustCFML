@@ -31,6 +31,9 @@
 //! - <cfdirectory action="..." directory="..." name="..." filter="..." recurse="...">
 //! - <cfinvoke component="..." method="..." returnvariable="...">
 
+use cfml_source::lowering::*;
+pub use cfml_source::scan::FENCE;
+use cfml_source::scan::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -99,173 +102,6 @@ fn extract_tld_element(block_lower: &str, block_orig: &str, element: &str) -> Op
     None
 }
 
-/// The fence that opens and closes a tag island inside script.
-pub const FENCE: &str = "```";
-
-/// Byte length of the character starting at `i`, so a scanner can step over
-/// it without splitting a multi-byte character. Callers keep `i` on a char
-/// boundary below `source.len()`; past the end this answers 1.
-fn char_len_at(source: &str, i: usize) -> usize {
-    source[i..].chars().next().map_or(1, char::len_utf8)
-}
-
-/// Skip a CFScript string/comment without interpreting delimiters inside it.
-fn skip_script_literal(source: &str, start: usize) -> Option<usize> {
-    let b = source.as_bytes();
-    let tail = &source[start..];
-    if tail.starts_with("<!---") {
-        let mut depth = 1;
-        let mut i = start + 5;
-        while i < b.len() {
-            if source[i..].starts_with("<!---") {
-                depth += 1;
-                i += 5;
-            } else if source[i..].starts_with("--->") {
-                depth -= 1;
-                i += 4;
-                if depth == 0 {
-                    return Some(i);
-                }
-            } else {
-                i += char_len_at(source, i);
-            }
-        }
-        return Some(b.len());
-    }
-    if tail.starts_with("//") {
-        // CR-only files exist (classic Mac line endings): a line comment ends
-        // at either terminator, or it would swallow the rest of the file.
-        return Some(tail.find(['\n', '\r']).map_or(b.len(), |n| start + n));
-    }
-    if let Some(body) = tail.strip_prefix("/*") {
-        return Some(body.find("*/").map_or(b.len(), |n| start + n + 4));
-    }
-    if matches!(b[start], b'\'' | b'"') {
-        return Some(skip_string(source, start, true));
-    }
-    None
-}
-
-/// End of the quoted string opening at `start`. A doubled quote is an escaped
-/// quote. With `interpolating`, a `#expr#` inside the string is CFML code and
-/// may hold strings of its own using the SAME quote character
-/// (`'"#replace( v, '"', '""' )#"'`), so its quotes do not close this string;
-/// `##` is a literal hash. Plain HTML attribute values pass `false`: a `#`
-/// there is just text (`href="#"`).
-fn skip_string(source: &str, start: usize, interpolating: bool) -> usize {
-    let b = source.as_bytes();
-    let quote = b[start];
-    let mut i = start + 1;
-    while i < b.len() {
-        if b[i] == quote {
-            if b.get(i + 1) == Some(&quote) {
-                i += 2;
-            } else {
-                return i + 1;
-            }
-        } else if interpolating && b[i] == b'#' {
-            if b.get(i + 1) == Some(&b'#') {
-                i += 2;
-                continue;
-            }
-            // Scan the expression to its closing hash, stepping over strings.
-            i += 1;
-            while i < b.len() && b[i] != b'#' {
-                if matches!(b[i], b'\'' | b'"') {
-                    i = skip_string(source, i, true);
-                } else {
-                    i += 1;
-                }
-            }
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    b.len()
-}
-
-fn starts_tag(source: &str, at: usize, name: &str) -> bool {
-    source
-        .get(at..at + name.len())
-        .is_some_and(|s| s.eq_ignore_ascii_case(name))
-        && source
-            .as_bytes()
-            .get(at + name.len())
-            .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>' || *c == b'/')
-}
-
-/// Find the end of a script region, skipping strings, comments and whole tag
-/// islands. Shared by island scanning and <cfscript> body extraction.
-fn script_end(source: &str, mut i: usize, depth: usize) -> Option<usize> {
-    if depth > MAX_TAG_NEST_DEPTH {
-        return None;
-    }
-    while i < source.len() {
-        if let Some(end) = skip_script_literal(source, i) {
-            i = end;
-            continue;
-        }
-        if source[i..].starts_with(FENCE) {
-            i = tag_island_end(source, i + FENCE.len(), depth + 1)? + FENCE.len();
-        } else if starts_tag(source, i, "</cfscript") {
-            return Some(i);
-        } else {
-            i += char_len_at(source, i);
-        }
-    }
-    None
-}
-
-/// Locate a closing fence in template mode. Quotes in ordinary text are just
-/// text; quotes in tag attributes and strings/comments in nested cfscript are
-/// syntax and may contain literal fences. Do not special-case query tags.
-fn tag_island_end(source: &str, mut i: usize, depth: usize) -> Option<usize> {
-    if depth > MAX_TAG_NEST_DEPTH {
-        return None;
-    }
-    let b = source.as_bytes();
-    while i < b.len() {
-        if source[i..].starts_with(FENCE) {
-            return Some(i);
-        }
-        if source[i..].starts_with("<!---") {
-            i = skip_script_literal(source, i)?;
-            continue;
-        }
-        if source[i..].starts_with("<!--") {
-            i = source[i + 4..].find("-->").map_or(b.len(), |n| i + n + 7);
-            continue;
-        }
-        if b[i] == b'<'
-            && b.get(i + 1)
-                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'/')
-        {
-            let script = starts_tag(source, i, "<cfscript");
-            // Only CFML tags interpolate `#expr#` in their attribute values.
-            let cf_tag = source[i + 1..]
-                .trim_start_matches('/')
-                .get(..2)
-                .is_some_and(|p| p.eq_ignore_ascii_case("cf"));
-            i += 1;
-            while i < b.len() && b[i] != b'>' {
-                if matches!(b[i], b'\'' | b'"') {
-                    i = skip_string(source, i, cf_tag);
-                } else {
-                    i += 1;
-                }
-            }
-            i = (i + 1).min(b.len());
-            if script {
-                i = script_end(source, i, depth + 1)?;
-            }
-        } else {
-            i += char_len_at(source, i);
-        }
-    }
-    None
-}
-
 /// Lower each tag island using the SAME template compiler and import context
 /// as ordinary tags. The surrounding function/loop remains a script scope.
 fn script_islands_inner(
@@ -276,6 +112,9 @@ fn script_islands_inner(
     if !source.contains(FENCE) {
         return source.to_string();
     }
+    let _base_guard = BaseGuard::enter();
+    let base = CUR_BASE.with(|c| c.get());
+    let chars_before = |byte: usize| source[..byte].chars().count();
     let mut out = String::with_capacity(source.len());
     let mut i = 0;
     let mut copied = 0;
@@ -293,11 +132,15 @@ fn script_islands_inner(
                 ));
                 return out;
             };
+            NEXT_BASE.with(|n| n.set(base + chars_before(i + FENCE.len())));
             out.push_str(&tags_to_script_inner(
                 &source[i + FENCE.len()..end],
                 imports,
                 in_cfoutput,
             ));
+            // Back in script that is the original source: resume counting
+            // after the closing fence.
+            out.push_str(&rmark(chars_before(end + FENCE.len())));
             i = end + FENCE.len();
             copied = i;
         } else {
@@ -336,6 +179,143 @@ pub fn script_islands_checked_at(source: &str, source_path: &str) -> Result<Stri
     let out = script_islands_checked(source);
     SOURCE_DIR.with(|d| *d.borrow_mut() = None);
     out
+}
+
+
+// ---------------------------------------------------------------------------
+// Source marks
+//
+// The preprocessor rewrites a template into longer CFScript, so a position in
+// the script is not a position in the file. When marks are on, it plants
+// `MARK_START <mode> line:col:offset MARK_END` between the pieces it emits. The
+// lexer strips them (also inside string literals) and reports positions from
+// the most recent mark:
+//   `F` (freeze)  — every char until the next mark sits at that position. Used
+//                   for generated code, which has no source text of its own.
+//   `R` (resume)  — counting continues from that position. Used for text that
+//                   is the original source (a `<cfscript>` body).
+// A mark is a statement-boundary tool; it makes positions exact at tag
+// granularity, not inside an expression of a tag attribute. Offsets are char
+// indices into the (BOM-stripped) top-level source.
+// ---------------------------------------------------------------------------
+
+pub use cfml_source::marks::{MARK_END, MARK_START};
+
+thread_local! {
+    /// Whether the conversion in progress plants marks.
+    static MARKS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Char index at which each line of the top-level source starts.
+    static LINE_STARTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Offset in the top-level source of char 0 of the text being converted.
+    static CUR_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Offset the NEXT nested conversion's char 0 will sit at; set where a body
+    /// begins, consumed (and restored) by `tags_to_script_inner`.
+    static NEXT_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores the base offsets when a conversion level exits, by any path.
+struct BaseGuard {
+    prev_cur: usize,
+    consumed_next: usize,
+}
+
+impl BaseGuard {
+    fn enter() -> Self {
+        let next = NEXT_BASE.with(|n| n.get());
+        let prev_cur = CUR_BASE.with(|c| c.replace(next));
+        BaseGuard { prev_cur, consumed_next: next }
+    }
+}
+
+impl Drop for BaseGuard {
+    fn drop(&mut self) {
+        CUR_BASE.with(|c| c.set(self.prev_cur));
+        NEXT_BASE.with(|n| n.set(self.consumed_next));
+    }
+}
+
+/// A source mark for char `local` of the text being converted, or "" when marks
+/// are off.
+fn mark_at(mode: char, local: usize) -> String {
+    mark_abs(mode, CUR_BASE.with(|c| c.get()) + local)
+}
+
+/// A source mark for offset `off` of the top-level source.
+fn mark_abs(mode: char, off: usize) -> String {
+    if !MARKS_ON.with(|m| m.get()) {
+        return String::new();
+    }
+    let (line, col) = LINE_STARTS.with(|ls| {
+        let ls = ls.borrow();
+        let idx = ls.partition_point(|&s| s <= off).max(1);
+        (idx, off - ls[idx - 1] + 1)
+    });
+    format!("{MARK_START}{mode}{line}:{col}:{off}{MARK_END}")
+}
+
+fn fmark(local: usize) -> String {
+    mark_at('F', local)
+}
+
+fn rmark(local: usize) -> String {
+    mark_at('R', local)
+}
+
+/// Where each line of `source` starts, counted as the lexer counts: a line
+/// ends at LF, or at a CR that is not followed by LF.
+fn line_starts_of(source: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    let mut it = source.chars().enumerate().peekable();
+    while let Some((i, c)) = it.next() {
+        if c == '\n' || (c == '\r' && it.peek().map(|&(_, n)| n) != Some('\n')) {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+/// Run `f` with source marks on for `source` (the text `f` converts).
+fn with_marks<T>(source: &str, f: impl FnOnce() -> T) -> T {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let prev = MARKS_ON.with(|m| m.replace(true));
+    let prev_lines = LINE_STARTS.with(|l| std::mem::replace(&mut *l.borrow_mut(), line_starts_of(source)));
+    CUR_BASE.with(|c| c.set(0));
+    NEXT_BASE.with(|n| n.set(0));
+    let out = f();
+    MARKS_ON.with(|m| m.set(prev));
+    LINE_STARTS.with(|l| *l.borrow_mut() = prev_lines);
+    out
+}
+
+/// [`tags_to_script_checked_at`] that plants source marks (see above), so the
+/// lexer reports positions in `source`, not in the generated script.
+pub fn tags_to_script_marked_at(source: &str, source_path: &str) -> Result<String, String> {
+    with_marks(source, || tags_to_script_checked_at(source, source_path))
+}
+
+/// [`tags_to_script_checked`] that plants source marks, for source with no path.
+pub fn tags_to_script_marked(source: &str) -> Result<String, String> {
+    with_marks(source, || tags_to_script_checked(source))
+}
+
+/// `script` without its source marks, for display.
+pub fn strip_source_marks(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut in_mark = false;
+    for c in script.chars() {
+        match c {
+            MARK_START => in_mark = true,
+            MARK_END => in_mark = false,
+            _ if !in_mark => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// [`script_islands_checked_at`] that plants source marks.
+pub fn script_islands_marked_at(source: &str, source_path: &str) -> Result<String, String> {
+    with_marks(source, || script_islands_checked_at(source, source_path))
 }
 
 /// Check if source contains CFML tags or CFML comments
@@ -518,30 +498,6 @@ fn push_encode_for(attrs: &std::collections::HashMap<String, String>) -> EncodeF
     }
 }
 
-/// Maximum body-tag nesting depth handled by the preprocessor.
-///
-/// `tags_to_script_inner` recurses once per nested body tag (`<cfoutput>`,
-/// `<cfif>`, `<cfloop>`, ...) to convert the body, so deeply nested tag source
-/// overflows the stack *before* the parser ever runs — the parser's own depth
-/// guards cannot reach it. On the 8 MiB main thread a release build overflows
-/// at ~1600 levels and a debug build at ~130. Measured against 2985 real files
-/// (Preside + `tests/`) the deepest tag nesting anywhere is 4, so 64 leaves
-/// ample headroom. As with `MAX_STMT_DEPTH`, the bound is calibrated for the
-/// release binary; a debug build on a small stack can still overflow below it.
-const MAX_TAG_NEST_DEPTH: usize = 64;
-
-/// The local a `<cfstoredproc>` block's result sets are held in while each
-/// `<cfprocresult>` is assigned from them.
-pub(crate) const PROC_RESULT_SETS_VAR: &str = "__cfproc_rs";
-
-/// The local a `<cfstoredproc>` with OUT parameters keeps its
-/// `{ resultSets, outputs }` result in.
-pub(crate) const PROC_RESULT_VAR: &str = "__cfproc_r";
-
-/// The local a `<cfstoredproc result=…>` keeps its start tick in, for
-/// `executionTime`.
-pub(crate) const PROC_START_TICK_VAR: &str = "__cfproc_t";
-
 thread_local! {
     /// Current `tags_to_script_inner` recursion depth, bounded by
     /// `MAX_TAG_NEST_DEPTH`.
@@ -666,6 +622,8 @@ fn tags_to_script_inner(source: &str, imports: &mut std::collections::HashMap<St
         return String::new();
     }
 
+    let _base_guard = BaseGuard::enter();
+
     let mut result = String::new();
     let chars: Vec<char> = source.chars().collect();
     let len = chars.len();
@@ -727,6 +685,7 @@ fn tags_to_script_inner(source: &str, imports: &mut std::collections::HashMap<St
         }
         if i < len - 1 && chars[i] == '<' && is_cf_tag_start(&chars, i, len) {
             let (script, consumed) = parse_cf_tag(&chars, i, len, imports, in_cfoutput);
+            let script = format!("{}{}", fmark(i), script);
             // Anything OUTSIDE the top-level <cfcomponent>/<cfinterface> element
             // is not part of the component and is ignored by Lucee — verified
             // against 7.1.0+204 for all four shapes: text and `<cfset>` code,
@@ -764,6 +723,7 @@ fn tags_to_script_inner(source: &str, imports: &mut std::collections::HashMap<St
             i += consumed;
         } else if !imports.is_empty() && chars[i] == '<' && is_import_tag_start(&chars, i, len, imports) {
             let (script, consumed) = parse_import_tag(&chars, i, len, imports, in_cfoutput);
+            result.push_str(&fmark(i));
             result.push_str(&script);
             i += consumed;
         } else if in_cfoutput && chars[i] == '#' && i + 1 < len && chars[i + 1] != '#' {
@@ -773,6 +733,7 @@ fn tags_to_script_inner(source: &str, imports: &mut std::collections::HashMap<St
             // outputs CSS verbatim, including hex colors like `#f3f4f6;`).
             if let Some(end) = find_closing_hash(&chars, i + 1, len) {
                 let expr: String = chars[i + 1..end].iter().collect();
+                result.push_str(&fmark(i));
                 // Under `<cfoutput encodeFor="…">` every interpolated value is
                 // encoded; literal body text is NOT (matching Lucee — literal
                 // `<b>` in the body stays markup, only `#expr#` is escaped).
@@ -790,6 +751,7 @@ fn tags_to_script_inner(source: &str, imports: &mut std::collections::HashMap<St
             }
         } else if in_cfoutput && chars[i] == '#' && i + 1 < len && chars[i + 1] == '#' {
             // Escaped hash ## inside cfoutput -> literal #
+            result.push_str(&fmark(i));
             result.push_str("writeOutput(\"##\");");
             i += 2;
         } else {
@@ -840,6 +802,7 @@ fn tags_to_script_inner(source: &str, imports: &mut std::collections::HashMap<St
                 if !in_cfoutput {
                     escaped = escaped.replace('#', "##");
                 }
+                result.push_str(&fmark(start));
                 result.push_str(&format!("{}(\"{}\");", fn_name, escaped));
             }
         }
@@ -1075,6 +1038,7 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
     // Parse attributes for all other tags
     let (attrs, quoted, attr_order, tag_end) =
         parse_tag_attributes_ordered(chars, name_end, len);
+    NEXT_BASE.with(|n| n.set(CUR_BASE.with(|c| c.get()) + tag_end));
 
     match tag_lower.as_str() {
         "cfoutput" => {
@@ -1356,7 +1320,8 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
             });
             if let Some((script, end_tag_pos)) = found {
                 let close_end = find_tag_end(chars, end_tag_pos, len);
-                (script, close_end - start)
+                // The body is the original source: count lines from its start.
+                (format!("{}{}", rmark(tag_end), script), close_end - start)
             } else {
                 // No </cfscript> before EOF. Lucee/ACF reject this at compile time;
                 // record it so the strict entry point surfaces a compile error
@@ -2875,6 +2840,15 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
             }
             if variable.is_some() {
                 opts.push("variable: true".to_string());
+                // The generated assignments below do not run when the call raises;
+                // the names let the handler assign the variables on that path.
+                let literal = |n: &str| format!("\"{}\"", n.trim().replace('"', "\"\""));
+                if let Some(v) = variable.as_ref().filter(|v| !v.contains('#')) {
+                    opts.push(format!("__outvar: {}", literal(v)));
+                }
+                if let Some(e) = error_variable.as_ref().filter(|e| !e.contains('#')) {
+                    opts.push(format!("__errvar: {}", literal(e)));
+                }
             }
 
             // Check for body (stdin input)
@@ -3049,14 +3023,14 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
                     let (sets, proc_result) = (PROC_RESULT_SETS_VAR, PROC_RESULT_VAR);
                     let mut code = String::new();
                     let return_type = if !proc_mode {
-                        cfml_common::query_options::RESULT_SETS_RETURN_TYPE
+                        cfml_source::query_options::RESULT_SETS_RETURN_TYPE
                     } else {
                         // Writing to a String cannot fail.
                         let _ = writeln!(code, "var {sets} = {proc_result}.resultSets;");
                         if want_rc {
-                            cfml_common::query_options::PROC_RESULT_RC_RETURN_TYPE
+                            cfml_source::query_options::PROC_RESULT_RC_RETURN_TYPE
                         } else {
-                            cfml_common::query_options::PROC_RESULT_RETURN_TYPE
+                            cfml_source::query_options::PROC_RESULT_RETURN_TYPE
                         }
                     };
                     query_opts.push(format!("returnType: \"{return_type}\""));
@@ -4775,6 +4749,8 @@ fn cfloop_form_error(msg: &str, consumed: usize) -> (String, usize) {
 
 /// Parse the body of a <cfswitch> tag, scanning for <cfcase> and <cfdefaultcase>
 fn parse_cfswitch_body(body: &str, imports: &mut std::collections::HashMap<String, String>, in_cfoutput: bool) -> String {
+    // `body` starts where the enclosing <cfswitch> tag ends (set by parse_cf_tag).
+    let body_base = NEXT_BASE.with(|n| n.get());
     let mut result = String::new();
     let chars: Vec<char> = body.chars().collect();
     let len = chars.len();
@@ -4801,7 +4777,9 @@ fn parse_cfswitch_body(body: &str, imports: &mut std::collections::HashMap<Strin
                 // Find closing </cfdefaultcase>
                 if let Some(close_pos) = find_closing_tag(&chars, tag_end, len, "cfdefaultcase") {
                     let case_body: String = chars[tag_end..close_pos].iter().collect();
+                    NEXT_BASE.with(|n| n.set(body_base + tag_end));
                     let case_script = tags_to_script_inner(&case_body, imports, in_cfoutput);
+                    result.push_str(&mark_abs('F', body_base + i));
                     result.push_str(&format!("default: \n{}", case_script));
                     let close_end = find_tag_end(&chars, close_pos, len);
                     i = close_end;
@@ -4818,7 +4796,9 @@ fn parse_cfswitch_body(body: &str, imports: &mut std::collections::HashMap<Strin
                 // Find closing </cfcase>
                 if let Some(close_pos) = find_closing_tag(&chars, tag_end, len, "cfcase") {
                     let case_body: String = chars[tag_end..close_pos].iter().collect();
+                    NEXT_BASE.with(|n| n.set(body_base + tag_end));
                     let case_script = tags_to_script_inner(&case_body, imports, in_cfoutput);
+                    result.push_str(&mark_abs('F', body_base + i));
                     // Value can be comma-separated for multiple case values.
                     // `<cfcase value="">` is legal and matches the empty string —
                     // a SINGLE `case "":` value (Mura/Masa's setCookieLegacy uses

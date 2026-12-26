@@ -45,6 +45,7 @@ mod intercepts_varpath;
 mod intercepts_paths;
 mod intercepts_queryscope;
 mod intercepts_otel;
+mod intercepts_pagepool;
 mod intercepts_output;
 mod intercepts_realtime;
 mod intercepts_mcp;
@@ -1042,6 +1043,14 @@ impl BytecodeCache {
         }
     }
 
+    /// Drop every cached program (`pagePoolClear()`). Returns how many were held.
+    pub fn clear(&self) -> usize {
+        let mut entries = self.entries.write();
+        let n = entries.len();
+        entries.clear();
+        n
+    }
+
     /// Insert a freshly compiled program into the cache.
     pub fn insert(&self, path: String, program: BytecodeProgram, mtime: SystemTime) {
         self.insert_measured(path, program, mtime, 0);
@@ -1599,17 +1608,18 @@ fn load_or_compile(
     let needs_tag_parse =
         cfml_compiler::tag_parser::has_cfml_tags(&source_code) || is_template_ext;
     let source_code = if needs_tag_parse {
-        let converted = cfml_compiler::tag_parser::tags_to_script_checked_at(&source_code, path)
+        let converted = cfml_compiler::tag_parser::tags_to_script_marked_at(&source_code, path)
             .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?;
         if std::env::var("RUSTCFML_DUMP_TAGS").is_ok() {
             eprintln!(
                 "=== TAG CONVERTED: {} ===\n{}\n=== END ===",
-                path, converted
+                path,
+                cfml_compiler::tag_parser::strip_source_marks(&converted)
             );
         }
         converted
     } else if source_code.contains(cfml_compiler::tag_parser::FENCE) {
-        cfml_compiler::tag_parser::script_islands_checked_at(&source_code, path)
+        cfml_compiler::tag_parser::script_islands_marked_at(&source_code, path)
             .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?
     } else {
         source_code
@@ -3137,6 +3147,10 @@ pub struct CfmlVirtualMachine {
     pub upload_registry: crate::web::UploadRegistry,
     /// Stack of saved output buffers for cfsavecontent
     pub saved_output_buffers: Vec<String>,
+    /// Output a custom tag's END phase has set aside while the phase writes into a fresh buffer.
+    /// Not a capture (nothing here is ever discarded), so it is not in `saved_output_buffers`; it is
+    /// listed (with the capture depth at that moment) so the root buffer can still be found: `cfflush` and `System.exit` need it.
+    pub(crate) parked_outer_output: Vec<(usize, String)>,
     /// Sink that carries `<cfflush>` output to the client while the request is
     /// still running. Installed by the server; `None` in CLI mode, where a
     /// flush goes straight to stdout. See [`crate::flush`].
@@ -3510,6 +3524,10 @@ pub struct CfmlVirtualMachine {
     /// apply these right after the call returns (same pattern as
     /// `arg_ref_writeback`).
     pending_result_writeback: Option<Vec<(String, CfmlValue)>>,
+    /// Set by `cfexecute` when it throws but Lucee has still assigned its
+    /// `variable` / `errorVariable` (to ""): the call sites then apply
+    /// `pending_result_writeback` on the error path too.
+    writeback_on_error: bool,
     /// Named arguments supplied at a callsite that do not match any declared
     /// param on the callee. Each entry is `(positional_index, name)`. Drained
     /// by the next `execute_function_with_args` so the callee's `arguments`
@@ -6062,6 +6080,7 @@ impl CfmlVirtualMachine {
             http_request_data: None,
             upload_registry: crate::web::UploadRegistry::new(),
             saved_output_buffers: Vec::new(),
+            parked_outer_output: Vec::new(),
             flush_sink: None,
             response_flushed: false,
             flush_interval: None,
@@ -6144,6 +6163,7 @@ impl CfmlVirtualMachine {
             sandbox: false,
             arg_ref_writeback: None,
             pending_result_writeback: None,
+            writeback_on_error: false,
             pending_extra_named_args: None,
             pending_closure_env: None,
             pending_fused_parent: None,
@@ -9219,10 +9239,20 @@ impl CfmlVirtualMachine {
     // fresh error struct. Avoids cloning the whole exception just to compare
     // a message string.
     fn resolve_catch_error_val(&mut self, e: &CfmlError) -> CfmlValue {
+        // The message alone does not identify an exception: `cfexecute` throws
+        // the same message for every failing process and tells them apart by
+        // `detail`, so a stale `last_exception` with another detail must not be
+        // reused.
+        let want_detail = e
+            .extras
+            .as_ref()
+            .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case("detail")))
+            .map(|(_, v)| v.as_string());
         let matched = matches!(
             self.last_exception.as_ref(),
             Some(CfmlValue::Struct(s))
                 if matches!(s.get("message"), Some(CfmlValue::String(msg)) if msg.as_str() == e.message)
+                    && want_detail.as_ref().is_none_or(|d| s.get("detail").is_some_and(|v| v.as_string() == *d))
         );
         if matched {
             // last_exception already holds the right value; clone once for the stack
@@ -9256,6 +9286,15 @@ impl CfmlVirtualMachine {
         event_name: &str,
     ) -> CfmlResult {
         let exc = self.resolve_catch_error_val(&e);
+        // An exception that unwound out of an open capture (`cfsilent`, `cfsavecontent`, an
+        // `output=false` function, a custom tag body) leaves that capture's buffer on the stack, and
+        // the handler would write into it, where `System.exit` (and anything else that looks at the
+        // page's own output) cannot see it. onError runs at the top of the request, so every capture
+        // still open belongs to the failed code: close them, dropping their text as an abandoned
+        // capture's text is dropped.
+        while let Some(outer) = self.saved_output_buffers.pop() {
+            self.output_buffer = outer;
+        }
         match self.call_lifecycle_method(
             template,
             "onError",
@@ -9926,6 +9965,18 @@ impl CfmlVirtualMachine {
             if let Some(state) = self.custom_tag_stack.pop() {
                 self.base_tag_stack.truncate(state.base_tag_depth);
             }
+        }
+    }
+
+    /// Abandon the innermost `n` open output captures: discard each captured
+    /// buffer and restore the enclosing one. A `break`/`continue` jumping out of a `<cfsavecontent>` /
+    /// `<cfsilent>` / query or mail body never reaches its end call, so without
+    /// this the buffer stays open and swallows every later write. The body's
+    /// text is dropped and its `variable=` is never assigned, as in Lucee.
+    pub(crate) fn abandon_captures(&mut self, n: usize) {
+        for _ in 0..n {
+            let Some(outer) = self.saved_output_buffers.pop() else { break };
+            self.output_buffer = outer;
         }
     }
 
@@ -14539,6 +14590,12 @@ impl CfmlVirtualMachine {
                                 if Self::is_control_flow_error(&e) {
                                     return Err(e);
                                 }
+                                if std::mem::take(&mut self.writeback_on_error) {
+                                    if !slots.is_empty() {
+                                        Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                    }
+                                    let _ = self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern);
+                                }
                                 self.pending_result_writeback = None;
                                 // Route error through try-catch mechanism
                                 if let Some(handler) = self.try_stack.pop() {
@@ -15033,6 +15090,14 @@ impl CfmlVirtualMachine {
                                     stack.push(result);
                                 }
                                 Err(e) => {
+                                    if !Self::is_control_flow_error(&e)
+                                        && std::mem::take(&mut self.writeback_on_error)
+                                    {
+                                        if !slots.is_empty() {
+                                            Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                        }
+                                        let _ = self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern);
+                                    }
                                     self.pending_result_writeback = None;
                                     if Self::is_control_flow_error(&e) {
                                         return Err(e);
@@ -15239,6 +15304,12 @@ impl CfmlVirtualMachine {
                             Err(e) => {
                                 if Self::is_control_flow_error(&e) {
                                     return Err(e);
+                                }
+                                if std::mem::take(&mut self.writeback_on_error) {
+                                    if !slots.is_empty() {
+                                        Self::spill_slots_for_writeback(&mut locals, &func.slot_names, &mut slots, &mut slot_blocked);
+                                    }
+                                    let _ = self.apply_pending_result_writeback(&mut locals, &mut inherited_or_param_keys, &mut declared_locals, effective_local_mode_modern);
                                 }
                                 self.pending_result_writeback = None;
                                 if let Some(handler) = self.try_stack.pop() {
@@ -18686,6 +18757,7 @@ impl CfmlVirtualMachine {
                     ops::effect::op_tag_loop_back(self, &mut stack, &mut ip, *body_start);
                 }
                 BytecodeOp::AbandonTagPairs(n) => { ops::effect::op_abandon_tag_pairs(self, *n); }
+                BytecodeOp::AbandonCapture(n) => { ops::effect::op_abandon_capture(self, *n); }
                 BytecodeOp::LineInfo(line, col) => { ops::locals::op_line_info(self, *line, *col); }
 
                 BytecodeOp::CallRustSuperCtor(arg_count) => { ops::locals::op_call_rust_super_ctor(self, &mut stack, &mut locals, *arg_count)?; }
@@ -20038,6 +20110,14 @@ impl CfmlVirtualMachine {
 
             if intercepts_queryscope::handles(&name_lower) {
                 return self.dispatch_query_scope(&name_lower, args);
+            }
+
+            if intercepts_pagepool::handles(&name_lower) {
+                // An application's own `pagePoolClear` wins over the built-in.
+                if let Some(user_func) = self.user_defined_override(parent_locals, &name_lower) {
+                    return self.execute_function_with_args(&user_func, args, Some(parent_locals));
+                }
+                return Ok(self.page_pool_clear());
             }
 
             if intercepts_otel::handles(&name_lower) {
@@ -26049,6 +26129,18 @@ impl CfmlVirtualMachine {
                         let err_target = opts.data_get("errorvariable").map(|v| v.as_string())
                             .filter(|t| !t.trim().is_empty())
                             .map(|t| t.trim().to_string());
+                        // The TAG form assigns the variables itself after the call
+                        // returns, which never happens when the call raises. It names
+                        // them here (`__outvar` / `__errvar`) so that the error path
+                        // can still assign them (to "", as Lucee does).
+                        let named = |key: &str| {
+                            opts.data_get(key)
+                                .map(|v| v.as_string())
+                                .filter(|t| !t.trim().is_empty())
+                                .map(|t| t.trim().to_string())
+                        };
+                        let tag_out_name = named("__outvar");
+                        let tag_err_name = named("__errvar");
                         let body = opts.data_get("body").map(|v| v.as_string());
 
                         // Lucee tokenizes this string shell-style: a quoted
@@ -26064,79 +26156,195 @@ impl CfmlVirtualMachine {
                         };
 
                         self.host_exec_guard("cfexecute()")?;
+                        // Lucee: `timeout` is in seconds, 0 / absent waits forever.
+                        let timeout_ms: u64 = opts
+                            .data_get("timeout")
+                            .and_then(|v| v.as_string().trim().parse::<f64>().ok())
+                            .filter(|t| *t > 0.0)
+                            .map(|t| (t * 1000.0) as u64)
+                            .unwrap_or(0);
+                        let display_cmd = std::iter::once(cmd_name.clone())
+                            .chain(cmd_args.iter().cloned())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let exec_error = |detail: String| {
+                            CfmlError::application("Error invoking external process".to_string())
+                                .with_extras([("detail".to_string(), CfmlValue::string(detail))])
+                        };
                         let mut command = std::process::Command::new(&cmd_name);
                         command.args(&cmd_args);
-                        if body.is_some() {
-                            command.stdin(std::process::Stdio::piped());
-                        }
+                        command.stdin(if body.is_some() {
+                            std::process::Stdio::piped()
+                        } else {
+                            std::process::Stdio::null()
+                        });
                         command.stdout(std::process::Stdio::piped());
                         command.stderr(std::process::Stdio::piped());
+                        // With a timeout, an own process group lets it take the whole
+                        // tree down (`sh -c "sleep 5"` must not leave `sleep` behind).
+                        // Without one the child stays in the server's group: a Ctrl-C
+                        // typed at the terminal reaches it too, and it can still read
+                        // /dev/tty. (The price of the group is that a signal sent to
+                        // the server's group no longer reaches a child that has a
+                        // timeout; it ends at its timeout, or when it finishes.)
+                        #[cfg(unix)]
+                        if timeout_ms > 0 {
+                            use std::os::unix::process::CommandExt;
+                            command.process_group(0);
+                        }
 
-                        match command.spawn() {
-                            Ok(mut child) => {
-                                if let Some(ref stdin_data) = body {
-                                    if let Some(ref mut stdin) = child.stdin {
-                                        use std::io::Write;
-                                        let _ = stdin.write_all(cfml_common::utf16::lossy_java(stdin_data).as_bytes());
-                                    }
-                                    // Drop stdin to signal EOF
-                                    child.stdin.take();
-                                }
-                                match child.wait_with_output() {
-                                    Ok(output) => {
-                                        let stdout =
-                                            String::from_utf8_lossy(&output.stdout).to_string();
-                                        let stderr =
-                                            String::from_utf8_lossy(&output.stderr).to_string();
-                                        if let Some(target) = out_target {
-                                            // Script form: deliver stdout (and
-                                            // stderr, if asked) straight into the
-                                            // caller's scope, matching the tag
-                                            // form's generated assignment. Lucee
-                                            // keeps the trailing newline.
-                                            let mut deliveries =
-                                                vec![(target, CfmlValue::string(stdout))];
-                                            if let Some(et) = err_target {
-                                                deliveries
-                                                    .push((et, CfmlValue::string(stderr)));
-                                            }
-                                            self.pending_result_writeback = Some(deliveries);
-                                            return Ok(CfmlValue::Null);
-                                        } else if has_variable {
-                                            let mut result = ValueMap::default();
-                                            result.insert(
-                                                "output".to_string(),
-                                                CfmlValue::string(stdout),
-                                            );
-                                            result.insert(
-                                                "error".to_string(),
-                                                CfmlValue::string(stderr),
-                                            );
-                                            return Ok(CfmlValue::strukt(result));
-                                        } else {
-                                            cfml_common::utf16::push_joined(&mut self.output_buffer, &stdout);
-                                            return Ok(CfmlValue::Null);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        return Err(CfmlError::runtime(format!(
-                                            "cfexecute: {}",
-                                            e
-                                        )));
-                                    }
-                                }
-                            }
+                        let mut child = match command.spawn() {
+                            Ok(c) => c,
                             Err(e) => {
-                                // Lucee raises this as `application`, and code
-                                // shelling out writes `catch( application e )`.
-                                // As a generic `runtime` error it was uncatchable
-                                // by type. The detail is kept in the message,
-                                // which Lucee does not supply.
-                                return Err(CfmlError::application(format!(
-                                    "Error invoking external process: failed to spawn '{}': {}",
-                                    cmd_name, e
+                                // Lucee raises this as `application`; the detail is
+                                // the Java exception it wraps.
+                                let why = match e.kind() {
+                                    std::io::ErrorKind::NotFound => {
+                                        "error=2, No such file or directory".to_string()
+                                    }
+                                    std::io::ErrorKind::PermissionDenied => {
+                                        "error=13, Permission denied".to_string()
+                                    }
+                                    _ => e.to_string(),
+                                };
+                                return Err(exec_error(format!(
+                                    "java.io.IOException: Cannot run program \"{}\": {}",
+                                    cmd_name, why
                                 )));
                             }
+                        };
+                        if let Some(stdin_data) = body.clone() {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                std::thread::spawn(move || {
+                                    use std::io::Write;
+                                    let _ = stdin.write_all(cfml_common::utf16::lossy_java(&stdin_data).as_bytes());
+                                });
+                            }
+                        }
+                        // Drain both pipes on their own threads, or a chatty child
+                        // fills a pipe and blocks while we wait on it. Each reader
+                        // appends to a shared buffer, so what has arrived can be taken
+                        // even when a pipe never reaches end-of-file (a background
+                        // child the command started still holds it open).
+                        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+                            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+                            let (tx, rx) = std::sync::mpsc::channel::<()>();
+                            let shared = buf.clone();
+                            std::thread::spawn(move || {
+                                if let Some(mut p) = pipe {
+                                    let mut chunk = [0u8; 8192];
+                                    loop {
+                                        match std::io::Read::read(&mut p, &mut chunk) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => shared.lock().unwrap().extend_from_slice(&chunk[..n]),
+                                        }
+                                    }
+                                }
+                                let _ = tx.send(());
+                            });
+                            (buf, rx)
+                        };
+                        let (out_buf, out_rx) = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+                        let (err_buf, err_rx) = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+
+                        let deadline = (timeout_ms > 0)
+                            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+                        let status = loop {
+                            match child.try_wait() {
+                                Ok(Some(st)) => break Ok(st),
+                                Ok(None) => {}
+                                Err(e) => break Err(e),
+                            }
+                            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                                // Kill the whole group, then the child itself, and
+                                // reap it: nothing is left running.
+                                #[cfg(unix)]
+                                {
+                                    let _ = std::process::Command::new("kill")
+                                        .args(["-KILL", "--", &format!("-{}", child.id())])
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .status();
+                                }
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err(CfmlError::application(format!(
+                                    "timeout [{} ms] expired while executing [{}]",
+                                    timeout_ms, display_cmd
+                                )));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        };
+                        let status = match status {
+                            Ok(st) => st,
+                            Err(e) => return Err(exec_error(format!("java.io.IOException: {}", e))),
+                        };
+                        // The command has ended. Wait for each pipe's end-of-file, but
+                        // only while bytes are still arriving: when nothing has come
+                        // for 300 ms, a background child of the command holds the pipe
+                        // open and what we have is all there will be (Lucee returns at
+                        // the command's exit and does the same).
+                        let grab = |buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>, rx: std::sync::mpsc::Receiver<()>| {
+                            let mut seen = usize::MAX;
+                            let mut quiet = 0u32;
+                            loop {
+                                if rx.recv_timeout(std::time::Duration::from_millis(50)).is_ok() {
+                                    break;
+                                }
+                                let now = buf.lock().unwrap().len();
+                                if now == seen {
+                                    quiet += 1;
+                                    if quiet >= 6 {
+                                        break;
+                                    }
+                                } else {
+                                    seen = now;
+                                    quiet = 0;
+                                }
+                            }
+                            let bytes = buf.lock().unwrap().clone();
+                            bytes
+                        };
+                        let stdout = String::from_utf8_lossy(&grab(out_buf, out_rx)).to_string();
+                        let stderr = String::from_utf8_lossy(&grab(err_buf, err_rx)).to_string();
+
+                        // Lucee's rule: a NON-ZERO exit that also wrote to stderr
+                        // is an error (stderr rides in the detail). Its variables
+                        // are still assigned, to "". Any other outcome is not an
+                        // error, whatever the exit code.
+                        if !status.success() && !stderr.is_empty() {
+                            if let Some(target) = out_target.clone().or(tag_out_name) {
+                                let mut deliveries = vec![(target, CfmlValue::string(String::new()))];
+                                if let Some(et) = err_target.clone().or(tag_err_name) {
+                                    deliveries.push((et, CfmlValue::string(String::new())));
+                                }
+                                self.pending_result_writeback = Some(deliveries);
+                                self.writeback_on_error = true;
+                            }
+                            return Err(exec_error(format!(
+                                "lucee.commons.cli.CommandException: {}",
+                                stderr
+                            )));
+                        }
+                        if let Some(target) = out_target {
+                            // Script form: deliver stdout (and stderr, if asked)
+                            // straight into the caller's scope, matching the tag
+                            // form's generated assignment. Lucee keeps the
+                            // trailing newline.
+                            let mut deliveries = vec![(target, CfmlValue::string(stdout))];
+                            if let Some(et) = err_target {
+                                deliveries.push((et, CfmlValue::string(stderr)));
+                            }
+                            self.pending_result_writeback = Some(deliveries);
+                            return Ok(CfmlValue::Null);
+                        } else if has_variable {
+                            let mut result = ValueMap::default();
+                            result.insert("output".to_string(), CfmlValue::string(stdout));
+                            result.insert("error".to_string(), CfmlValue::string(stderr));
+                            return Ok(CfmlValue::strukt(result));
+                        } else {
+                            cfml_common::utf16::push_joined(&mut self.output_buffer, &stdout);
+                            return Ok(CfmlValue::Null);
                         }
                     }
                     return Ok(CfmlValue::Null);
@@ -26812,7 +27020,7 @@ impl CfmlVirtualMachine {
                         }
                         Self::refresh_this_tag(&tag_vars, "end", true, String::new());
 
-                        let outer_output = std::mem::take(&mut self.output_buffer);
+                        self.park_outer_output();
                         self.tag_phase_stack.push(true);
                         let end_result = self.execute_custom_tag_template(&resolved, &frame);
                         self.tag_phase_stack.pop();
@@ -26821,12 +27029,12 @@ impl CfmlVirtualMachine {
                         // clear the signal so it can't leak into a later tag.
                         self.last_exit_method = None;
                         if let Err(e) = end_result {
-                            self.output_buffer = outer_output;
+                            self.output_buffer = self.unpark_outer_output();
                             self.base_tag_stack.truncate(base_depth);
                             return Err(e);
                         }
                         let end_output = std::mem::take(&mut self.output_buffer);
-                        self.output_buffer = outer_output;
+                        self.output_buffer = self.unpark_outer_output();
 
                         if let Some(CfmlValue::Struct(tag_info)) = tag_vars.get("thistag") {
                             if let Some(CfmlValue::String(content)) =
@@ -26987,7 +27195,7 @@ impl CfmlVirtualMachine {
                     );
                     let frame = Self::custom_tag_frame(parent_locals, &state.tag_vars);
 
-                    let outer_output = std::mem::take(&mut self.output_buffer);
+                    self.park_outer_output();
                     self.tag_phase_stack.push(true);
                     let end_result = self.execute_custom_tag_template(&state.template_path, &frame);
                     self.tag_phase_stack.pop();
@@ -26995,7 +27203,7 @@ impl CfmlVirtualMachine {
                         // Put the page's output back before propagating, or
                         // everything rendered before this tag is lost when an
                         // enclosing try/catch resumes.
-                        self.output_buffer = outer_output;
+                        self.output_buffer = self.unpark_outer_output();
                         self.base_tag_stack.truncate(state.base_tag_depth);
                         return Err(e);
                     }
@@ -27004,7 +27212,7 @@ impl CfmlVirtualMachine {
                     // an unrelated tag later in the request.
                     let loop_again = matches!(self.last_exit_method.take().as_deref(), Some("loop"));
                     let end_output = std::mem::take(&mut self.output_buffer);
-                    self.output_buffer = outer_output;
+                    self.output_buffer = self.unpark_outer_output();
 
                     // Emission order, per iteration: generatedContent (as the end
                     // phase may have rewritten it) and then the end phase's own
@@ -33198,6 +33406,9 @@ impl CfmlVirtualMachine {
                     "java.net.inetaddress" => handle_java_inetaddress(&m, all_args, object),
                     "java.net.url" => java_shims::handle_java_url(&m, all_args, object),
                     "java.io.file" => handle_java_file(&m, all_args, object),
+                    "java.lang.system" if matches!(m.as_str(), "exit") => {
+                        self.java_system_exit(all_args)
+                    }
                     "java.lang.system" => handle_java_system(&m, all_args, object),
                     "java.lang.system.out" | "java.lang.system.err" => {
                         java_shims::handle_java_printstream(&m, all_args, object)
@@ -39465,6 +39676,21 @@ impl CfmlVirtualMachine {
                 g.class.static_scope.clone(),
             )
         };
+        // `this.FLAGS = [...]` REPLACES the member function `flags` of the public
+        // scope (Lucee). The lookup above then fell through to the same-named
+        // function in `variables`, which is not reachable as a member: calling it
+        // through the instance is an error, as on Lucee.
+        if func.is_some() {
+            if let Some(member) = this_members.get_ci(method_key) {
+                if !matches!(member, CfmlValue::Function(_)) {
+                    return Err(CfmlError::expression(format!(
+                        "Member [{}] of component [{}] is not a function",
+                        method,
+                        inst.read().class.name
+                    )));
+                }
+            }
+        }
         // Only the fallback paths below (no resolvable method) need to know
         // whether the class defines onMissingMethod; a direct dispatch — the
         // common case — must not pay a case-insensitive probe for it.
@@ -43728,6 +43954,16 @@ impl CfmlVirtualMachine {
             scope_vars(parent_map.get(&*cfml_common::key::well_known::VARIABLES).cloned());
         let child_vars: ValueMap =
             scope_vars(child_map.get(&*cfml_common::key::well_known::VARIABLES));
+        // Names the CHILD's own pseudo-constructor left holding a non-function
+        // value in `variables` (`variables.FLAGS = [...]` next to a function
+        // `flags()`): that assignment REPLACED the function in the child's own
+        // `variables` scope, as it does without a parent (Lucee). The method
+        // re-registration below must not put the function back over it.
+        let child_data_over_fn: std::collections::HashSet<String> = child_vars
+            .iter()
+            .filter(|(_, v)| !matches!(v, CfmlValue::Function(_)))
+            .map(|(k, _)| k.as_str().to_lowercase())
+            .collect();
         if !parent_vars.is_empty() || !child_vars.is_empty() {
             let mut merged_vars = parent_vars;
             for (k, v) in child_vars {
@@ -43844,7 +44080,10 @@ impl CfmlVirtualMachine {
             parent_map.insert(k.clone(), v.clone());
             // Also update __variables when child overrides a method, so
             // unqualified calls within CFC methods resolve to the override
-            if matches!(v, CfmlValue::Function(_)) && !is_engine_function_name(k.as_str()) {
+            if matches!(v, CfmlValue::Function(_))
+                && !is_engine_function_name(k.as_str())
+                && !child_data_over_fn.contains(&k.to_lowercase())
+            {
                 if let Some(vars) = parent_map.get_mut(&*cfml_common::key::well_known::VARIABLES).and_then(|v| v.as_cfml_struct()) {
                     // A plain insert overwrites a same-cased entry in place. Only
                     // a DIFFERENTLY-cased ancestor entry needs removing first (so
@@ -50024,6 +50263,7 @@ fn stack_effect(op: &BytecodeOp) -> (usize, usize) {
         // Stands in for the trailing `Pop` of the end call it follows.
         BytecodeOp::TagLoopBack(_) => (0, 1),
         BytecodeOp::AbandonTagPairs(_) => (0, 0),
+        BytecodeOp::AbandonCapture(_) => (0, 0),
     }
 }
 

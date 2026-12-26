@@ -1,0 +1,18 @@
+[package]
+name = "cfml-tags"
+description = "The CFML tag front end of RustCFML: lowers <cf...> tag source (and tag islands inside script) to CFScript text for cfml-script."
+keywords = ["cfml", "coldfusion", "parser", "rustcfml"]
+categories = ["parser-implementations", "compilers"]
+readme = "../../README.md"
+documentation = "https://docs.rs/cfml-tags"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+# Not published to crates.io — RustCFML ships as binaries (see cfml-compiler).
+publish = false
+
+[dependencies]
+cfml-source = { workspace = true }

@@ -1546,6 +1546,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "cfml-ast"
+version = "0.769.0"
+dependencies = [
+ "cfml-source",
+]
+
+[[package]]
 name = "cfml-codegen"
 version = "0.769.0"
 dependencies = [
@@ -1558,6 +1565,7 @@ dependencies = [
 name = "cfml-common"
 version = "0.769.0"
 dependencies = [
+ "cfml-source",
  "chrono",
  "chrono-tz",
  "iana-time-zone",
@@ -1574,7 +1582,11 @@ dependencies = [
 name = "cfml-compiler"
 version = "0.769.0"
 dependencies = [
+ "cfml-ast",
  "cfml-common",
+ "cfml-script",
+ "cfml-source",
+ "cfml-tags",
 ]
 
 [[package]]
@@ -1612,6 +1624,18 @@ dependencies = [
  "regex",
  "scraper",
 ]
+
+[[package]]
+name = "cfml-script"
+version = "0.769.0"
+dependencies = [
+ "cfml-ast",
+ "cfml-source",
+]
+
+[[package]]
+name = "cfml-source"
+version = "0.769.0"
 
 [[package]]
 name = "cfml-stdlib"
@@ -1678,6 +1702,13 @@ dependencies = [
  "ureq",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "cfml-tags"
+version = "0.769.0"
+dependencies = [
+ "cfml-source",
 ]
 
 [[package]]

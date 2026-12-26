@@ -3,7 +3,7 @@
 //! untrusted CFML source, so unbounded expression recursion is a denial of
 //! service (a few hundred bytes of `((((...))))` crashes the host).
 
-use cfml_compiler::parser::Parser;
+use cfml_script::parser::Parser;
 
 fn parse_on_stack(source: String) -> bool {
     // 8 MiB matches the default main-thread stack. Without a depth bound this
@@ -33,13 +33,11 @@ fn deeply_nested_expression_does_not_overflow_stack() {
 #[test]
 fn normal_expressions_still_parse() {
     // A realistic nested expression, well under the limit, must still parse.
-    // (Tag source goes through the tag preprocessor first, as everywhere else:
-    // fed raw to the script parser it only "parsed" because a primary expression
-    // at end of input re-read the previous token.)
-    let script = |src: &str| cfml_compiler::tag_parser::tags_to_script_checked(src).expect("tags convert");
-    let mut p = Parser::new(script("<cfset x = (1 + 2) * (3 - 4) / (5 + 6)>"));
+    // (Script source: fed tag source, the script parser only "parsed" because a
+    // primary expression at end of input re-read the previous token.)
+    let mut p = Parser::new("x = (1 + 2) * (3 - 4) / (5 + 6);".to_string());
     assert!(p.parse().is_ok());
 
-    let mut p2 = Parser::new(script(&format!("<cfset y = {}1{}>", "(".repeat(30), ")".repeat(30))));
+    let mut p2 = Parser::new(format!("y = {}1{};", "(".repeat(30), ")".repeat(30)));
     assert!(p2.parse().is_ok(), "30-deep nesting is under the limit");
 }

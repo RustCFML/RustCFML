@@ -7,7 +7,7 @@
 //! Keys are emitted as `("" & <expr>)` so a bare identifier from `#n#` is a
 //! computed key, not a literal struct-key name.
 
-use cfml_compiler::tag_parser::tags_to_script;
+use cfml_tags::tag_parser::tags_to_script;
 
 #[test]
 fn static_name_still_string_key() {

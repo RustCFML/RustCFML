@@ -1,6 +1,6 @@
 //! CFML Abstract Syntax Tree
 
-use cfml_common::position::SourceLocation;
+use cfml_source::position::SourceLocation;
 
 #[derive(Debug, Clone)]
 pub enum CfmlNode {
@@ -89,34 +89,6 @@ pub struct Param {
     pub annotations: Vec<(String, String)>,
 }
 
-impl Param {
-    /// The value `getMetaData()` reports for this parameter's `default` key, or
-    /// `None` when the parameter has no default (the key is then absent, as it
-    /// is on Lucee).
-    ///
-    /// A LITERAL default is reported as its value, preserving the declared type
-    /// — `someParam="test"` reports the string `test`, `anotherParam=false` the
-    /// boolean `false`, `b=7` the number `7`. Anything the engine must evaluate
-    /// at call time (`a=now()`, `b=[1,2]`, `c={x:1}`) has no value to report at
-    /// reflection time, and Lucee reports the fixed marker string
-    /// `[runtime expression]` rather than the source text. Verified against
-    /// Lucee 7.1.0.204 (GH #399).
-    pub fn metadata_default(&self) -> Option<cfml_common::dynamic::CfmlValue> {
-        use cfml_common::dynamic::CfmlValue;
-        let expr = self.default.as_ref()?;
-        Some(match expr {
-            Expression::Literal(lit) => match &lit.value {
-                LiteralValue::Null => CfmlValue::Null,
-                LiteralValue::Bool(b) => CfmlValue::Bool(*b),
-                LiteralValue::Int(i) => CfmlValue::Int(*i),
-                LiteralValue::Double(d) => CfmlValue::Double(*d),
-                LiteralValue::String(s) => CfmlValue::string(s.clone()),
-            },
-            _ => CfmlValue::string("[runtime expression]".to_string()),
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessModifier {
     Public,
@@ -198,13 +170,22 @@ pub struct If {
     pub then_branch: Vec<Statement>,
     pub else_if: Vec<ElseIf>,
     pub else_branch: Option<Vec<Statement>>,
+    /// The `else` keyword of the terminal `else`, when there is one.
+    pub else_location: Option<SourceLocation>,
     pub location: SourceLocation,
+    /// Scaffolding the tag lowering made up (a `cfparam` default test, a lock's
+    /// acquire test), not a decision in the user's source: it is not measured
+    /// for branch coverage.
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct ElseIf {
     pub condition: Expression,
     pub body: Vec<Statement>,
+    /// From the `else if` / `elseif` keyword. Each arm of a decision has a
+    /// location of its own, so a consumer can attribute execution to the arm.
+    pub location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +193,8 @@ pub struct Switch {
     pub expression: Expression,
     pub cases: Vec<SwitchCase>,
     pub default_case: Option<Vec<Statement>>,
+    /// The `default` label, when there is one.
+    pub default_location: Option<SourceLocation>,
     pub location: SourceLocation,
 }
 
@@ -219,6 +202,8 @@ pub struct Switch {
 pub struct SwitchCase {
     pub values: Vec<Expression>,
     pub body: Vec<Statement>,
+    /// From the `case` keyword.
+    pub location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
@@ -273,7 +258,11 @@ pub struct Try {
     pub body: Vec<Statement>,
     pub catches: Vec<Catch>,
     pub finally_body: Option<Vec<Statement>>,
+    /// The `finally` keyword, when there is one.
+    pub finally_location: Option<SourceLocation>,
     pub location: SourceLocation,
+    /// Lowering scaffolding, as for [`If::generated`].
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +270,8 @@ pub struct Catch {
     pub var_type: Option<String>,
     pub var_name: String,
     pub body: Vec<Statement>,
+    /// From the `catch` keyword.
+    pub location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
@@ -577,4 +568,15 @@ pub struct This {
 #[derive(Debug, Clone)]
 pub struct Super {
     pub location: SourceLocation,
+}
+
+impl TryFrom<CfmlNode> for Statement {
+    type Error = ();
+
+    fn try_from(node: CfmlNode) -> Result<Self, Self::Error> {
+        match node {
+            CfmlNode::Statement(s) => Ok(s),
+            _ => Err(()),
+        }
+    }
 }

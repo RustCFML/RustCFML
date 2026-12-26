@@ -1,17 +1,36 @@
 //! CFML Lexer - Tokenizes CFML source code
 
 use crate::token::Token;
-use cfml_common::position::{Position, SourceLocation};
+use cfml_source::position::{Position, SourceLocation};
+
+/// A source mark planted by the tag preprocessor (see `cfml_source::marks::MARK_START`),
+/// stripped from the char stream: from `at` (a char index into the stripped
+/// text) the lexer reports `line`/`column`/`off`, frozen or counting on.
+#[derive(Debug, Clone, Copy)]
+struct SourceMark {
+    at: usize,
+    line: usize,
+    column: usize,
+    off: usize,
+    frozen: bool,
+}
 
 pub struct Lexer {
     source: Vec<char>,
     pos: usize,
     line: usize,
     column: usize,
+    /// Offset reported in positions. Equals `pos` unless source marks remap it.
+    off: usize,
+    /// While true, chars do not move `line`/`column`/`off` (generated code).
+    frozen: bool,
+    marks: Vec<SourceMark>,
+    next_mark: usize,
     tokens: Vec<TokenWithLoc>,
     /// Start position of the current token being scanned
     token_start_line: usize,
     token_start_column: usize,
+    token_start_offset: usize,
     /// Javadoc (`/** ... */`) comments captured during scanning, each paired
     /// with the index of the token it immediately precedes (`tokens.len()` at
     /// capture time). The parser consults this to attach `@annotations` to the
@@ -57,17 +76,76 @@ impl Lexer {
         // quarter of the byte length and doubles twice for ASCII source,
         // allocating ~1.75x the buffer and copying it along the way.
         let mut chars: Vec<char> = Vec::with_capacity(source.len());
-        chars.extend(source.chars());
+        let mut marks = Vec::new();
+        if source.contains(cfml_source::marks::MARK_START) {
+            Self::strip_marks(&source, &mut chars, &mut marks);
+        } else {
+            chars.extend(source.chars());
+        }
         Self {
             source: chars,
             pos: 0,
             line: 1,
             column: 1,
+            off: 0,
+            frozen: false,
+            marks,
+            next_mark: 0,
             tokens,
             token_start_line: 1,
             token_start_column: 1,
+            token_start_offset: 0,
             doc_comments: Vec::new(),
             raw_spellings: Vec::new(),
+        }
+    }
+
+    /// Split `source` into plain chars and the marks it carries. A malformed
+    /// mark is dropped silently rather than failing the lex.
+    fn strip_marks(source: &str, chars: &mut Vec<char>, marks: &mut Vec<SourceMark>) {
+        use cfml_source::marks::{MARK_END, MARK_START};
+        let mut it = source.chars();
+        while let Some(c) = it.next() {
+            if c != MARK_START {
+                chars.push(c);
+                continue;
+            }
+            let mut body = String::new();
+            for m in it.by_ref() {
+                if m == MARK_END {
+                    break;
+                }
+                body.push(m);
+            }
+            let mut ch = body.chars();
+            let Some(mode) = ch.next() else { continue };
+            let nums: Vec<usize> = ch.as_str().split(':').filter_map(|n| n.parse().ok()).collect();
+            if let [line, column, off] = nums[..] {
+                marks.push(SourceMark { at: chars.len(), line, column, off, frozen: mode == 'F' });
+            }
+        }
+    }
+
+    /// Apply every mark located at or before the next unread char.
+    fn apply_marks(&mut self) {
+        while let Some(m) = self.marks.get(self.next_mark) {
+            if m.at > self.pos {
+                break;
+            }
+            self.line = m.line;
+            self.column = m.column;
+            self.off = m.off;
+            self.frozen = m.frozen;
+            self.next_mark += 1;
+        }
+    }
+
+    /// Column and offset of the char just consumed (the token's first char).
+    fn prev_char_start(&self) -> (usize, usize) {
+        if self.frozen {
+            (self.column, self.off)
+        } else {
+            (self.column - 1, self.off - 1)
         }
     }
 
@@ -87,16 +165,22 @@ impl Lexer {
         while !self.is_at_end() {
             self.scan_token();
         }
+        self.apply_marks();
         self.tokens.push(TokenWithLoc {
             token: Token::Eof,
             location: SourceLocation::new(
-                Position::new(self.line, self.column),
-                Position::new(self.line, self.column),
+                self.here(),
+                self.here(),
             ),
         });
         // Moved out, not cloned: the clone deep-copied every token's String a
         // second time and the originals were dropped with the lexer.
         std::mem::take(&mut self.tokens)
+    }
+
+    /// Position of the next unread char.
+    fn here(&self) -> Position {
+        Position::at(self.line, self.column, self.off)
     }
 
     fn is_at_end(&self) -> bool {
@@ -140,8 +224,15 @@ impl Lexer {
     }
 
     fn advance(&mut self) -> char {
+        if self.next_mark < self.marks.len() {
+            self.apply_marks();
+        }
         let c = self.current();
         self.pos += 1;
+        if self.frozen {
+            return c;
+        }
+        self.off += 1;
         // Count a new line on LF, and on a *bare* CR (classic-Mac endings).
         // In CRLF the CR is skipped here and the following LF does the count,
         // so the pair increments the line exactly once and pos is never
@@ -157,15 +248,19 @@ impl Lexer {
 
     fn add_token(&mut self, token: Token) {
         let location = SourceLocation::new(
-            Position::new(self.token_start_line, self.token_start_column),
-            Position::new(self.line, self.column),
+            Position::at(self.token_start_line, self.token_start_column, self.token_start_offset),
+            self.here(),
         );
         self.tokens.push(TokenWithLoc { token, location });
     }
 
     fn scan_token(&mut self) {
+        if self.next_mark < self.marks.len() {
+            self.apply_marks();
+        }
         self.token_start_line = self.line;
         self.token_start_column = self.column;
+        self.token_start_offset = self.off;
         let c = self.advance();
 
         match c {
@@ -445,6 +540,7 @@ impl Lexer {
     fn string(&mut self, quote: char) {
         let start_line = self.line;
         let start_column = self.column;
+        let start_offset = self.off;
 
         // Handle #expr# interpolation in both single and double-quoted strings
         {
@@ -486,6 +582,7 @@ impl Lexer {
                     // Start of interpolation expression
                     let hash_line = self.line;
                     let hash_column = self.column;
+                    let hash_offset = self.off;
                     has_interpolation = true;
                     if !current_str.is_empty() {
                         parts.push((false, current_str.clone()));
@@ -526,8 +623,8 @@ impl Lexer {
                                     "Unterminated '#' interpolation in string: a '#' opened an interpolation that was never closed before the end of the string literal. Escape a literal hash as '##'."
                                 )),
                                 location: SourceLocation::new(
-                                    Position::new(hash_line, hash_column),
-                                    Position::new(self.line, self.column),
+                                    Position::at(hash_line, hash_column, hash_offset),
+                                    self.here(),
                                 ),
                             });
                             self.advance(); // consume the closing quote
@@ -543,8 +640,8 @@ impl Lexer {
                                 "Unterminated '#' interpolation in string: a '#' opened an interpolation that was never closed before end of file. Escape a literal hash as '##'."
                             )),
                             location: SourceLocation::new(
-                                Position::new(hash_line, hash_column),
-                                Position::new(self.line, self.column),
+                                Position::at(hash_line, hash_column, hash_offset),
+                                self.here(),
                             ),
                         });
                         return;
@@ -571,8 +668,8 @@ impl Lexer {
                 self.tokens.push(TokenWithLoc {
                     token: Token::InterpolatedStringStart,
                     location: SourceLocation::new(
-                        Position::new(start_line, start_column),
-                        Position::new(self.line, self.column),
+                        Position::at(start_line, start_column, start_offset),
+                        self.here(),
                     ),
                 });
                 for (is_expr, content) in parts {
@@ -580,16 +677,16 @@ impl Lexer {
                         self.tokens.push(TokenWithLoc {
                             token: Token::InterpolatedExpr(content),
                             location: SourceLocation::new(
-                                Position::new(start_line, start_column),
-                                Position::new(self.line, self.column),
+                                Position::at(start_line, start_column, start_offset),
+                                self.here(),
                             ),
                         });
                     } else {
                         self.tokens.push(TokenWithLoc {
                             token: Token::String(content),
                             location: SourceLocation::new(
-                                Position::new(start_line, start_column),
-                                Position::new(self.line, self.column),
+                                Position::at(start_line, start_column, start_offset),
+                                self.here(),
                             ),
                         });
                     }
@@ -597,8 +694,8 @@ impl Lexer {
                 self.tokens.push(TokenWithLoc {
                     token: Token::InterpolatedStringEnd,
                     location: SourceLocation::new(
-                        Position::new(start_line, start_column),
-                        Position::new(self.line, self.column),
+                        Position::at(start_line, start_column, start_offset),
+                        self.here(),
                     ),
                 });
             } else {
@@ -606,8 +703,8 @@ impl Lexer {
                 self.tokens.push(TokenWithLoc {
                     token: Token::String(current_str),
                     location: SourceLocation::new(
-                        Position::new(start_line, start_column),
-                        Position::new(self.line, self.column),
+                        Position::at(start_line, start_column, start_offset),
+                        self.here(),
                     ),
                 });
             }
@@ -682,7 +779,7 @@ impl Lexer {
     }
 
     fn number(&mut self, first: char) {
-        let start_column = self.column - 1;
+        let (start_column, start_offset) = self.prev_char_start();
         let mut value = String::new();
         value.push(first);
 
@@ -729,14 +826,14 @@ impl Lexer {
         self.tokens.push(TokenWithLoc {
             token,
             location: SourceLocation::new(
-                Position::new(self.line, start_column),
-                Position::new(self.line, self.column),
+                Position::at(self.line, start_column, start_offset),
+                self.here(),
             ),
         });
     }
 
     fn identifier(&mut self, first: char) {
-        let start_column = self.column - 1;
+        let (start_column, start_offset) = self.prev_char_start();
         let mut value = String::new();
         value.push(first);
 
@@ -777,8 +874,8 @@ impl Lexer {
         self.tokens.push(TokenWithLoc {
             token,
             location: SourceLocation::new(
-                Position::new(self.line, start_column),
-                Position::new(self.line, self.column),
+                Position::at(self.line, start_column, start_offset),
+                self.here(),
             ),
         });
     }
