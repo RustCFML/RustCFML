@@ -21,8 +21,26 @@
 //! the existing unwinding (`AbandonTagPairs` for break/continue, the frame-exit
 //! backstop for return/abort, the try handler's depths for a throw) already
 //! drops an abandoned extension tag correctly.
+//!
+//! A tag may declare a START hook, run by `__cftag_start` before the body in
+//! the caller's frame (`<cfdocumentitem>` sets `cfdocument` there for the body
+//! to read). Its handler, run by `__cftag_end`, may ask for the body to run
+//! again (`ctx.repeat_body()`): the tag is re-armed exactly as a custom tag's
+//! `<cfexit method="loop">` re-arms, and the `TagLoopBack` codegen emits after
+//! every `__cftag_end()` rewinds to the body.
 
 use super::*;
+
+/// The handler call in progress, for `ctx.repeat_body()` and `ctx.body_pass()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExtTagCall {
+    /// Which pass of the body just ended, from 1.
+    pub(crate) pass: u32,
+    /// Written with a body: only such a tag can repeat it.
+    pub(crate) has_body: bool,
+    /// The handler asked for another pass.
+    pub(crate) repeat: bool,
+}
 
 /// Names this module handles. Every one returns — there is no fall-through.
 #[inline]
@@ -44,8 +62,10 @@ pub(crate) struct ExtTagRun {
     /// itself on, and how many characters of the parent's body had been
     /// generated when it started.
     parent: Option<(usize, usize)>,
-    /// Child records, in execution order.
+    /// Child records of the current pass, in execution order.
     children: Vec<CfmlValue>,
+    /// Which pass of the body this is, from 1 (see `ctx.repeat_body()`).
+    pass: u32,
 }
 
 impl CfmlVirtualMachine {
@@ -56,13 +76,13 @@ impl CfmlVirtualMachine {
         parent_locals: &ValueMap,
     ) -> CfmlResult {
         match name_lower {
-            "__cftag_start" => self.ext_tag_start(args),
+            "__cftag_start" => self.ext_tag_start(args, parent_locals),
             "__cftag_end" => self.ext_tag_end(parent_locals),
             _ => Err(intercepts_common::unhandled()),
         }
     }
 
-    fn ext_tag_start(&mut self, args: Vec<CfmlValue>) -> CfmlResult {
+    fn ext_tag_start(&mut self, args: Vec<CfmlValue>, parent_locals: &ValueMap) -> CfmlResult {
         let mut args = args.into_iter();
         let name = args.next().map(|v| v.as_string().to_lowercase()).unwrap_or_default();
         let attributes = Self::merge_attribute_collection(
@@ -120,6 +140,14 @@ impl CfmlVirtualMachine {
             }
         };
 
+        // The start hook runs in the caller's frame before anything is pushed,
+        // so an error from it leaves no half-open tag behind, and anything it
+        // writes lands where the tag stands, ahead of the body.
+        if let Some(start) = tag.start {
+            let _vm = foreign::VmScope::new(self, Some(parent_locals));
+            start.call(vec![attributes.clone()])?;
+        }
+
         self.saved_output_buffers.push(std::mem::take(&mut self.output_buffer));
         let body_depth = self.saved_output_buffers.len();
         self.custom_tag_stack.push(CustomTagState {
@@ -134,6 +162,7 @@ impl CfmlVirtualMachine {
                 body_depth,
                 parent,
                 children: Vec::new(),
+                pass: 1,
             })),
         });
         Ok(CfmlValue::Null)
@@ -142,29 +171,54 @@ impl CfmlVirtualMachine {
     fn ext_tag_end(&mut self, parent_locals: &ValueMap) -> CfmlResult {
         let body = std::mem::take(&mut self.output_buffer);
         self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
-        let state = self.custom_tag_stack.pop();
-        let Some((attributes, run)) = state.and_then(|s| s.ext_tag.map(|r| (s.attributes, r)))
-        else {
+        let Some(mut state) = self.custom_tag_stack.pop().filter(|s| s.ext_tag.is_some()) else {
             return Err(CfmlError::runtime(
                 "__cftag_end without a matching extension tag start".to_string(),
             ));
         };
-        let run = *run;
+        let attributes = state.attributes.clone();
+        let mut run = *state.ext_tag.take().expect("checked above");
         let tag = run.tag;
 
         let body_value =
             if run.has_body { CfmlValue::string(body) } else { CfmlValue::Null };
+        let mut repeat = false;
         let result = match tag.handler {
             Some(handler) => {
-                let _vm = foreign::VmScope::new(self, Some(parent_locals));
-                handler.call(vec![
-                    attributes.clone(),
-                    body_value.clone(),
-                    CfmlValue::array(run.children),
-                ])?
+                let outer = self.ext_tag_call.replace(ExtTagCall {
+                    pass: run.pass,
+                    has_body: run.has_body,
+                    repeat: false,
+                });
+                let called = {
+                    let _vm = foreign::VmScope::new(self, Some(parent_locals));
+                    handler.call(vec![
+                        attributes.clone(),
+                        body_value.clone(),
+                        CfmlValue::array(std::mem::take(&mut run.children)),
+                    ])
+                };
+                repeat = std::mem::replace(&mut self.ext_tag_call, outer)
+                    .is_some_and(|call| call.repeat);
+                called?
             }
             None => CfmlValue::Null,
         };
+
+        if repeat {
+            // Re-arm for another body pass, as `<cfexit method="loop">` does for
+            // a custom tag: the same tag state goes back with a fresh capture
+            // buffer and no children, and the `TagLoopBack` codegen emitted
+            // right after this call rewinds to the body. This pass's result is
+            // discarded: no write-back and no record on the parent.
+            run.pass += 1;
+            self.saved_output_buffers.push(std::mem::take(&mut self.output_buffer));
+            run.body_depth = self.saved_output_buffers.len();
+            state.ext_tag = Some(Box::new(run));
+            self.custom_tag_stack.push(state);
+            self.pending_tag_loop = true;
+            return Ok(CfmlValue::Null);
+        }
 
         // The writes the handler asked for, checked before any is applied so a
         // refused one leaves the caller untouched.

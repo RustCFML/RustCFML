@@ -602,6 +602,8 @@ fn a_declaration_from_before_drivers_existed_is_not_read_past_its_end() {
         driver_count: 99,
         tags: usize::MAX as *const abi::TagDecl,
         tag_count: 99,
+        tag_starts: usize::MAX as *const abi::TagStartDecl,
+        tag_start_count: 99,
     };
 
     let m = unsafe { foreign::adopt(&decl, "legacy.rcx", CfmlValue::Null) }
@@ -638,11 +640,60 @@ fn a_declaration_from_before_tags_existed_is_not_read_past_its_end() {
         driver_count: 0,
         tags: usize::MAX as *const abi::TagDecl,
         tag_count: 99,
+        tag_starts: usize::MAX as *const abi::TagStartDecl,
+        tag_start_count: 99,
     };
 
     let m = unsafe { foreign::adopt(&decl, "pretags.rcx", CfmlValue::Null) }
         .expect("a pre-tags declaration must still load");
     assert!(m.tags.is_empty(), "fields past `size` must not be read");
+}
+
+/// The same for an extension built after tags but before start hooks: its
+/// tags load without one, and the start-hook fields past its end are not read.
+#[test]
+fn a_declaration_from_before_tag_start_hooks_is_not_read_past_its_end() {
+    use cfml_module_abi as abi;
+
+    // A tag with no handler, so no function signature is needed here.
+    let tags = [abi::TagDecl {
+        name: abi::StrRef::new("report"),
+        handler: None,
+        body: abi::tag_body::OPTIONAL,
+        parent: abi::StrRef::new(""),
+        writeback: abi::StrRef::new(""),
+    }];
+
+    let pre_starts_size =
+        std::mem::offset_of!(abi::ModuleDecl, tag_count) + std::mem::size_of::<usize>();
+    assert!(pre_starts_size < std::mem::size_of::<abi::ModuleDecl>());
+
+    let decl = abi::ModuleDecl {
+        size: pre_starts_size,
+        abi_major: abi::ABI_MAJOR,
+        tier: abi::tier::VALUES,
+        name: abi::StrRef::new("prestarts"),
+        version: abi::StrRef::new("0.0.1"),
+        target: abi::StrRef::new(abi::TARGET),
+        on_load: None,
+        bifs: std::ptr::null(),
+        bif_count: 0,
+        classes: std::ptr::null(),
+        class_count: 0,
+        qoq_fns: std::ptr::null(),
+        qoq_fn_count: 0,
+        drivers: std::ptr::null(),
+        driver_count: 0,
+        tags: tags.as_ptr(),
+        tag_count: tags.len(),
+        tag_starts: usize::MAX as *const abi::TagStartDecl,
+        tag_start_count: 99,
+    };
+
+    let m = unsafe { foreign::adopt(&decl, "prestarts.rcx", CfmlValue::Null) }
+        .expect("a pre-start-hooks declaration must still load");
+    assert_eq!(m.tags.len(), 1, "its tags are read");
+    assert!(m.tags[0].start.is_none(), "fields past `size` must not be read");
 }
 
 

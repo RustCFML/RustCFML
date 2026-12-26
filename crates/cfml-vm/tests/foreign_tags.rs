@@ -113,6 +113,74 @@ fn document_tag<'a>(
     Ok(out)
 }
 
+thread_local! {
+    /// What each pass of a repeating tag's body output, until its last pass.
+    static PASSES: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Start hook of `<cfreport times="n">`: `variables.cfrepeat = { n: 1, times }`
+/// for the body to read, and a count of how often the hook ran in
+/// `variables.starts`. `fail` makes it throw before the body.
+fn repeat_start<'a>(ctx: &'a Ctx, attributes: Value<'a>) -> Result<()> {
+    if attributes.has_key("fail") {
+        return Err(rustcfml_module::Error::new("start refused"));
+    }
+    let vars = ctx.scope("variables");
+    let info = ctx.strukt();
+    info.put("n", ctx.int(1))?;
+    info.put("times", attributes.key("times"))?;
+    vars.set("cfrepeat", info)?;
+    let starts = if vars.has("starts")? { vars.get("starts")?.as_i64()? } else { 0 };
+    vars.set("starts", ctx.int(starts + 1))?;
+    PASSES.with(|p| p.borrow_mut().push(Vec::new()));
+    Ok(())
+}
+
+/// `<cfreport times="n">` runs its body n times, `cfrepeat.n` counting from 1,
+/// and outputs (or writes to `name`) the passes joined with `|`, plus how many
+/// children the last pass had: `a|b|c#0`.
+fn repeat_tag<'a>(
+    ctx: &'a Ctx,
+    attributes: Value<'a>,
+    body: Option<Value<'a>>,
+    children: Value<'a>,
+) -> Result<Value<'a>> {
+    let pass = ctx.body_pass();
+    let times = attributes.key("times").as_i64()? as u32;
+    PASSES.with(|p| {
+        if let Some(top) = p.borrow_mut().last_mut() {
+            top.push(body.map(|b| b.to_string()).unwrap_or_default());
+        }
+    });
+    if pass < times {
+        ctx.scope("variables").get("cfrepeat")?.put("n", ctx.int(i64::from(pass) + 1))?;
+        ctx.repeat_body()?;
+        // Discarded: a repeating pass writes nothing back.
+        let out = ctx.strukt();
+        out.put("name", ctx.string("from a repeating pass"))?;
+        return Ok(out);
+    }
+    let joined = PASSES.with(|p| p.borrow_mut().pop().unwrap_or_default()).join("|");
+    let summary = format!("{joined}#{}", children.to_vec()?.len());
+    if !attributes.has_key("name") {
+        ctx.write_output(&summary)?;
+    }
+    let out = ctx.strukt();
+    out.put("name", ctx.string(summary))?;
+    Ok(out)
+}
+
+/// A handler that asks to repeat although its tag has no body.
+fn bad_repeat_tag<'a>(
+    ctx: &'a Ctx,
+    _attributes: Value<'a>,
+    _body: Option<Value<'a>>,
+    _children: Value<'a>,
+) -> Result<Value<'a>> {
+    ctx.repeat_body()?;
+    Ok(ctx.null())
+}
+
 module! {
     name: "tagtest",
     version: "1.0.0",
@@ -123,6 +191,14 @@ module! {
         "document"        => document_tag { body: Required, writeback: ["name"] },
         "documentitem"    => noop_tag { parent: "document" },
         "documentsection" => noop_tag { parent: "document", body: Optional },
+        "report"          => repeat_tag { writeback: ["name"] },
+        "reportparam"     => noop_tag { parent: "report", body: None },
+        "pagerepeat"      => repeat_tag { parent: "document" },
+        "schedule"        => bad_repeat_tag { body: None },
+    },
+    tag_starts: {
+        "report"     => repeat_start,
+        "pagerepeat" => repeat_start,
     },
 }
 
@@ -232,7 +308,9 @@ fn catching(body: &str) -> String {
 #[test]
 fn the_tags_are_adopted_with_their_rules() {
     let m = load();
-    assert_eq!(m.tags.len(), 5);
+    assert_eq!(m.tags.len(), 9);
+    assert!(m.tags.iter().find(|t| t.name == "report").unwrap().start.is_some());
+    assert!(m.tags.iter().find(|t| t.name == "pdf").unwrap().start.is_none());
     let pdf = m.tags.iter().find(|t| t.name == "pdf").unwrap();
     assert_eq!(pdf.body, foreign::TagBody::Optional);
     assert_eq!(pdf.writeback, &["name"]);
@@ -506,4 +584,79 @@ fn a_refused_response_header_applies_nothing_and_is_catchable() {
     assert_eq!(sent.content_type, None);
     assert!(sent.body.is_none());
     assert!(sent.headers.is_empty(), "{:?}", sent.headers);
+}
+
+// ---------------------------------------------------------------------------
+// Start hooks and repeated bodies
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_start_hook_sets_what_the_body_reads_and_the_body_repeats() {
+    let out = run(r##"<cfreport times="3"><cfoutput>p#cfrepeat.n#</cfoutput></cfreport>
+<cfoutput>/starts=#starts#</cfoutput>"##);
+    assert_eq!(out, "p1|p2|p3#0\n/starts=1", "the start hook runs once, the body three times");
+}
+
+#[test]
+fn every_syntax_repeats_and_writes_back_only_the_last_pass() {
+    let out = run(r##"<cfscript>
+    report times=2 name="a" { writeOutput( "s" & cfrepeat.n ); }
+    cfreport( times=2, name="b" ) { writeOutput( "f" & cfrepeat.n ); }
+    writeOutput( a & "/" & b );
+    </cfscript>"##);
+    assert_eq!(out, "s1|s2#0/f1|f2#0");
+}
+
+#[test]
+fn locals_written_in_a_repeated_body_carry_across_passes() {
+    let out = run(r##"<cfscript>
+    function f() {
+        var total = 0;
+        report times=4 name="local.r" { total += cfrepeat.n; }
+        return total & ":" & local.r;
+    }
+    writeOutput( f() );
+    </cfscript>"##);
+    assert_eq!(out, "10:|||#0");
+}
+
+#[test]
+fn each_pass_gets_only_its_own_children() {
+    let out = run(r##"<cfreport times="3" name="r"><cfreportparam></cfreport><cfoutput>#r#</cfoutput>"##);
+    assert_eq!(out, "||#1", "the last pass saw one child, not three");
+}
+
+#[test]
+fn a_repeating_child_is_recorded_once_with_its_last_pass() {
+    let out = run(r##"<cfdocument name="d">A<cfpagerepeat times="2">h<cfoutput>#cfrepeat.n#</cfoutput></cfpagerepeat>B</cfdocument><cfoutput>#d#</cfoutput>"##);
+    // The child writes its passes into the document body where it stands.
+    assert_eq!(out, "body=Ah1|h2#0B;pagerepeat@1(h2)");
+}
+
+#[test]
+fn a_repeating_body_nests_inside_another() {
+    let out = run(r##"<cfreport times="2" name="outer"><cfoutput>[</cfoutput><cfreport times="2" name="inner"><cfoutput>#cfrepeat.n#</cfoutput></cfreport><cfoutput>#inner#]</cfoutput></cfreport><cfoutput>#outer#</cfoutput>"##);
+    // The inner start hook resets cfrepeat, so the outer reads the inner's n.
+    assert_eq!(out, "[1|2#0]|[1|2#0]#0");
+}
+
+#[test]
+fn break_out_of_a_repeating_body_abandons_the_tag() {
+    let out = run(r##"<cfloop from="1" to="1" index="i">before<cfreport times="5"><cfif cfrepeat.n eq 2><cfbreak></cfif>x</cfreport></cfloop>after"##);
+    assert_eq!(out, "beforeafter");
+}
+
+#[test]
+fn a_failing_start_hook_aborts_before_the_body() {
+    let out = catching(r##"
+        writeOutput( "a" );
+        report times=2 fail=true { writeOutput( "never" ); }
+    "##);
+    assert_eq!(out, "araised|start refused");
+}
+
+#[test]
+fn repeating_a_bodiless_tag_is_refused() {
+    let out = catching(r##"schedule action="run";"##);
+    assert!(out.starts_with("raised|") && out.contains("repeat_body()"), "{out}");
 }

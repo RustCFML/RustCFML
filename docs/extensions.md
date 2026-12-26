@@ -768,6 +768,62 @@ the variable that attribute names, in the caller's frame, with dotted paths
 key that is not a declared write-back attribute is an error, and so is a
 non-struct return from a tag that declares any.
 
+**Start hooks.** A tag can name a function to run when it starts, before its
+body, for setting up what the body reads. `<cfdocumentitem>` sets
+`cfdocument.currentPageNumber` that way:
+
+```rust
+module! {
+    // …
+    tags: { "documentitem" => documentitem_tag { parent: "document" } },
+    tag_starts: { "documentitem" => documentitem_start },
+}
+
+fn documentitem_start(ctx: &Ctx, attributes: Value) -> Result<()> {
+    let info = ctx.strukt();
+    info.put("currentpagenumber", ctx.string("{currentpagenumber}"))?;
+    ctx.scope("variables").set("cfdocument", info)
+}
+```
+
+The hook gets the evaluated attributes and runs in the caller's frame, once per
+tag. Output it writes lands where the tag stands, ahead of the body. An error
+from it stops the tag before the body runs, and nothing is left open.
+
+**Running the body again.** A tag handler can call `ctx.repeat_body()` to run
+the body again once it returns. The engine then calls the handler again with
+that pass's output, which is what a custom tag's `<cfexit method="loop">` does
+(or a JSP tag's `EVAL_BODY_AGAIN`). `ctx.body_pass()` says which pass just
+ended, counting from 1. The start hook does not run again. Change what the body
+reads before asking for the next pass:
+
+```rust
+fn report_tag<'a>(ctx: &'a Ctx, attributes: Value<'a>, body: Option<Value<'a>>,
+                  children: Value<'a>) -> Result<Value<'a>> {
+    let pass = ctx.body_pass();
+    // … keep this pass's body …
+    if pass < pages {
+        ctx.scope("variables").get("cfdocument")?.put("currentpagenumber", ctx.int(i64::from(pass) + 1))?;
+        ctx.repeat_body()?;
+        return Ok(ctx.null());
+    }
+    // … the last pass: return the write-back as usual …
+}
+```
+
+- **Return values:** a pass that repeats has its return value discarded.
+  Nothing is written back, and a child is recorded on its parent only by its
+  last pass.
+- **Children:** each pass's handler gets only the children of that pass.
+- **The body:** it runs inline as usual, so `local` writes carry from one pass
+  to the next, and `cfbreak`, `cfreturn` or an exception leave the tag as they
+  would on a first pass.
+- **Bodiless tags:** `repeat_body()` returns an error for a tag written without
+  a body.
+
+**Older engines:** start hooks are skipped, `repeat_body()` returns an error
+saying the engine is too old, and `body_pass()` returns 0.
+
 Two extensions declaring the same tag are **both refused** at load, before
 either library is opened. Unlike a BIF clash, which is reported and resolved by
 load order, a tag decides what a page outputs, so neither wins silently. A

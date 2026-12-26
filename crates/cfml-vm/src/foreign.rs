@@ -889,6 +889,9 @@ pub static HOST_VTABLE: HostVtable = HostVtable {
     respond: h_respond,
     // ---- files the extension changed itself ----
     path_changed: h_path_changed,
+    // ---- repeating a tag's body ----
+    tag_repeat: h_tag_repeat,
+    tag_pass: h_tag_pass,
 };
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1039,8 @@ pub struct ForeignTag {
     pub parent: Option<&'static str>,
     /// Lowercased attribute names that name a caller variable.
     pub writeback: &'static [&'static str],
+    /// Run when the tag starts, before its body, with the attributes.
+    pub start: Option<ForeignBuiltin>,
 }
 
 impl ForeignTag {
@@ -1755,6 +1760,29 @@ pub unsafe fn adopt(
                 body,
                 parent: if parent.is_empty() { None } else { Some(leak(&parent)) },
                 writeback: Box::leak(writeback.into_boxed_slice()),
+                start: None,
+            });
+        }
+    }
+    // Start hooks were appended after the tags. Each names one of this
+    // module's own tags.
+    if decl_has(std::mem::offset_of!(abi::ModuleDecl, tag_start_count)) && !d.tag_starts.is_null() {
+        for i in 0..d.tag_start_count {
+            let h = &*d.tag_starts.add(i);
+            let tname = h.tag.as_str().trim().to_lowercase();
+            let Some(tag) = tags.iter_mut().find(|t| t.name == tname) else {
+                return Err(format!(
+                    "{}: a start hook names tag '{}', which this extension does not provide",
+                    source, tname
+                ));
+            };
+            if tag.start.is_some() {
+                return Err(format!("{}: tag '{}' declares two start hooks", source, tname));
+            }
+            tag.start = Some(ForeignBuiltin {
+                entry: h.entry,
+                module: leak(&name_str),
+                name: leak(&format!("cf{} (start)", tname)),
             });
         }
     }
@@ -2511,6 +2539,25 @@ unsafe extern "C" fn h_path_changed(raw: *mut Ctx, path: StrRef, removed: u32) -
     }
     vm.path_changed_by_extension(&path, removed != 0);
     abi::status::OK
+}
+
+// ---------------------------------------------------------------------------
+// Repeating a tag's body
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn h_tag_repeat(raw: *mut Ctx) -> u32 {
+    let Some(vm) = vm_of(raw) else { return abi::status::NO_SCOPE };
+    match vm.ext_tag_call.as_mut() {
+        Some(call) if call.has_body => {
+            call.repeat = true;
+            abi::status::OK
+        }
+        _ => abi::status::NOT_FOUND,
+    }
+}
+
+unsafe extern "C" fn h_tag_pass(raw: *mut Ctx) -> u32 {
+    vm_of(raw).and_then(|vm| vm.ext_tag_call.as_ref()).map_or(0, |call| call.pass)
 }
 
 unsafe extern "C-unwind" fn h_respond(raw: *mut Ctx, opts: ValueHandle) -> u32 {

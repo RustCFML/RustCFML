@@ -1529,6 +1529,41 @@ impl Ctx {
         self.path_changed(path.as_ref(), true)
     }
 
+    /// From inside a tag handler (the function `module!` names for a tag, which
+    /// runs when the tag ends): run the tag's body again once the handler
+    /// returns, then call the handler again with that pass's output — what a
+    /// JSP tag's `EVAL_BODY_AGAIN` or a custom tag's `<cfexit method="loop">`
+    /// does. `<cfdocumentitem evalAtPrint="true">` uses it to run a header's
+    /// body once per page.
+    ///
+    /// The start hook does not run again. Whatever the handler returns from a
+    /// pass that repeats is discarded: nothing is written back, and a child tag
+    /// is recorded on its parent only by its last pass. Each pass's handler
+    /// gets only that pass's children. See [`Ctx::body_pass`] for which pass
+    /// is running.
+    ///
+    /// An error outside a tag handler, for a tag written without a body, and on
+    /// an engine without this entry.
+    pub fn repeat_body(&self) -> Result<()> {
+        if !host().has(core::mem::offset_of!(HostVtable, tag_repeat)) {
+            return Err(Error::new(
+                "repeating a tag's body needs a newer engine: this one has no tag_repeat entry",
+            ));
+        }
+        status(unsafe { (host().tag_repeat)(self.raw) }, "repeat_body")
+            .map_err(|_| Error::new("repeat_body() works only in the handler of a tag written with a body"))
+    }
+
+    /// From inside a tag handler: which pass of the tag's body just ended,
+    /// from 1 (more than 1 only after [`Ctx::repeat_body`]). 0 outside a tag
+    /// handler, and on an engine without this entry.
+    pub fn body_pass(&self) -> u32 {
+        if !host().has(core::mem::offset_of!(HostVtable, tag_pass)) {
+            return 0;
+        }
+        unsafe { (host().tag_pass)(self.raw) }
+    }
+
     fn path_changed(&self, path: &std::path::Path, removed: bool) -> Result<()> {
         if !host().has(core::mem::offset_of!(HostVtable, path_changed)) {
             return Err(Error::new(
@@ -1971,6 +2006,14 @@ macro_rules! __tag_option {
 /// },
 /// ```
 ///
+/// `tag_starts` maps some of those tags to a start hook,
+/// `fn(&Ctx, attributes: Value) -> Result<()>`, run when the tag starts and
+/// before its body, in the caller's frame (see [`abi::TagStartDecl`]):
+///
+/// ```ignore
+/// tag_starts: { "documentitem" => documentitem_start },
+/// ```
+///
 /// `on_load` names an optional `fn() -> Result<()>` run once per process,
 /// after the host vtable is installed — the place for thread pools and caches,
 /// never per-call work.
@@ -1986,6 +2029,7 @@ macro_rules! module {
         $(, qoq_aggregates: { $( $qa_name:literal => $qa_fn:path ),* $(,)? } )?
         $(, drivers: { $( $driver:ty ),* $(,)? } )?
         $(, tags: { $( $tag_name:literal => $tag_fn:path $( { $( $tag_key:ident : $tag_val:tt ),* $(,)? } )? ),* $(,)? } )?
+        $(, tag_starts: { $( $start_tag:literal => $start_fn:path ),* $(,)? } )?
         $(, on_load: $on_load:path )?
         $(,)?
     ) => {
@@ -2050,6 +2094,33 @@ macro_rules! module {
                     },
                 )
                 $( $( .$tag_key($crate::__tag_option!($tag_key $tag_val)) )* )?
+            ),* )?
+        ];
+
+        #[doc(hidden)]
+        static __RUSTCFML_TAG_STARTS: &[$crate::abi::TagStartDecl] = &[
+            $( $(
+                $crate::abi::TagStartDecl {
+                    tag: $crate::abi::StrRef::new($start_tag),
+                    entry: {
+                        struct Shim;
+                        impl $crate::internal::Bif for Shim {
+                            const NAME: &'static str = $start_tag;
+                            fn call<'a>(
+                                ctx: &'a $crate::Ctx,
+                                args: &[$crate::Value<'a>],
+                            ) -> $crate::Result<$crate::Value<'a>> {
+                                let attributes = args
+                                    .first()
+                                    .copied()
+                                    .unwrap_or_else(|| ctx.null());
+                                $start_fn(ctx, attributes)?;
+                                Ok(ctx.null())
+                            }
+                        }
+                        $crate::internal::bif_shim::<Shim> as $crate::abi::ModuleFn
+                    },
+                }
             ),* )?
         ];
 
@@ -2153,6 +2224,8 @@ macro_rules! module {
             driver_count: __RUSTCFML_DRIVERS.len(),
             tags: __RUSTCFML_TAGS.as_ptr(),
             tag_count: __RUSTCFML_TAGS.len(),
+            tag_starts: __RUSTCFML_TAG_STARTS.as_ptr(),
+            tag_start_count: __RUSTCFML_TAG_STARTS.len(),
         };
 
         /// The symbol the loader resolves.

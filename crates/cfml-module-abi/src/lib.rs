@@ -426,6 +426,24 @@ impl TagDecl {
     }
 }
 
+/// A hook run when one of the module's tags STARTS, before its body: the
+/// handler gets one argument, the evaluated attributes (attributeCollection
+/// merged in), and runs in the caller's frame, so it can set the variables the
+/// body reads (as `<cfdocumentitem>` sets `cfdocument`). Its return value is
+/// ignored; an error aborts the tag before its body runs. Output it writes
+/// lands where the tag stands, ahead of the body.
+///
+/// Kept apart from [`TagDecl`] (whose array stride old modules fixed) and
+/// APPENDED to [`ModuleDecl`] — see its `tag_starts` field. A host too old to
+/// read them loads the module without its start hooks.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TagStartDecl {
+    /// One of this module's tag names, as in its [`TagDecl`].
+    pub tag: StrRef,
+    pub entry: ModuleFn,
+}
+
 /// One QoQ SQL function a module provides.
 ///
 /// **Declared but not yet accepted.** A host that cannot register these refuses
@@ -472,6 +490,10 @@ pub struct ModuleDecl {
     /// these only when `size` says the module's struct reaches them.
     pub tags: *const TagDecl,
     pub tag_count: usize,
+    /// Start hooks for some of `tags`. APPENDED after the tags, under the same
+    /// rule.
+    pub tag_starts: *const TagStartDecl,
+    pub tag_start_count: usize,
 }
 
 // A ModuleDecl is built from statics in the module and only ever read by the
@@ -484,6 +506,7 @@ unsafe impl Sync for NativeClassVtable {}
 unsafe impl Sync for DbDriverDecl {}
 unsafe impl Sync for DbDriverVtable {}
 unsafe impl Sync for TagDecl {}
+unsafe impl Sync for TagStartDecl {}
 
 /// The symbol the loader looks for.
 pub const DECL_SYMBOL: &[u8] = b"rustcfml_module_decl";
@@ -794,6 +817,22 @@ pub struct HostVtable {
     /// `directoryDelete` do for their own. `path` must be absolute
     /// ([`status::NOT_FOUND`] otherwise). Gated on [`HostVtable::has`].
     pub path_changed: unsafe extern "C" fn(*mut Ctx, path: StrRef, removed: u32) -> u32,
+
+    // ---- appended after `path_changed`: repeating a tag's body --------------
+
+    /// From inside a tag handler (the call made when the tag ends): run the
+    /// tag's body again once this handler returns, then call the handler again
+    /// with that pass's output, as a JSP tag's `EVAL_BODY_AGAIN` or a custom
+    /// tag's `<cfexit method="loop">` does. The tag's start hook does not run
+    /// again. What this call returns is discarded: no write-back, and a child
+    /// tag is recorded on its parent only by the pass that does not repeat.
+    /// Each pass starts with an empty `children` array.
+    /// [`status::NOT_FOUND`] outside a tag handler or for a tag written without
+    /// a body. Gated on [`HostVtable::has`].
+    pub tag_repeat: unsafe extern "C" fn(*mut Ctx) -> u32,
+    /// From inside a tag handler: which pass of the body just ended, from 1.
+    /// 0 outside a tag handler. Gated on [`HostVtable::has`].
+    pub tag_pass: unsafe extern "C" fn(*mut Ctx) -> u32,
 }
 
 impl HostVtable {
@@ -852,7 +891,12 @@ mod tests {
             offset_of!(HostVtable, respond) + size_of::<usize>(),
             "the file-change entry was inserted before the end of the table"
         );
-        assert_eq!(offset_of!(HostVtable, path_changed) + size_of::<usize>(), size_of::<HostVtable>());
+        assert_eq!(
+            offset_of!(HostVtable, tag_repeat),
+            offset_of!(HostVtable, path_changed) + size_of::<usize>(),
+            "the tag-repeat entries were inserted before the end of the table"
+        );
+        assert_eq!(offset_of!(HostVtable, tag_pass) + size_of::<usize>(), size_of::<HostVtable>());
     }
 
     #[test]

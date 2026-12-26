@@ -3396,6 +3396,11 @@ pub struct CfmlVirtualMachine {
     /// tags — but the nesting is lexical anyway, so the flag set by an inner
     /// pair's end is read by that same pair's `TagLoopBack`.
     pub(crate) pending_tag_loop: bool,
+    /// The extension tag handler running now (the call made when the tag
+    /// ends): which body pass it is handling, and whether it asked for another
+    /// (`ctx.repeat_body()`). Saved and restored around each handler call, so a
+    /// handler that runs CFML containing another extension tag gets it back.
+    pub(crate) ext_tag_call: Option<intercepts_tags::ExtTagCall>,
     /// How many custom-tag END phases are currently executing, innermost last;
     /// `true` marks an end phase, `false` a start phase. `<cfexit method="loop">`
     /// is only legal while the innermost entry is an end phase — Lucee raises
@@ -6114,6 +6119,7 @@ impl CfmlVirtualMachine {
             pending_exit: None,
             last_exit_method: None,
             pending_tag_loop: false,
+            ext_tag_call: None,
             tag_phase_stack: Vec::new(),
             html_head_buffer: String::new(),
             html_body_buffer: String::new(),
