@@ -1892,27 +1892,13 @@ fn compile_and_run(
             source
         };
 
-        // Pre-process: convert CFML tags to script if needed
-        let source = if tag_parser::has_cfml_tags(source) {
-            let converted = match source_file.as_deref() {
-                Some(f) => tag_parser::tags_to_script_marked_at(source, f),
-                None => tag_parser::tags_to_script_marked(source),
-            }
-            .map_err(|msg| CfmlRunError { output: String::new(), message: msg })?;
-            if debug {
-                println!("=== TAG CONVERSION ===");
-                println!("{}", tag_parser::strip_source_marks(&converted));
-                println!();
-            }
-            converted
-        } else {
-            source.to_string()
-        };
-        let source = source.as_str();
+        // A tag template is built into the tree straight from its tags.
+        let is_template = tag_parser::has_cfml_tags(source);
+        let source = source;
 
         // The token dump is debug-only: the parser lexes the source itself, so
         // tokenizing here unconditionally lexed every script twice.
-        if debug {
+        if debug && !is_template {
             let tokens = lexer::tokenize(source.to_string());
             println!("=== TOKENS ===");
             for (i, tok) in tokens.iter().enumerate() {
@@ -1922,14 +1908,19 @@ fn compile_and_run(
         }
 
         // Parse to AST
-        let mut parser = CfmlParser::new(source.to_string());
-        let ast = match parser.parse() {
-            Ok(ast) => ast,
-            Err(e) => {
-                return Err(CfmlRunError {
-                    output: String::new(),
-                    message: format!("Parse Error [line {}, col {}]: {}", e.line, e.column, e.message),
-                });
+        let ast = if is_template {
+            cfml_compiler::tag_ast::program_from_source(source, source_file.as_deref().unwrap_or("inline.cfm"))
+                .map_err(|message| CfmlRunError { output: String::new(), message })?
+        } else {
+            let mut parser = CfmlParser::new(source.to_string());
+            match parser.parse() {
+                Ok(ast) => ast,
+                Err(e) => {
+                    return Err(CfmlRunError {
+                        output: String::new(),
+                        message: format!("Parse Error [line {}, col {}]: {}", e.line, e.column, e.message),
+                    });
+                }
             }
         };
 
@@ -5681,21 +5672,14 @@ mod cfconfig_block_tests {
 /// Compile a single REPL line through the full pipeline (tag preprocess → lex →
 /// parse → bytecode), returning a runnable program or a human-readable error.
 fn compile_repl_line(source: &str, debug: bool) -> Result<cfml_codegen::BytecodeProgram, String> {
-    let source = if tag_parser::has_cfml_tags(source) {
-        tag_parser::tags_to_script_checked(source)?
-    } else {
-        source.to_string()
-    };
-    if debug {
-        let tokens = lexer::tokenize(source.clone());
+    if debug && !tag_parser::has_cfml_tags(source) {
+        let tokens = lexer::tokenize(source.to_string());
         eprintln!("=== TOKENS ===");
         for (i, tok) in tokens.iter().enumerate() {
             eprintln!("{:3}: {:?}", i, tok.token);
         }
     }
-    let ast = CfmlParser::new(source)
-        .parse()
-        .map_err(|e| format!("Parse Error [line {}, col {}]: {}", e.line, e.column, e.message))?;
+    let ast = cfml_compiler::tag_ast::program_from_source(source, "repl.cfm")?;
     Ok(CfmlCompiler::new().compile(ast))
 }
 

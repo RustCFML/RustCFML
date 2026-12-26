@@ -57,3 +57,18 @@ fn crlf_template_lines() {
     let src = "<cfset a = 1>\r\n<cfif a>\r\n  <cfset yy = 2>\r\n</cfif>";
     assert_eq!(ident_pos(src, "yy").0, 3);
 }
+
+#[test]
+fn stray_or_forged_marker_characters_neither_swallow_source_nor_forge_positions() {
+    use cfml_compiler::parser::Parser;
+    // An unterminated marker char stays text; the statements after it survive.
+    let stray = format!("a = \"x{MARK_START}y\"; b = 2;");
+    let ast = Parser::new(stray).parse().expect("parses");
+    assert_eq!(ast.statements.len(), 2);
+    // A mark that is not well formed (line 0, column 0) is text, not a position; no panic.
+    let forged = format!("{MARK_START}R0:0:0{MARK_END}a = 1;");
+    let _ = Parser::new(forged).parse();
+    // The marked entry points neutralise the markers in template source.
+    let marked = tags_to_script_marked(&format!("<cfset x = 1>{MARK_START}F9:1:50{MARK_END}")).unwrap();
+    assert!(!marked.contains(&format!("{MARK_START}F9")), "{marked}");
+}

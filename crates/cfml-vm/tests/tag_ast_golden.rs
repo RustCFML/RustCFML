@@ -44,7 +44,7 @@
 //! instruction lines; every other row is held to the ordered one.
 
 use cfml_codegen::{compiler::CfmlCompiler, BytecodeOp, BytecodeProgram};
-use cfml_compiler::{parser::Parser, tag_parser};
+use cfml_compiler::{parser::Parser, tag_ast, tag_parser};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -60,22 +60,25 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Compile a template the way `compile_file_cached_with_disk_cache` (cfml-vm)
-/// does: the same decision on what goes through the tag handling, the same
-/// parser and codegen. The error is the message the VM would raise.
+/// Compile a template the way `load_or_compile` (cfml-vm) does: the same decision
+/// on what is a tag template, the same front end, parser and codegen. The error is
+/// the message the VM would raise (without the ` in '<path>'` suffix, which would
+/// make the hash depend on where the checkout lives).
 fn compile(source: &str, path: &str) -> Result<BytecodeProgram, String> {
     let lower = path.to_lowercase();
     let template_ext = lower.ends_with(".cfm");
-    let script = if tag_parser::has_cfml_tags(source) || template_ext {
-        tag_parser::tags_to_script_marked_at(source, path)?
-    } else if source.contains(tag_parser::FENCE) {
-        tag_parser::script_islands_marked_at(source, path)?
+    let ast = if tag_parser::has_cfml_tags(source) || template_ext {
+        tag_ast::parse_template(source, path).map_err(|f| f.0)?
     } else {
-        source.to_string()
+        let script = if source.contains(tag_parser::FENCE) {
+            tag_parser::script_islands_marked_at(source, path)?
+        } else {
+            source.to_string()
+        };
+        Parser::new(script)
+            .parse()
+            .map_err(|e| format!("Parse error [line {}, col {}]: {}", e.line, e.column, e.message))?
     };
-    let ast = Parser::new(script)
-        .parse()
-        .map_err(|e| format!("Parse error [line {}, col {}]: {}", e.line, e.column, e.message))?;
     Ok(CfmlCompiler::new().with_source_file(Some(path.to_string())).compile(ast))
 }
 

@@ -1,7 +1,14 @@
-//! CFML Tag Parser - Converts CFML tag syntax to script syntax
+//! CFML tag lowering: one tag element to equivalent CFScript text.
 //!
-//! This module preprocesses CFML tag-based code into equivalent CFScript code,
-//! allowing the existing script parser to handle everything uniformly.
+//! A tag template is NOT converted as a whole any more: `tag_ast` walks the tag
+//! stream, builds `cfset` / `cfif` / `cftry` / `cfoutput` / `cfscript` and the
+//! wrapper tags itself, and hands every other element to this module
+//! (`lower_fragment`), whose output it parses with source marks so positions stay
+//! the template's. The whole-file entry points (`tags_to_script*`) survive only as
+//! the oracle the differential tests compare `tag_ast` against; the
+//! `no_whole_file_lowering` test keeps product code off them.
+//!
+//! Script with ```` ``` ```` tag islands still expands through `script_islands_*`.
 //!
 //! Supported tags:
 //! - <cfset variable = value>
@@ -33,6 +40,7 @@
 
 use cfml_source::lowering::*;
 pub use cfml_source::scan::FENCE;
+pub(crate) use cfml_source::scan::script_end;
 use cfml_source::scan::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -199,7 +207,7 @@ pub fn script_islands_checked_at(source: &str, source_path: &str) -> Result<Stri
 // indices into the (BOM-stripped) top-level source.
 // ---------------------------------------------------------------------------
 
-pub use cfml_source::marks::{MARK_END, MARK_START};
+pub use cfml_source::marks::{neutralize_marks, BODY_MARK, MARK_END, MARK_START};
 
 thread_local! {
     /// Whether the conversion in progress plants marks.
@@ -241,7 +249,7 @@ fn mark_at(mode: char, local: usize) -> String {
 }
 
 /// A source mark for offset `off` of the top-level source.
-fn mark_abs(mode: char, off: usize) -> String {
+pub(crate) fn mark_abs(mode: char, off: usize) -> String {
     if !MARKS_ON.with(|m| m.get()) {
         return String::new();
     }
@@ -289,13 +297,95 @@ fn with_marks<T>(source: &str, f: impl FnOnce() -> T) -> T {
 
 /// [`tags_to_script_checked_at`] that plants source marks (see above), so the
 /// lexer reports positions in `source`, not in the generated script.
+#[doc(hidden)]
 pub fn tags_to_script_marked_at(source: &str, source_path: &str) -> Result<String, String> {
+    let source = &*neutralize_marks(source);
     with_marks(source, || tags_to_script_checked_at(source, source_path))
 }
 
 /// [`tags_to_script_checked`] that plants source marks, for source with no path.
+#[doc(hidden)]
 pub fn tags_to_script_marked(source: &str) -> Result<String, String> {
+    let source = &*neutralize_marks(source);
     with_marks(source, || tags_to_script_checked(source))
+}
+
+/// Everything the tag front-end needs from the preprocessor, for one template:
+/// runs `f` with the preprocessor's per-conversion state reset, source marks on
+/// and relative `<cfimport>`/`<cfinclude>` paths resolving against `path`.
+pub(crate) fn frontend_session<T>(source: &str, path: &str, f: impl FnOnce() -> T) -> T {
+    TLD_CACHE.with(|c| c.borrow_mut().clear());
+    FRONTEND_IMPORTS.with(|m| m.borrow_mut().clear());
+    PREPROCESS_ERROR.with(|e| *e.borrow_mut() = None);
+    TAG_NEST_DEPTH.with(|d| d.set(0));
+    TXN_TAG_DEPTH.with(|d| d.set(0));
+    let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
+    SOURCE_DIR.with(|d| *d.borrow_mut() = dir);
+    let out = with_marks(source, f);
+    SOURCE_DIR.with(|d| *d.borrow_mut() = None);
+    out
+}
+
+/// Lower `fragment`, which sits at char offset `base` of the template being
+/// converted by [`frontend_session`], with the existing tag lowering. The result
+/// carries source marks. This is how a tag the front-end does not handle itself
+/// still gets compiled.
+pub(crate) fn lower_fragment(fragment: &str, base: usize, in_cfoutput: bool) -> String {
+    // The session's `<cfimport>` prefixes carry from one fragment to the next.
+    let mut imports = FRONTEND_IMPORTS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    let out = lower_fragment_with(fragment, base, in_cfoutput, &mut imports);
+    FRONTEND_IMPORTS.with(|m| *m.borrow_mut() = imports);
+    out
+}
+
+fn lower_fragment_with(fragment: &str, base: usize, in_cfoutput: bool, imports: &mut HashMap<String, String>) -> String {
+    // The lowering names its temporaries after the tag's offset in the text it
+    // is given (`__cfloopq_i_204`). Lowered on its own, every fragment would
+    // number from 0 and two nested loops would share their counters. Pad the
+    // fragment with a comment so each tag keeps its offset in the template: the
+    // names stay unique, and positions then count from the template's start.
+    // (`<!---` + `--->` is 9 chars, so below 9 no comment fits, but no two tags
+    // can both start there.)
+    if base >= 9 {
+        NEXT_BASE.with(|n| n.set(0));
+        let padded = format!("<!---{}--->{fragment}", " ".repeat(base - 9));
+        tags_to_script_inner(&padded, imports, in_cfoutput)
+    } else {
+        NEXT_BASE.with(|n| n.set(base));
+        tags_to_script_inner(fragment, imports, in_cfoutput)
+    }
+}
+
+thread_local! {
+    /// `<cfimport prefix=... taglib=...>` mappings of the template being converted
+    /// by the tag front-end.
+    static FRONTEND_IMPORTS: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Whether the tag at `pos` is `<prefix:name` or `</prefix:name` of an imported prefix.
+pub(crate) fn is_imported_tag_at(chars: &[char], pos: usize, len: usize) -> bool {
+    FRONTEND_IMPORTS.with(|m| {
+        let m = m.borrow();
+        !m.is_empty() && is_import_tag_start(chars, pos, len, &m)
+    })
+}
+
+/// The structural error the lowering recorded since the session began, if any.
+pub(crate) fn take_preprocess_error() -> Option<String> {
+    PREPROCESS_ERROR.with(|e| e.borrow_mut().take())
+}
+
+/// Location of chars `start..end` of the template being converted.
+pub(crate) fn location_of(start: usize, end: usize) -> cfml_source::position::SourceLocation {
+    use cfml_source::position::{Position, SourceLocation};
+    LINE_STARTS.with(|ls| {
+        let ls = ls.borrow();
+        let at = |off: usize| {
+            let idx = ls.partition_point(|&s| s <= off).max(1);
+            Position::at(idx, off - ls[idx - 1] + 1, off)
+        };
+        SourceLocation::new(at(start), at(end))
+    })
 }
 
 /// `script` without its source marks, for display.
@@ -315,6 +405,7 @@ pub fn strip_source_marks(script: &str) -> String {
 
 /// [`script_islands_checked_at`] that plants source marks.
 pub fn script_islands_marked_at(source: &str, source_path: &str) -> Result<String, String> {
+    let source = &*neutralize_marks(source);
     with_marks(source, || script_islands_checked_at(source, source_path))
 }
 
@@ -460,8 +551,19 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Enter / leave a `<cfoutput encodeFor=…>` region.
+pub(crate) fn push_encode_for(kind: String) {
+    ENCODE_FOR.with(|e| e.borrow_mut().push(kind));
+}
+
+pub(crate) fn pop_encode_for() {
+    ENCODE_FOR.with(|e| {
+        e.borrow_mut().pop();
+    });
+}
+
 /// The innermost active `encodeFor` type, if any.
-fn current_encode_for() -> Option<String> {
+pub(crate) fn current_encode_for() -> Option<String> {
     ENCODE_FOR.with(|e| e.borrow().last().cloned())
 }
 
@@ -485,7 +587,7 @@ impl Drop for EncodeForGuard {
 
 /// Push the tag's own `encodeFor="…"` (if any) onto the `ENCODE_FOR` stack for as
 /// long as the returned guard lives.
-fn push_encode_for(attrs: &std::collections::HashMap<String, String>) -> EncodeForGuard {
+fn push_encode_for_attrs(attrs: &std::collections::HashMap<String, String>) -> EncodeForGuard {
     let encode_for = attrs
         .get("encodefor")
         .map(|v| strip_hashes(v).trim_matches(|c| c == '"' || c == '\'').to_lowercase())
@@ -562,6 +664,7 @@ fn record_missing_end_tag(tag: &str) {
 /// Tolerant: structural errors (e.g. an unclosed `<cfscript>`) degrade rather
 /// than fail. Prefer [`tags_to_script_checked`] on compile paths so those
 /// errors surface the way Lucee/ACF report them.
+#[doc(hidden)]
 pub fn tags_to_script(source: &str) -> String {
     // Strip a leading UTF-8 BOM. Without this it is treated as literal text
     // before the first tag and emitted into page output (Lucee/ACF strip it).
@@ -580,6 +683,7 @@ pub fn tags_to_script(source: &str) -> String {
 /// has a structural tag error (an unterminated body tag such as a `<cfscript>`
 /// with no `</cfscript>`). Compile paths should use this so a missing close tag
 /// is a clear compile error rather than the body being emitted as literal text.
+#[doc(hidden)]
 pub fn tags_to_script_checked(source: &str) -> Result<String, String> {
     let out = tags_to_script(source);
     match PREPROCESS_ERROR.with(|e| e.borrow_mut().take()) {
@@ -591,6 +695,7 @@ pub fn tags_to_script_checked(source: &str) -> Result<String, String> {
 /// [`tags_to_script_checked`] for a source read from `source_path`, so a
 /// relative `<cfimport taglib=...>` finds its `.tld` next to the template
 /// instead of relative to the process's working directory.
+#[doc(hidden)]
 pub fn tags_to_script_checked_at(source: &str, source_path: &str) -> Result<String, String> {
     let dir = std::path::Path::new(source_path).parent().map(|p| p.to_path_buf());
     SOURCE_DIR.with(|d| *d.borrow_mut() = dir);
@@ -905,7 +1010,7 @@ fn parse_import_tag(chars: &[char], start: usize, len: usize, imports: &mut std:
     }
 }
 
-fn is_cf_tag_start(chars: &[char], pos: usize, len: usize) -> bool {
+pub(crate) fn is_cf_tag_start(chars: &[char], pos: usize, len: usize) -> bool {
     if pos + 3 >= len {
         return false;
     }
@@ -917,7 +1022,7 @@ fn is_cf_tag_start(chars: &[char], pos: usize, len: usize) -> bool {
     })
 }
 
-fn find_closing_hash(chars: &[char], start: usize, len: usize) -> Option<usize> {
+pub(crate) fn find_closing_hash(chars: &[char], start: usize, len: usize) -> Option<usize> {
     let mut i = start;
     let mut depth = 0;
     while i < len {
@@ -958,6 +1063,31 @@ fn component_element_boundary(chars: &[char], pos: usize, len: usize) -> Option<
         "cfcomponent" | "cfinterface" => Some(is_closing),
         _ => None,
     }
+}
+
+/// The expression text of a `<cfset>` / `<cfif>` / `<cfelseif>` / `<cfreturn>`
+/// tag whose name ends at `name_end`, and where the tag ends.
+pub(crate) fn expr_tag_body(chars: &[char], name_end: usize, len: usize) -> (String, usize) {
+    let tag_end = find_tag_end(chars, name_end, len);
+    // An unterminated tag (source cut off) has no `>` to drop.
+    let body_end = if tag_end > name_end && chars.get(tag_end - 1) == Some(&'>') {
+        tag_end - 1
+    } else {
+        tag_end.max(name_end).min(len)
+    };
+    let raw: String = chars[name_end..body_end].iter().collect();
+    // Lucee ignores CFML comments (`<!--- ... --->`) embedded inside a
+    // tag-mode expression body — e.g. section comments inside a
+    // multi-line array/struct literal. Strip them before the script
+    // parser sees the body, or the leftover `<!---` mis-parses.
+    let raw = strip_cfml_comments(&raw);
+    let body = raw.trim();
+    let body = if body.ends_with('/') {
+        body[..body.len() - 1].trim()
+    } else {
+        body
+    };
+    (strip_hashes(body), tag_end)
 }
 
 fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::collections::HashMap<String, String>, in_cfoutput: bool) -> (String, usize) {
@@ -1003,26 +1133,7 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
     // use find_tag_end directly to avoid misparsing expressions containing quotes/equals
     match tag_lower.as_str() {
         "cfset" | "cfif" | "cfelseif" | "cfreturn" => {
-            let tag_end = find_tag_end(chars, name_end, len);
-            // An unterminated tag (source cut off) has no `>` to drop.
-            let body_end = if tag_end > name_end && chars.get(tag_end - 1) == Some(&'>') {
-                tag_end - 1
-            } else {
-                tag_end.max(name_end).min(len)
-            };
-            let raw: String = chars[name_end..body_end].iter().collect();
-            // Lucee ignores CFML comments (`<!--- ... --->`) embedded inside a
-            // tag-mode expression body — e.g. section comments inside a
-            // multi-line array/struct literal. Strip them before the script
-            // parser sees the body, or the leftover `<!---` mis-parses.
-            let raw = strip_cfml_comments(&raw);
-            let body = raw.trim();
-            let body = if body.ends_with('/') {
-                body[..body.len() - 1].trim()
-            } else {
-                body
-            };
-            let body = strip_hashes(body);
+            let (body, tag_end) = expr_tag_body(chars, name_end, len);
             let result = match tag_lower.as_str() {
                 "cfset" => format!("{};\n", body),
                 "cfif" => format!("if ({}) {{\n", body),
@@ -1063,7 +1174,7 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
             // auto-encodes every `#expr#` in the body. Push it for the duration
             // of the body walk so nested tags inherit it and the previous
             // encoding (if any) is restored on the way out.
-            let _encode_for_guard = push_encode_for(&attrs);
+            let _encode_for_guard = push_encode_for_attrs(&attrs);
             match attrs.get("query") {
                 None => (tags_to_script_inner(&body, imports, true), consumed),
                 Some(query_raw) => {
@@ -3398,7 +3509,7 @@ pub(crate) fn extension_tag_name(tag_lower: &str) -> Option<&str> {
         .then_some(bare)
 }
 
-fn find_tag_end(chars: &[char], start: usize, len: usize) -> usize {
+pub(crate) fn find_tag_end(chars: &[char], start: usize, len: usize) -> usize {
     let mut i = start;
     // Bracket depth, so a `>` belonging to an expression rather than to the tag
     // does not end the tag. Two shapes need this, both from tag-mode
@@ -3510,7 +3621,7 @@ fn skip_interpolation(chars: &[char], start: usize, len: usize) -> usize {
     len
 }
 
-fn is_self_closing_tag(chars: &[char], tag_end: usize) -> bool {
+pub(crate) fn is_self_closing_tag(chars: &[char], tag_end: usize) -> bool {
     let mut i = tag_end.saturating_sub(1);
     while i > 0 {
         i -= 1;
@@ -3522,7 +3633,7 @@ fn is_self_closing_tag(chars: &[char], tag_end: usize) -> bool {
     false
 }
 
-fn parse_tag_attributes(
+pub(crate) fn parse_tag_attributes(
     chars: &[char],
     start: usize,
     len: usize,
@@ -3539,7 +3650,7 @@ fn parse_tag_attributes(
 /// and feeds identity hashes (e.g. Preside's FK constraint names are
 /// `Hash(SerializeJson(property))`). Emitting attributes in source order keeps
 /// that hash stable run-to-run and matches Lucee.
-fn parse_tag_attributes_ordered(
+pub fn parse_tag_attributes_ordered(
     chars: &[char],
     start: usize,
     len: usize,
@@ -3876,7 +3987,7 @@ fn unwrap_quoted_name(name: &str) -> String {
     t.to_string()
 }
 
-fn single_hash_expr(raw: &str) -> Option<String> {
+pub fn single_hash_expr(raw: &str) -> Option<String> {
     if !raw.starts_with('#') || raw.len() < 2 {
         return None;
     }
@@ -3896,7 +4007,7 @@ fn single_hash_expr(raw: &str) -> Option<String> {
 /// Remove CFML comments (`<!--- ... --->`) from a string, honouring nesting
 /// (CFML allows `<!--- outer <!--- inner ---> --->`). An unclosed comment is
 /// dropped through end-of-input, matching the document-level stripper.
-fn strip_cfml_comments(s: &str) -> String {
+pub(crate) fn strip_cfml_comments(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let len = chars.len();
     let mut out = String::with_capacity(s.len());
@@ -3955,7 +4066,7 @@ fn escape_literal_segment(s: &str) -> String {
 // are always strings — `format_attr_value` now applies that rule uniformly, so
 // nothing needs to guess.
 
-fn strip_hashes(s: &str) -> String {
+pub(crate) fn strip_hashes(s: &str) -> String {
     let s = s.trim();
     // If the entire string is wrapped in #...#, just strip outer hashes
     if s.starts_with('#') && s.ends_with('#') && s.len() > 2 && s[1..s.len()-1].find('#').is_none() {
@@ -4059,7 +4170,7 @@ fn strip_hashes(s: &str) -> String {
     result
 }
 
-fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_name: &str) -> Option<usize> {
+pub(crate) fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_name: &str) -> Option<usize> {
     let close_target = format!("</{}", tag_name);
     let close_lower = close_target.to_lowercase();
     let open_target = format!("<{}", tag_name);
@@ -4144,7 +4255,7 @@ fn find_closing_tag(chars: &[char], start: usize, len: usize, tag_name: &str) ->
 }
 
 /// True when `<!---` (a CFML comment) starts at `i`.
-fn is_cfml_comment_open(chars: &[char], i: usize, len: usize) -> bool {
+pub(crate) fn is_cfml_comment_open(chars: &[char], i: usize, len: usize) -> bool {
     i + 4 < len && chars[i] == '<' && chars[i + 1] == '!'
         && chars[i + 2] == '-' && chars[i + 3] == '-' && chars[i + 4] == '-'
 }
@@ -4398,7 +4509,7 @@ fn emit_grouped_query_body(
             // `#expr#` went out unencoded (or under only the outer's encoding).
             // Nested wins over the outer, and an absent attribute inherits it.
             let _detail_encode_for = if inner_tag == "cfoutput" {
-                push_encode_for(&attrs)
+                push_encode_for_attrs(&attrs)
             } else {
                 EncodeForGuard { active: false }
             };

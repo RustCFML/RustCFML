@@ -104,24 +104,40 @@ impl Lexer {
     /// mark is dropped silently rather than failing the lex.
     fn strip_marks(source: &str, chars: &mut Vec<char>, marks: &mut Vec<SourceMark>) {
         use cfml_source::marks::{MARK_END, MARK_START};
-        let mut it = source.chars();
-        while let Some(c) = it.next() {
+        let all: Vec<char> = source.chars().collect();
+        let mut i = 0;
+        while i < all.len() {
+            let c = all[i];
             if c != MARK_START {
                 chars.push(c);
+                i += 1;
                 continue;
             }
-            let mut body = String::new();
-            for m in it.by_ref() {
-                if m == MARK_END {
-                    break;
+            // A mark is `MARK_START mode line:col:offset MARK_END`, well formed or
+            // not a mark at all: anything else stays in the text, so a stray
+            // marker char can neither swallow source nor forge a position.
+            let end = all[i + 1..].iter().position(|&m| m == MARK_END || m == MARK_START);
+            let parsed = end.filter(|&e| all[i + 1 + e] == MARK_END).and_then(|e| {
+                let body: String = all[i + 1..i + 1 + e].iter().collect();
+                let mut ch = body.chars();
+                let mode = ch.next().filter(|m| matches!(m, 'F' | 'R'))?;
+                let nums: Vec<usize> = ch.as_str().split(':').filter_map(|n| n.parse().ok()).collect();
+                match nums[..] {
+                    [line, column, off] if line >= 1 && column >= 1 && ch.as_str().split(':').count() == 3 => {
+                        Some((e, SourceMark { at: chars.len(), line, column, off, frozen: mode == 'F' }))
+                    }
+                    _ => None,
                 }
-                body.push(m);
-            }
-            let mut ch = body.chars();
-            let Some(mode) = ch.next() else { continue };
-            let nums: Vec<usize> = ch.as_str().split(':').filter_map(|n| n.parse().ok()).collect();
-            if let [line, column, off] = nums[..] {
-                marks.push(SourceMark { at: chars.len(), line, column, off, frozen: mode == 'F' });
+            });
+            match parsed {
+                Some((e, mark)) => {
+                    marks.push(mark);
+                    i += e + 2;
+                }
+                None => {
+                    chars.push(c);
+                    i += 1;
+                }
             }
         }
     }
@@ -145,7 +161,7 @@ impl Lexer {
         if self.frozen {
             (self.column, self.off)
         } else {
-            (self.column - 1, self.off - 1)
+            (self.column.saturating_sub(1), self.off.saturating_sub(1))
         }
     }
 

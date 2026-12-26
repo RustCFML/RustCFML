@@ -1607,32 +1607,27 @@ fn load_or_compile(
         || lower_path.ends_with(".map");
     let needs_tag_parse =
         cfml_compiler::tag_parser::has_cfml_tags(&source_code) || is_template_ext;
-    let source_code = if needs_tag_parse {
-        let converted = cfml_compiler::tag_parser::tags_to_script_marked_at(&source_code, path)
-            .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?;
-        if std::env::var("RUSTCFML_DUMP_TAGS").is_ok() {
-            eprintln!(
-                "=== TAG CONVERTED: {} ===\n{}\n=== END ===",
-                path,
-                cfml_compiler::tag_parser::strip_source_marks(&converted)
-            );
-        }
-        converted
-    } else if source_code.contains(cfml_compiler::tag_parser::FENCE) {
-        cfml_compiler::tag_parser::script_islands_marked_at(&source_code, path)
-            .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?
+    // A tag template is built into the tree straight from its tags (the tag
+    // front-end); everything else is script, parsed as is.
+    let ast = if needs_tag_parse {
+        cfml_compiler::tag_ast::parse_template(&source_code, path)
+            .map_err(|f| CfmlError::runtime(f.compile_message(path)))?
     } else {
-        source_code
+        let source_code = if source_code.contains(cfml_compiler::tag_parser::FENCE) {
+            cfml_compiler::tag_parser::script_islands_marked_at(&source_code, path)
+                .map_err(|msg| CfmlError::runtime(format!("{} in '{}'", msg, path)))?
+        } else {
+            source_code
+        };
+        cfml_compiler::parser::Parser::new(source_code)
+            .parse()
+            .map_err(|e| {
+                CfmlError::runtime(format!(
+                    "Parse error in '{}' [line {}, col {}]: {}",
+                    path, e.line, e.column, e.message
+                ))
+            })?
     };
-    // Parse
-    let ast = cfml_compiler::parser::Parser::new(source_code)
-        .parse()
-        .map_err(|e| {
-            CfmlError::runtime(format!(
-                "Parse error in '{}' [line {}, col {}]: {}",
-                path, e.line, e.column, e.message
-            ))
-        })?;
 
     // Compile. Stamp the source path onto every function so app-scope-reachable
     // functions carry a stable `(source_file, name, ordinal)` identity.

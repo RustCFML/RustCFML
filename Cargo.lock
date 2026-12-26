@@ -1708,6 +1708,8 @@ dependencies = [
 name = "cfml-tags"
 version = "0.769.0"
 dependencies = [
+ "cfml-ast",
+ "cfml-script",
  "cfml-source",
 ]
 
