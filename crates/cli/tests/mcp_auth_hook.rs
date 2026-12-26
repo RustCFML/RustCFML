@@ -12,13 +12,23 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_hook_app")
 }
 
-type Server = common::ServerProc;
+// A local wrapper, not an alias: this file adds inherent methods, and several
+// mcp_* files do the same, which would collide on the shared `ServerProc` now
+// that they are modules of one crate.
+struct Server(common::ServerProc);
+
+impl std::ops::Deref for Server {
+    type Target = common::ServerProc;
+    fn deref(&self) -> &common::ServerProc {
+        &self.0
+    }
+}
 
 struct Res {
     status: u16,
@@ -51,7 +61,7 @@ impl Server {
             cmd.stderr(Stdio::null());
         });
         server.wait_serving();
-        server
+        Server(server)
     }
 
     fn request(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Res {
