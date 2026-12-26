@@ -42,6 +42,49 @@ two extensions declaring one tag (case-insensitive) refused at load
 | GAP-9 | `getBaseTagList()` / `getBaseTagData()` did not see open extension tags. | `ext_tag_start` pushes a `base_tag_stack` entry (`CF<NAME>`, `attributes`, `thistag`) that the existing unwinding drops. Built-in tags are still not listed. | `i1`, `i4`-`i6` |
 | GAP-10 | `astFromString` could not say that an extension provides a tag. | Decided: `isBuiltIn` stays `true` for every `cf` tag (Lucee parity); the node gets `extension` naming the providing module. `ext_tags::register` now records the module. | `i2`, `i3`, `i7` |
 
+## Built-in tags in `getBaseTagList()`
+
+Probed on Lucee 7.1.2.191 (an own instance; every assertion in
+`tests/tags/test_getbasetaglist_builtin_tags.cfm` passes on both engines).
+Lucee walks the page context's current-tag chain, so it lists a built-in tag
+while its body runs when the tag is a runtime object, and never lists the tags
+it compiles inline.
+
+| Listed (Lucee) | Here |
+|---|---|
+| `CFSAVECONTENT`, `CFSILENT` (tag and script form) | listed |
+| `CFLOCK`, `CFTRANSACTION` (tag and script form) | listed (`__cflock_start`/`_end`, `__cftransaction_start`/`_end`) |
+| `CFQUERY` (body of a dynamic query), `CFMAIL`, `CFMAILPART` | listed |
+| `CFPROCESSINGDIRECTIVE` | listed when `suppressWhitespace` is on (the only form that captures) |
+| `CFMODULE`, `CF_NAME`, extension tags | listed (earlier work) |
+| `CFTIMER`, `CFXML`, `CFCACHE` | not implemented as body tags here |
+| child tags while their attributes are evaluated: `CFHTTPPARAM,CFHTTP`, `CFQUERYPARAM,CFQUERY`, `CFINVOKEARGUMENT,CFINVOKE`, `CFMAILPART,CFMAIL` | not listed: the engine evaluates these attributes as arguments of the parent call, outside any entry |
+| a static `cfquery` body (`#expr#` becomes a bind parameter) | not listed, same reason |
+
+Never listed, on Lucee and here: `cfoutput`, every `cfloop` form, `cfif`,
+`cfswitch`, `cftry`/`cfcatch`/`cffinally`, `cfscript`, `for`, a `cffunction`
+body. A `cfthread` body starts with an empty list, even inside a
+`<cfsavecontent>`.
+
+The list belongs to the request, not to the function: a CFC method called
+inside `<cflock>` and a `<cfinclude>` inside `<cfsavecontent>` both see the
+entry. A throw out of a body, or a `return` out of a function holding one,
+leaves nothing listed.
+
+`getBaseTagData()` finds only custom-tag (`CFTag`) ancestors on Lucee, so it
+throws `can't find base tag with name [cflock]` for a built-in tag, and it does
+here. (An extension tag here does return its data: Lucee's own extension tags
+are Java objects that cannot be found either, so this is a deliberate superset.)
+
+Not copied from Lucee: a `<cfbreak>` out of a `<cftransaction>` leaves
+`CFTRANSACTION` listed for the rest of the request there, a leak. Here the
+`finally` that ends the block removes it.
+
+A `break` or `continue` out of a `<cflock>` or `<cfsavecontent>` body inside a
+loop leaves its entry until the enclosing function returns, as the capture
+buffer of a `<cfsavecontent>` already does; the entry carries no data and costs
+one vector slot.
+
 ## Still open
 
 * **`tagContext` differences from Lucee.** `id` is `CFML` where Lucee has `??`, and
@@ -52,8 +95,8 @@ two extensions declaring one tag (case-insensitive) refused at load
 * **Write-back error timing.** Only the plain `Call` arm hands a write-back error
   to the enclosing `try`. The other call arms (method calls, named-argument
   calls) still return it past the handler, as they always did for dotted targets.
-* **Built-in tags in `getBaseTagList()`.** Not listed. Whether Lucee lists them
-  was not measured here.
+* **Built-in tags in `getBaseTagList()`**: see the next section for what is
+  listed and the few forms that are not.
 
 ## Open: decisions needed
 

@@ -866,9 +866,13 @@ An open extension tag is an ancestor of everything in its body, so
 `getBaseTagList()` lists it, innermost first, as `CF<NAME>` (`CFDOCUMENTSECTION,CFDOCUMENT`),
 and `getBaseTagData("cfdocument")` returns a struct with its `attributes` and
 `thistag.hasEndTag`. It is gone when the tag ends or a throw leaves its body.
-Built-in tags such as `<cfoutput>` are still not listed: the engine does not
-track them, and this has not been compared with Lucee. A custom tag is listed as
-`CF_NAME`, as before.
+Built-in tags are listed the way Lucee lists them: `<cfsavecontent>`, `<cfsilent>`,
+`<cflock>`, `<cftransaction>`, and the body of `<cfquery>`/`<cfmail>` appear
+(`CFDOCUMENT,CFLOCK,CFSAVECONTENT`), while `<cfoutput>`, `<cfloop>`, `<cfif>` and
+the other inline-compiled tags never do. `getBaseTagData()` does not find a
+built-in tag. A custom tag is listed as `CF_NAME`, as before.
+See `docs/extension-tags-gaps.md` for the probed table and the few forms not
+covered.
 
 **Errors.** When a handler (or the refusal in front of it) fails, the innermost
 `tagContext` frame carries `tag`, the tag as written (`cfpdf`), next to

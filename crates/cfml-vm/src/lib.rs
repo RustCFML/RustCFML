@@ -9,6 +9,7 @@ use cfml_common::vfs::{RealFs, Vfs, VfsDirEntry};
 use cfml_common::vm::{CfmlError, CfmlErrorType, CfmlResult};
 use cfml_qoq::function::{QoQFn, QoQFnKind, QoQFunctionRegistry};
 use indexmap::IndexMap;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 /// Fx-hashed maps for the engine's own path/id-keyed caches (GH #425): every
 /// construction probes a dozen of these with an ~80-byte source path, and
@@ -3387,9 +3388,10 @@ pub struct CfmlVirtualMachine {
     /// between their start and end ops — the ancestry must also include
     /// self-closing tags and cfmodule invocations while their template runs.
     base_tag_stack: Vec<BaseTagEntry>,
-    /// `base_tag_stack` depth at the moment the running cfthread seeded its own
-    /// `attributes` scope (see `run_thread_body`). A custom tag or `<cfmodule>`
-    /// entered INSIDE the thread body pushes past this mark, and its own
+    /// Number of data-carrying `base_tag_stack` entries (custom, `cfmodule` and
+    /// extension tags; see [`Self::data_base_tag_count`]) at the moment the
+    /// running cfthread seeded its own `attributes` scope (see `run_thread_body`).
+    /// A custom tag or `<cfmodule>` entered INSIDE the thread body pushes past this mark, and its own
     /// attributes must then win over the thread's — without it, a module
     /// invoked from a thread that carries attributes saw the THREAD's
     /// attributes and lost its own (GH #324).
@@ -5779,13 +5781,22 @@ pub(crate) struct TryHandler {
 struct BaseTagEntry {
     /// Uppercased ancestry name: `CF_MYTAG` for a `<cf_mytag>` or a
     /// cfimport-prefixed `<p:mytag>` invocation, `CFMODULE` for a
-    /// `<cfmodule>`/`module` one.
-    name: String,
+    /// `<cfmodule>`/`module` one, `CFLOCK` for a built-in tag Lucee lists
+    /// (see [`Self::builtin`]).
+    name: Cow<'static, str>,
     /// The tag's live Arc-backed `variables` scope — what `getBaseTagData()`
     /// hands back. Sharing the Arc (rather than snapshotting) is the whole
     /// point: the fragment/slot pattern DEPOSITS into an ancestor's
     /// `attributes` through this reference and the ancestor must see it.
-    tag_vars: CfmlStruct,
+    /// `None` for a built-in tag (`<cflock>`, `<cfsavecontent>`, …): Lucee
+    /// lists those in `getBaseTagList()` but `getBaseTagData()` only finds
+    /// custom-tag (`CFTag`) ancestors and throws "can't find base tag" for them.
+    tag_vars: Option<CfmlStruct>,
+    /// For a built-in capture tag (`<cfsavecontent>`, `<cfsilent>`, a query or
+    /// mail body…): `saved_output_buffers.len()` once its capture buffer was
+    /// pushed, so the matching `__cfsavecontent_end` removes exactly its own
+    /// entry and never an enclosing one. 0 for every other entry.
+    capture_depth: usize,
     /// The tag TEMPLATE's file stem, lower-cased (`leaf` for `leaf.cfm`) —
     /// what `getBaseTagData(name)` matches on, NOT [`Self::name`].
     ///
@@ -7665,7 +7676,7 @@ impl CfmlVirtualMachine {
         // body can out-scope it (GH #324) — see `thread_attrs_tag_depth`.
         if let Some(attrs) = attributes {
             self.globals.insert("attributes".to_string(), attrs);
-            self.thread_attrs_tag_depth = self.base_tag_stack.len();
+            self.thread_attrs_tag_depth = self.data_base_tag_count();
         }
         // Hand the collector the scopes this body can still reach, so a
         // generation pinned by a long-running thread is ATTRIBUTED to that
@@ -10446,6 +10457,7 @@ impl CfmlVirtualMachine {
             && (custom_tag_frame || frame_args_explicit_only_before);
         let try_depth_before = self.try_stack.len();
         let saved_buffers_before = self.saved_output_buffers.len();
+        let base_tags_before = self.base_tag_stack.len();
         // GH #544: a query loop pops its query in a `finally`, but an exit
         // that skips the `finally` (`cfexit` from a custom tag or an include,
         // `abort`) would leave it pinned and its columns visible for the rest
@@ -10534,6 +10546,11 @@ impl CfmlVirtualMachine {
         if result.is_ok() {
             while self.saved_output_buffers.len() > saved_buffers_before {
                 self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
+            }
+            // Same for a built-in tag a `return` left open (`<cflock>`,
+            // `<cfsavecontent>`, …): it must not stay in getBaseTagList().
+            if self.base_tag_stack.len() > base_tags_before {
+                self.base_tag_stack.truncate(base_tags_before);
             }
         }
 
@@ -12628,7 +12645,7 @@ impl CfmlVirtualMachine {
                         }
                     } else if reserved && name_lower == "attributes"
                         && self.globals.contains_key("attributes")
-                        && self.base_tag_stack.len() <= self.thread_attrs_tag_depth
+                        && self.data_base_tag_count() <= self.thread_attrs_tag_depth
                         && !(locals.contains_key("attributes")
                             && !inherited_or_param_keys.contains("attributes"))
                     {
@@ -24256,11 +24273,19 @@ impl CfmlVirtualMachine {
                 "__cfsavecontent_start" => {
                     self.saved_output_buffers
                         .push(std::mem::take(&mut self.output_buffer));
+                    // An optional tag key names a built-in tag Lucee lists in
+                    // getBaseTagList() while its body runs; every capture
+                    // without one (cfhtmlhead, cfmarkdown, …) stays unlisted.
+                    if let Some(name) = args.first().and_then(|a| Self::builtin_base_tag_name(a)) {
+                        self.push_builtin_base_tag(name, self.saved_output_buffers.len());
+                    }
                     return Ok(CfmlValue::Null);
                 }
                 "__cfsavecontent_end" => {
+                    let depth = self.saved_output_buffers.len();
                     let captured = std::mem::take(&mut self.output_buffer);
                     self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
+                    self.end_capture_base_tag(depth);
                     return Ok(CfmlValue::string(captured));
                 }
                 "invoke" => {
@@ -25040,6 +25065,7 @@ impl CfmlVirtualMachine {
                         // `finally` still runs, and its `end` must find its own
                         // mark rather than pop an enclosing block's.
                         self.transaction_block_marks.push(self.transaction_depth);
+                        self.push_builtin_base_tag("CFTRANSACTION", 0);
                     }
                     return result;
                 }
@@ -25055,6 +25081,7 @@ impl CfmlVirtualMachine {
                         Some(m) => m,
                         None => return Ok(CfmlValue::Null),
                     };
+                    self.end_builtin_base_tag("CFTRANSACTION");
                     while self.transaction_depth >= mark && self.transaction_depth > 0 {
                         self.cftransaction_commit()?;
                     }
@@ -25323,9 +25350,15 @@ impl CfmlVirtualMachine {
                 }
                 "__cflock_start" => {
                     let opts = self.parse_lock_opts(&args)?;
-                    return self.acquire_named_lock(&opts).map(CfmlValue::Bool);
+                    let acquired = self.acquire_named_lock(&opts)?;
+                    // The body (and `__cflock_end`) only runs when it was acquired.
+                    if acquired {
+                        self.push_builtin_base_tag("CFLOCK", 0);
+                    }
+                    return Ok(CfmlValue::Bool(acquired));
                 }
                 "__cflock_end" => {
+                    self.end_builtin_base_tag("CFLOCK");
                     // Release the most recently acquired lock. The argument is the same
                     // attribute set `__cflock_start` was given, so the effective name is
                     // derived identically (a `scope=` lock has no `name` attribute).
@@ -26986,7 +27019,7 @@ impl CfmlVirtualMachine {
                         .base_tag_stack
                         .iter()
                         .rev()
-                        .map(|e| e.name.clone())
+                        .map(|e| e.name.as_ref())
                         .collect::<Vec<_>>()
                         .join(&delim);
                     return Ok(CfmlValue::string(list));
@@ -27021,12 +27054,15 @@ impl CfmlVirtualMachine {
                     };
                     let mut seen = 0usize;
                     for entry in self.base_tag_stack.iter().rev() {
+                        // Built-in tags (`<cflock>`, `<cfsavecontent>`, …) are listed
+                        // by getBaseTagList() but carry no data to find, as on Lucee.
+                        let Some(vars) = &entry.tag_vars else { continue };
                         if !entry.stem.eq_ignore_ascii_case(want_stem) {
                             continue;
                         }
                         seen += 1;
                         if seen == instance {
-                            return Ok(CfmlValue::Struct(entry.tag_vars.clone()));
+                            return Ok(CfmlValue::Struct(vars.clone()));
                         }
                     }
                     // The requested name is echoed AS WRITTEN (Lucee-measured);
@@ -27115,8 +27151,9 @@ impl CfmlVirtualMachine {
                         Self::base_tag_identity(&path_spec, import_tag.as_deref())
                     };
                     self.base_tag_stack.push(BaseTagEntry {
-                        name: bt_name,
-                        tag_vars: tag_vars.clone(),
+                        name: Cow::Owned(bt_name),
+                        tag_vars: Some(tag_vars.clone()),
+                        capture_depth: 0,
                         stem: Self::base_tag_stem(&resolved),
                     });
 
@@ -27228,8 +27265,9 @@ impl CfmlVirtualMachine {
                     let import_tag = args.get(2).map(|v| v.as_string());
                     let bt_name = Self::base_tag_identity(&path_spec, import_tag.as_deref());
                     self.base_tag_stack.push(BaseTagEntry {
-                        name: bt_name,
-                        tag_vars: tag_vars.clone(),
+                        name: Cow::Owned(bt_name),
+                        tag_vars: Some(tag_vars.clone()),
+                        capture_depth: 0,
                         stem: Self::base_tag_stem(&resolved),
                     });
 

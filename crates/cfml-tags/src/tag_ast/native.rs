@@ -199,7 +199,7 @@ impl Template {
         let mut built = Vec::new();
         match name {
             "cfsilent" => {
-                built.push(cfml_ast::tag_build::call_statement("__cfsavecontent_start", vec![], loc));
+                built.push(cfml_ast::tag_build::call_statement("__cfsavecontent_start", vec![cfml_ast::tag_build::string("cfsilent", loc)], loc));
                 built.extend(body);
                 built.push(cfml_ast::tag_build::call_statement("__cfsavecontent_end", vec![], loc));
             }
@@ -211,7 +211,7 @@ impl Template {
                     Some(v) => tag.store("variable", v, end)?,
                     None => Statement::Var(Var { name: "__savecontent_result".to_string(), value: Some(end), location: loc }),
                 };
-                built.push(cfml_ast::tag_build::call_statement("__cfsavecontent_start", vec![], loc));
+                built.push(cfml_ast::tag_build::call_statement("__cfsavecontent_start", vec![cfml_ast::tag_build::string("cfsavecontent", loc)], loc));
                 built.extend(body);
                 built.push(store);
             }
@@ -221,22 +221,15 @@ impl Template {
                 // (and `__cflock_end` must not run, nothing was acquired).
                 let text = tag.literal_struct(|_| true);
                 let args = self.expression(&text, start)?;
-                let end = |args: &Expression| cfml_ast::tag_build::call_statement("__cflock_end", vec![args.clone()], loc);
-                let mut guarded = body;
-                guarded.push(end(&args));
+                // `finally`, not an end at the foot of the body and another in a
+                // `catch`: a `return`, `break` or `continue` out of the body must
+                // release the lock too. Same shape as the script form's.
+                let end = cfml_ast::tag_build::call_statement("__cflock_end", vec![args.clone()], loc);
                 let try_stmt = Statement::Try(Try {
-                    body: guarded,
-                    catches: vec![Catch {
-                        var_type: Some("any".to_string()),
-                        var_name: "__lock_e".to_string(),
-                        body: vec![
-                            end(&args),
-                            Statement::Throw(Throw { message: Some(cfml_ast::tag_build::ident("__lock_e", loc)), type_: None, location: loc }),
-                        ],
-                        location: loc,
-                    }],
-                    finally_body: None,
-                    finally_location: None,
+                    body,
+                    catches: Vec::new(),
+                    finally_body: Some(vec![end]),
+                    finally_location: Some(SourceLocation::SYNTHETIC),
                     location: loc,
                     generated: true,
                 });
@@ -413,7 +406,7 @@ impl Template {
                 let lit = tp::cfmailpart_literal(&tag.attrs);
                 match close {
                     Some(c) => {
-                        let open = tag.emit(None, "__cfsavecontent_start()")?;
+                        let open = tag.emit(None, "__cfsavecontent_start(\"cfmailpart\")")?;
                         built.extend(open);
                         built.extend(self.walk_body(tag_end, c, name, true)?);
                         let app = tag.emit(None, &format!("arrayAppend(__cfmail_parts, structAppend({lit}, {{ body: __cfsavecontent_end() }}))"))?;
@@ -444,7 +437,7 @@ impl Template {
                     return Ok(true);
                 };
                 if suppress {
-                    let open = tag.emit(None, "__cfsavecontent_start()")?;
+                    let open = tag.emit(None, "__cfsavecontent_start(\"cfprocessingdirective\")")?;
                     built.extend(open);
                     built.extend(self.walk_body(tag_end, c, name, out)?);
                     let tail = tag.emit(None, "writeOutput(__cfprocessingdirective_collapse(__cfsavecontent_end()))")?;
@@ -476,7 +469,7 @@ impl Template {
             parts.extend(["params: __cfmail_params", "parts: __cfmail_parts", "body: __cfmail_body"].map(String::from));
             let mark = tp::mark_abs('F', start);
             let mut built = self.parse_script(format!(
-                "{mark}var __cfmail_params = [];\nvar __cfmail_parts = [];\n__cfsavecontent_start();\n"
+                "{mark}var __cfmail_params = [];\nvar __cfmail_parts = [];\n__cfsavecontent_start(\"cfmail\");\n"
             ))?;
             built.extend(self.walk_body(tag_end, close, "cfmail", true)?);
             built.extend(self.parse_script(format!("{mark}var __cfmail_body = __cfsavecontent_end();\n"))?);
@@ -1134,7 +1127,7 @@ impl Template {
         if name == "cfquery" {
             let opts = tp::cfquery_options(&tag.attrs, &tag.order);
             let init = tag.emit(Some("__cfquery_params"), "[]")?;
-            let start_call = tag.emit(None, "__cfsavecontent_start()")?;
+            let start_call = tag.emit(None, if name == "cfquery" { "__cfsavecontent_start(\"cfquery\")" } else { "__cfsavecontent_start()" })?;
             let call = tag.emit(None, &format!("queryExecute(__cfsavecontent_end(), __cfquery_params, {opts})"))?;
             built.extend(init);
             built.extend(start_call);

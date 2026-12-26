@@ -962,7 +962,13 @@ impl Parser {
                         }))
                     };
                     let mut stmts = vec![Statement::Expression(ExpressionStatement {
-                        expr: call("__cfsavecontent_start"),
+                        expr: {
+                            let mut c = call("__cfsavecontent_start");
+                            if let Expression::FunctionCall(f) = &mut c {
+                                f.arguments.push(capture_key("cfprocessingdirective", stmt_loc));
+                            }
+                            c
+                        },
                         location: stmt_loc,
                     })];
                     stmts.extend(body);
@@ -1733,7 +1739,7 @@ impl Parser {
                         name: "__cfsavecontent_start".to_string(),
                         location: stmt_loc.clone(),
                     })),
-                    arguments: vec![],
+                    arguments: vec![capture_key("cfsavecontent", stmt_loc.clone())],
                     location: stmt_loc.clone(),
                 })),
                 location: stmt_loc.clone(),
@@ -1784,7 +1790,7 @@ impl Parser {
                         name: "__cfsavecontent_start".to_string(),
                         location: stmt_loc.clone(),
                     })),
-                    arguments: vec![],
+                    arguments: vec![capture_key("cfsilent", stmt_loc.clone())],
                     location: stmt_loc.clone(),
                 })),
                 location: stmt_loc.clone(),
@@ -4586,7 +4592,7 @@ impl Parser {
                             name: "__cfsavecontent_start".to_string(),
                             location: loc,
                         })),
-                        arguments: vec![],
+                        arguments: vec![capture_key("cfsavecontent", loc)],
                         location: loc,
                     })),
                     location: loc,
@@ -4683,7 +4689,7 @@ impl Parser {
                     })),
                     // __cfsavecontent_start();
                     Statement::Expression(ExpressionStatement {
-                        expr: call("__cfsavecontent_start", vec![]),
+                        expr: call("__cfsavecontent_start", vec![capture_key("cfquery", loc)]),
                         location: loc,
                     }),
                 ];
@@ -5273,7 +5279,7 @@ impl Parser {
                         name: Box::new(Expression::Identifier(Identifier {
                             name: "__cfsavecontent_start".to_string(), location: loc,
                         })),
-                        arguments: vec![],
+                        arguments: vec![capture_key("cfmail", loc)],
                         location: loc,
                     })),
                     location: loc,
@@ -5399,7 +5405,7 @@ impl Parser {
                 name: Box::new(Expression::Identifier(Identifier {
                     name: "__cfsavecontent_start".to_string(), location: loc,
                 })),
-                arguments: vec![],
+                arguments: vec![capture_key("cfmailpart", loc)],
                 location: loc,
             })),
             location: loc,
@@ -9082,4 +9088,11 @@ fn collect_proc_out_vars(stmts: &[Statement], out: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// The argument a lowering passes to `__cfsavecontent_start` to name the built-in
+/// tag whose body the capture holds. The VM lists that tag in `getBaseTagList()`
+/// while the body runs (only the tags Lucee lists; see `intercepts_tags.rs`).
+fn capture_key(key: &str, location: SourceLocation) -> Expression {
+    Expression::Literal(Literal { value: LiteralValue::String(key.to_string()), location })
 }

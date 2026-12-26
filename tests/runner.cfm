@@ -722,6 +722,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="tags/test_cffunction_output_true_body.cfm" />
 <cf_runtest file="tags/test_getbasetag_functions.cfm" />
 <cf_runtest file="tags/test_capture_break_continue.cfm" />
+<cf_runtest file="tags/test_getbasetaglist_builtin_tags.cfm" />
 <cf_runtest file="tags/test_custom_tag_attribute_collection.cfm" />
 <cf_runtest file="tags/test_cfthread_module_attributes.cfm" />
 <cf_runtest file="tags/test_tags_customtag_lifecycle.cfm" />
