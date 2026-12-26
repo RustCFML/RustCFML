@@ -456,7 +456,11 @@ fn a_child_outside_its_parent_is_refused() {
 #[test]
 fn a_tag_no_extension_provides_still_refuses() {
     let out = catching(r##"ldap action="query";"##);
-    assert_eq!(out, "raised|Tag <cfldap> is not implemented, and no loaded extension provides it.");
+    assert_eq!(
+        out,
+        "raised|Tag <cfldap> is not implemented, and no loaded extension provides it. \
+         It is a tag an extension provides: install one with `rustcfml ext install <file.rcx>`."
+    );
 }
 
 // ---------------------------------------------------------------------------

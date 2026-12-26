@@ -129,6 +129,10 @@ name = "foreign_file_changes"
 path = "tests/foreign_file_changes.rs"
 
 [[test]]
+name = "foreign_tags_poc"
+path = "tests/foreign_tags_poc.rs"
+
+[[test]]
 name = "tag_ast_golden"
 path = "tests/tag_ast_golden.rs"
 

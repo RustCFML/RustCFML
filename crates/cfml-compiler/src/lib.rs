@@ -11,4 +11,5 @@ pub use cfml_script::{lexer, parser, token};
 pub mod param_meta;
 pub use cfml_tags::{tag_ast, tag_parser};
 
+pub use cfml_source::ext_tags;
 pub use param_meta::param_metadata_default;

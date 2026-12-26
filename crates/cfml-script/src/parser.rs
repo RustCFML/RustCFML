@@ -104,6 +104,18 @@ const UNSUPPORTED_TAG_STATEMENTS: &[&str] = &[
     "update", "wddx", "websocket", "window", "xml",
 ];
 
+/// Does `bare` (a tag name without `cf`) take the tag-statement forms? The tags
+/// the engine knows it does not implement, and the tags a loaded extension declares.
+fn is_tag_statement_name(bare: &str) -> bool {
+    UNSUPPORTED_TAG_STATEMENTS.contains(&bare) || cfml_source::ext_tags::is_declared(bare)
+}
+
+/// Is `bare` a CFML tag the engine knows it does not implement (so an extension
+/// is the expected way to get it)?
+pub fn is_known_extension_tag(bare: &str) -> bool {
+    UNSUPPORTED_TAG_STATEMENTS.contains(&bare.to_ascii_lowercase().as_str())
+}
+
 impl Parser {
     /// Parser over plain script. A tag island (a ``` fence) is not this
     /// parser's: a script that holds one is read by the tag front end
@@ -1189,7 +1201,7 @@ impl Parser {
         if let Token::Identifier(ref s) = self.peek(0) {
             let lower = s.to_lowercase();
             if let Some(bare) = lower.strip_prefix("cf") {
-                if UNSUPPORTED_TAG_STATEMENTS.contains(&bare)
+                if is_tag_statement_name(bare)
                     && matches!(self.peek(1), Token::LParen)
                     && (matches!(self.peek(2), Token::RParen)
                         || (self.is_identifier_like_at(2) && matches!(self.peek(3), Token::Equal)))
@@ -1313,7 +1325,7 @@ impl Parser {
                     // one and you must delete it from here — the two lists are
                     // asserted disjoint by
                     // `tests/core/test_script_tag_statement_refusals.cfm`.
-                    _ if UNSUPPORTED_TAG_STATEMENTS.contains(&bare) => {
+                    _ if is_tag_statement_name(bare) => {
                         Some(TagStmt::Extension(bare.to_string()))
                     }
                     _ => None,
