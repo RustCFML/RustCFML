@@ -43,8 +43,29 @@ pub struct ScriptTag {
     pub lowering: Lowering,
 }
 
+/// A tag island (```` ```<cfset x = 1>``` ````) of the source, by code point: what
+/// Lucee reports as a `TagIsland` node. The island's statements are spliced into the
+/// script around it, so the lowered tree no longer says where it stood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagIsland {
+    /// The tag source inside the fences: `inner.0` is just after the opening fence,
+    /// `inner.1` at the closing one.
+    pub inner: (u32, u32),
+    /// Just after the closing fence.
+    pub end: u32,
+    /// Whether `#expr#` in the island's text is interpolated (the script stands in a `<cfoutput>`).
+    pub output: bool,
+}
+
+/// What a recording saw: the script-form tags and the tag islands.
+#[derive(Debug, Default)]
+pub struct Recorded {
+    pub tags: Vec<ScriptTag>,
+    pub islands: Vec<TagIsland>,
+}
+
 thread_local! {
-    static RECORDER: RefCell<Option<Vec<ScriptTag>>> = const { RefCell::new(None) };
+    static RECORDER: RefCell<Option<Recorded>> = const { RefCell::new(None) };
 }
 
 /// Whether a recorder is active on this thread (the parser skips the work otherwise).
@@ -55,16 +76,25 @@ pub fn recording() -> bool {
 pub(crate) fn record(tag: ScriptTag) {
     RECORDER.with(|r| {
         if let Some(v) = r.borrow_mut().as_mut() {
-            v.push(tag);
+            v.tags.push(tag);
         }
     });
 }
 
-/// Runs `f` with a recorder active and returns its result with every script-form tag the
-/// parsers it ran recorded.
-pub fn collect<T>(f: impl FnOnce() -> T) -> (T, Vec<ScriptTag>) {
-    let outer = RECORDER.with(|r| r.borrow_mut().replace(Vec::new()));
+/// Records a tag island, while a recorder is active (the tag front end calls this).
+pub fn record_island(island: TagIsland) {
+    RECORDER.with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.islands.push(island);
+        }
+    });
+}
+
+/// Runs `f` with a recorder active and returns its result with every script-form tag and
+/// tag island the parsers it ran recorded.
+pub fn collect<T>(f: impl FnOnce() -> T) -> (T, Recorded) {
+    let outer = RECORDER.with(|r| r.borrow_mut().replace(Recorded::default()));
     let out = f();
-    let tags = RECORDER.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default();
-    (out, tags)
+    let rec = RECORDER.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default();
+    (out, rec)
 }

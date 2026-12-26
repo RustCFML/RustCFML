@@ -5001,12 +5001,24 @@ What still differs:
   file containing CFML tags, is a template). Lucee requires the path to map to a mapping.
 - `astFromPath` is a file read: `security.disallowedFunctions` containing `fileRead` refuses it too, and
   `--sandbox` serves it from the virtual filesystem like `fileRead`.
-- **A tag island is not a `TagIsland` node yet.** Lucee 7.1.2.191 reports a ```` ``` ```` island as a `TagIsland` whose body
-  holds the tags it wrote as `CFMLTag` nodes (an extension tag included, with `extension` here). `astFromString` /
-  `astFromPath` show the statements the tag front end builds for the island instead, so a tag in an island appears as the
-  runtime call it lowers to (`__WRITETEXT`, `__CFTAG_START`) and not as a `CFMLTag`. It is the same for a built-in tag
-  (`<cfset>`) as for an extension one; a `<cfscript>` body in a *tag-mode* template is read the same way. Open; the fix is
-  to build the island from the tag tree (`tag_tree.rs`) and wrap it in a `TagIsland` node.
+- **A tag island is a `TagIsland` node** (probed on Lucee 7.1.2.191): one per ```` ``` ```` block, in the
+  script around it (program, function, `if`, `try`, `catch`, closure, `switch` and loop bodies, a `<cfscript>` body in a
+  template, and nested: an island in a script in a tag in an island). Its `start` is just after the opening
+  fence and its `end` just after the closing one; its `body` is a flat array of the text and tags written in it
+  (`ExpressionStatement` text, `CFMLTag` nodes, an extension tag too, with `extension` here), `[]` for an empty island.
+  `#expr#` in an island's text is interpolated only where the script stands in a `<cfoutput>`, as on Lucee. Nothing
+  of the lowering (`__WRITETEXT`, `__CFTAG_START`) shows. The tags are read from the tag source
+  (`tag_tree.rs`), so everything §134 says about a tag template holds inside an island too (attribute values
+  without extents, `<cfreturn>`'s attribute is `noname` where Lucee has `expr`, the text after `<cfoutput>`'s opening
+  tag starts one character earlier, `raw` of a text with a `#` does not double it, a self-closing `<cf_x />` has no `body`).
+  Execution and compiled code are unchanged: the island's statements still splice into the script; the value layer
+  groups them back. Still different from Lucee: two islands written back to back (```` ``````<cfset b=2>``` ````)
+  are two `TagIsland`s here and one on Lucee (its second fence ends nothing, the text `` ```<cfset b=2> `` stays inside
+  the first); a script component is a `ComponentDeclaration`, not Lucee's `CFMLTag`: an island in it is a
+  `TagIsland` in its `body`, and the functions it declares are not listed again in `functions`; an island in the body of a
+  script `interface` is not a `TagIsland` (the interface lists the functions it declares); an empty island at the very start or end of a nested block has no statement to anchor
+  it and is dropped (between two statements, or at the edge of the program or a `<cfscript>` body, it is kept); a
+  `<cfscript>` island in a tag nested in `<cftransaction>` is read without the enclosing transaction's depth.
 - **`<cfimport>` is refused** (`<cfimport> is not supported when parsing to an AST`). Lucee resolves the
   taglib against its own mappings at parse time and fails on any other path (probed on 7.1.2.191: a missing
   directory, an existing directory with no tags and a `.jar` all fail the same way); RustCFML's preprocessor

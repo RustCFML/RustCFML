@@ -303,6 +303,71 @@ assert("a comment ends at --->, not -->", arrayLen(astFromString("<!--- <!-- old
 assert("script throw keeps its named arguments", arrayLen(astFromString("throw(message='m', type='t');", "script").body[1].arguments), 2);
 assert("script throw: first argument is named", astFromString("throw(message='m', type='t');", "script").body[1].arguments[1].type, "NamedArgument");
 
+// A tag island (the triple-backtick tag block inside script) is a TagIsland node whose body holds the
+// tags written in it as CFMLTag nodes, not the runtime calls it lowers to. It starts just after the
+// opening fence and ends just after the closing one.
+fence = repeatString("`", 3);
+isl = astFromString("x = 1; " & fence & "<cfset y = 2>" & fence & " z = 3;", "script");
+assert("an island sits among the script statements", arrayLen(isl.body), 3);
+assert("an island is a TagIsland", isl.body[2].type, "TagIsland");
+assert("the statement before the island", isl.body[1].type, "AssignmentExpression");
+assert("the statement after the island", isl.body[3].type, "AssignmentExpression");
+assert("an island starts after its opening fence", isl.body[2].start.offset, 10);
+assert("an island ends after its closing fence", isl.body[2].end.offset, 26);
+assert("an island holds its tag as a CFMLTag", isl.body[2].body[1].type, "CFMLTag");
+assert("the tag in an island: name", isl.body[2].body[1].name, "set");
+assert("the tag in an island: extent", astTagText("x = 1; " & fence & "<cfset y = 2>" & fence & " z = 3;", isl.body[2].body[1]), "<cfset y = 2>");
+assert("a cfset in an island carries its expression", isl.body[2].body[1].attributes[1].value.type, "AssignmentExpression");
+
+isl = astFromString(fence & "a <cfif b>c</cfif>" & fence, "script");
+assert("an island holds text and tags in order: text", isl.body[1].body[1].expression.value, "a ");
+assert("an island holds text and tags in order: tag", isl.body[1].body[2].name, "if");
+assert("a body tag in an island has its body", isl.body[1].body[2].body.body[1].expression.value, "c");
+
+isl = astFromString("x = 1; " & fence & fence & " z = 3;", "script");
+assert("an empty island is a TagIsland", isl.body[2].type, "TagIsland");
+assert("an empty island has an empty body", arrayLen(isl.body[2].body), 0);
+
+isl = astFromString("function f() { " & fence & "<cfset q = 1>" & fence & " return 1; }", "script");
+assert("an island in a function body", isl.body[1].body.body[1].type, "TagIsland");
+assert("a statement after it in the function body", isl.body[1].body.body[2].type, "ReturnStatement");
+isl = astFromString("if (a) { " & fence & "<cfset q = 1>" & fence & " }", "script");
+assert("an island in an if block", isl.body[1].consequent.body[1].type, "TagIsland");
+isl = astFromString("try { " & fence & "<cfset q = 1>" & fence & " } catch (any e) { " & fence & "<cfset r = 1>" & fence & " }", "script");
+assert("an island in a try block", isl.body[1].body.body[1].type, "TagIsland");
+assert("an island in a catch block", isl.body[1].handlers[1].body.body[1].type, "TagIsland");
+
+// In a tag template, the island is in a <cfscript> body.
+isrc = "<" & "cfscript>x = 1; " & fence & "<cfset y = 2>" & fence & " z = 3;<" & "/cfscript>";
+isl = astFromString(isrc, "tag");
+assert("an island in a cfscript body of a template", isl.body[1].body.body[2].type, "TagIsland");
+assert("an island in a cfscript body holds its tag", isl.body[1].body.body[2].body[1].name, "set");
+assert("the statement after an island in a cfscript body", isl.body[1].body.body[3].type, "AssignmentExpression");
+
+// Islands nest: a script in a tag in an island holds another island.
+isl = astFromString(fence & "<" & "cfscript>a = 1; " & fence & "<cfset q = 1>" & fence & " b = 2;<" & "/cfscript>" & fence, "script");
+inner = isl.body[1].body[1].body.body;
+assert("a nested island: the outer", isl.body[1].type, "TagIsland");
+assert("a nested island: the script tag it holds", isl.body[1].body[1].name, "script");
+assert("a nested island: the inner is a TagIsland", inner[2].type, "TagIsland");
+assert("a nested island: the inner holds its tag", inner[2].body[1].name, "set");
+assert("a nested island: the statements around the inner", inner[1].type & "," & inner[3].type, "AssignmentExpression,AssignmentExpression");
+
+if (isRustCFML()) {
+	// The inner tags are what the front end reads: an extension tag carries the extension that provides it.
+	isl = astFromString(fence & "<cfset v = 1>" & fence, "script");
+	assert("a CFMLTag in an island is built in", isl.body[1].body[1].isBuiltIn, true);
+	assert("no runtime call of the lowering is in an island", findNoCase("__WRITETEXT", serializeJson(isl)), 0);
+	assert("no tag call of the lowering is in an island", findNoCase("__CFTAG", serializeJson(isl)), 0);
+	// A function an island declares in a script component is the island's, a TagIsland in the component's body
+	// (Lucee reports the component itself as a CFMLTag; here it stays a ComponentDeclaration).
+	comp = astFromString("component { " & fence & "<cffunction name=""f""><cfreturn 1></cffunction>" & fence & " function g() {} }", "script").body[1];
+	assert("an island declaring a function is in the component body", comp.body.body[1].type, "TagIsland");
+	assert("the island holds the cffunction", comp.body.body[1].body[1].name, "function");
+	assert("the island's function is not also listed", arrayLen(comp.functions), 1);
+	assert("the component's own function is", comp.functions[1].name, "g");
+}
+
 // A long operator chain (`1 + 1 + ... `) is a left-deep tree; building its AST value
 // used to recurse once per operand and abort the process around 9,000 terms.
 // Lucee itself overflows its stack building the AST of a 15000-term chain, so only RustCFML runs this block.
