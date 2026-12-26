@@ -11,8 +11,9 @@ pub struct Position {
     /// index, not a byte offset: the lexer works on `Vec<char>`). It is
     /// relative to the text the lexer was given, so until the tag front-end
     /// parses templates directly it is an offset into the *preprocessed*
-    /// script for tag files. Convert with a source index to get byte or
-    /// UTF-16 offsets. `u32` for the same reason as `line`.
+    /// script for tag files. This is also the unit the AST functions report
+    /// (code points, `mid()`'s unit); convert with a source index to get byte
+    /// or UTF-16 offsets. `u32` for the same reason as `line`.
     pub offset: u32,
 }
 

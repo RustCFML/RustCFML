@@ -1,4 +1,34 @@
 //! CFML Abstract Syntax Tree
+//!
+//! # Source extents
+//!
+//! Every node's `location` is the construct's real extent: `start` is the first
+//! character of its first token and `end` is just past the last character of its
+//! last token (`SourceLocation` ends are exclusive). Offsets are CODE POINT
+//! (Unicode scalar) indexes into the source, the unit of `mid()` / `len()`, so
+//! `mid(src, start.offset + 1, end.offset - start.offset)` is the node's text.
+//!
+//! Conventions, pinned by `crates/cfml-compiler/tests/ast_extents.rs`:
+//!
+//! * Whether a statement's extent includes its trailing `;` is per kind, as in
+//!   Lucee 7.1's AST (probed with `astFromString`; `Parser::statement_span` is the
+//!   one place). An EXPRESSION statement (`save( a );`, `x = 1;`, `x += 2;`, `x++;`,
+//!   `var x = 1;`) ends BEFORE its `;`: an `ExpressionStatement` has exactly the
+//!   extent of the expression it holds. `return`, `break`, `continue`, `throw`,
+//!   `include`, `import`, `rethrow`, `var x;`, `param`, `abort`, `exit`, a script-form
+//!   tag (`location url="x";`), a property and `do { } while (x);` INCLUDE the `;`.
+//!   A block statement (`if`, `for`, `try`, a function or component declaration…)
+//!   ends at its closing `}`; a `;` after it is no part of it.
+//! * `#...#` interpolation delimiters and grouping parentheses are NOT part of
+//!   the inner expression's extent: `(a + b) * c` has a `+` node covering
+//!   `a + b`, and the `*` node covering `(a + b) * c` because it starts at its
+//!   left operand's first token, the `(`.
+//! * A binary, ternary, elvis, assignment, call, member, index and postfix node
+//!   starts where its leftmost operand starts and ends with its last token.
+//! * A `Program` covers the whole source; a tag template node covers
+//!   `<cfxxx …>` through `</cfxxx>` (or the end of the tag when it has no body).
+//! * Scaffolding the tag lowering invents carries the `generated` / synthetic
+//!   location and has no extent of its own.
 
 use cfml_source::position::SourceLocation;
 
@@ -87,6 +117,9 @@ pub struct Param {
     /// Javadoc-style `@paramname.key value` annotations attached to this
     /// parameter (e.g. WireBox `@configuredFeatures.inject coldbox:setting:features`).
     pub annotations: Vec<(String, String)>,
+    /// The parameter as written: `required string name = "x"`, without the comma.
+    /// `SYNTHETIC` for a parameter no source text declared.
+    pub location: SourceLocation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +171,9 @@ pub struct Assignment {
     pub value: Expression,
     pub operator: AssignOp,
     pub location: SourceLocation,
+    /// The assigned-to expression as written (`a.b[1]` in `a.b[1] += 2;`);
+    /// `SYNTHETIC` for an assignment the parser lowered from something else.
+    pub target_location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +222,9 @@ pub struct ElseIf {
     /// From the `else if` / `elseif` keyword. Each arm of a decision has a
     /// location of its own, so a consumer can attribute execution to the arm.
     pub location: SourceLocation,
+    /// The `if` of `else if` (the same as `location` for `elseif` and for a tag): the line
+    /// the condition is reported at, whatever sits between it and the `else`.
+    pub if_location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]
@@ -320,6 +359,383 @@ pub struct Output {
 pub struct Include {
     pub path: Expression,
     pub location: SourceLocation,
+}
+
+/// Calls `f` on every location of the tree below (and including) a node, so a
+/// pass can rewrite them in place. Used by the parser to give the nodes a
+/// statement's lowering invented the statement's extent (see `Parser::parse_statement`).
+pub type LocationVisitor<'a> = &'a mut dyn FnMut(&mut SourceLocation);
+
+fn visit_stmts(v: &mut [Statement], f: LocationVisitor) {
+    for s in v {
+        s.visit_locations_mut(f);
+    }
+}
+
+fn visit_exprs(v: &mut [Expression], f: LocationVisitor) {
+    for e in v {
+        e.visit_locations_mut(f);
+    }
+}
+
+fn visit_params(v: &mut [Param], f: LocationVisitor) {
+    for p in v {
+        f(&mut p.location);
+        if let Some(d) = &mut p.default {
+            d.visit_locations_mut(f);
+        }
+    }
+}
+
+fn visit_function(func: &mut Function, f: LocationVisitor) {
+    f(&mut func.location);
+    visit_params(&mut func.params, f);
+    visit_stmts(&mut func.body, f);
+}
+
+fn visit_component(c: &mut Component, f: LocationVisitor) {
+    f(&mut c.location);
+    for p in &mut c.properties {
+        f(&mut p.location);
+        if let Some(d) = &mut p.default {
+            d.visit_locations_mut(f);
+        }
+    }
+    for func in &mut c.functions {
+        visit_function(func, f);
+    }
+    visit_stmts(&mut c.body, f);
+    visit_stmts(&mut c.static_body, f);
+    for inner in &mut c.inner_classes {
+        visit_component(inner, f);
+    }
+}
+
+impl Statement {
+    /// See [`LocationVisitor`].
+    pub fn visit_locations_mut(&mut self, f: LocationVisitor) {
+        match self {
+            Statement::Expression(s) => {
+                f(&mut s.location);
+                s.expr.visit_locations_mut(f);
+            }
+            Statement::Assignment(s) => {
+                f(&mut s.location);
+                f(&mut s.target_location);
+                match &mut s.target {
+                    AssignTarget::Variable(_) => {}
+                    AssignTarget::ArrayAccess(a, b) => {
+                        a.visit_locations_mut(f);
+                        b.visit_locations_mut(f);
+                    }
+                    AssignTarget::StructAccess(a, _) => a.visit_locations_mut(f),
+                }
+                s.value.visit_locations_mut(f);
+            }
+            Statement::Return(s) => {
+                f(&mut s.location);
+                if let Some(v) = &mut s.value {
+                    v.visit_locations_mut(f);
+                }
+            }
+            Statement::If(s) => {
+                f(&mut s.location);
+                if let Some(l) = &mut s.else_location {
+                    f(l);
+                }
+                s.condition.visit_locations_mut(f);
+                visit_stmts(&mut s.then_branch, f);
+                for arm in &mut s.else_if {
+                    f(&mut arm.location);
+                    f(&mut arm.if_location);
+                    arm.condition.visit_locations_mut(f);
+                    visit_stmts(&mut arm.body, f);
+                }
+                if let Some(b) = &mut s.else_branch {
+                    visit_stmts(b, f);
+                }
+            }
+            Statement::Switch(s) => {
+                f(&mut s.location);
+                if let Some(l) = &mut s.default_location {
+                    f(l);
+                }
+                s.expression.visit_locations_mut(f);
+                for c in &mut s.cases {
+                    f(&mut c.location);
+                    visit_exprs(&mut c.values, f);
+                    visit_stmts(&mut c.body, f);
+                }
+                if let Some(b) = &mut s.default_case {
+                    visit_stmts(b, f);
+                }
+            }
+            Statement::For(s) => {
+                f(&mut s.location);
+                if let Some(i) = &mut s.init {
+                    i.visit_locations_mut(f);
+                }
+                if let Some(c) = &mut s.condition {
+                    c.visit_locations_mut(f);
+                }
+                if let Some(i) = &mut s.increment {
+                    i.visit_locations_mut(f);
+                }
+                visit_stmts(&mut s.body, f);
+            }
+            Statement::ForIn(s) => {
+                f(&mut s.location);
+                s.iterable.visit_locations_mut(f);
+                visit_stmts(&mut s.body, f);
+            }
+            Statement::While(s) => {
+                f(&mut s.location);
+                s.condition.visit_locations_mut(f);
+                visit_stmts(&mut s.body, f);
+            }
+            Statement::Do(s) => {
+                f(&mut s.location);
+                visit_stmts(&mut s.body, f);
+                s.condition.visit_locations_mut(f);
+            }
+            Statement::Break(s) => f(&mut s.location),
+            Statement::Continue(s) => f(&mut s.location),
+            Statement::Try(s) => {
+                f(&mut s.location);
+                if let Some(l) = &mut s.finally_location {
+                    f(l);
+                }
+                visit_stmts(&mut s.body, f);
+                for c in &mut s.catches {
+                    f(&mut c.location);
+                    visit_stmts(&mut c.body, f);
+                }
+                if let Some(b) = &mut s.finally_body {
+                    visit_stmts(b, f);
+                }
+            }
+            Statement::Throw(s) => {
+                f(&mut s.location);
+                if let Some(m) = &mut s.message {
+                    m.visit_locations_mut(f);
+                }
+            }
+            Statement::Rethrow(l) => f(l),
+            Statement::Import(s) => f(&mut s.location),
+            Statement::Var(s) => {
+                f(&mut s.location);
+                if let Some(v) = &mut s.value {
+                    v.visit_locations_mut(f);
+                }
+            }
+            Statement::ComponentDecl(s) => visit_component(&mut s.component, f),
+            Statement::InterfaceDecl(s) => {
+                f(&mut s.interface.location);
+                for func in &mut s.interface.functions {
+                    visit_function(func, f);
+                }
+            }
+            Statement::FunctionDecl(s) => visit_function(&mut s.func, f),
+            Statement::Output(s) => {
+                f(&mut s.location);
+                visit_stmts(&mut s.body, f);
+            }
+            Statement::Include(s) => {
+                f(&mut s.location);
+                s.path.visit_locations_mut(f);
+            }
+        }
+    }
+}
+
+impl Expression {
+    /// See [`LocationVisitor`].
+    pub fn visit_locations_mut(&mut self, f: LocationVisitor) {
+        match self {
+            Expression::Literal(e) => f(&mut e.location),
+            Expression::Identifier(e) => f(&mut e.location),
+            Expression::Array(e) => {
+                f(&mut e.location);
+                visit_exprs(&mut e.elements, f);
+            }
+            Expression::Struct(e) => {
+                f(&mut e.location);
+                for (k, v) in &mut e.pairs {
+                    k.visit_locations_mut(f);
+                    v.visit_locations_mut(f);
+                }
+            }
+            Expression::FunctionCall(e) => {
+                f(&mut e.location);
+                e.name.visit_locations_mut(f);
+                visit_exprs(&mut e.arguments, f);
+            }
+            Expression::MethodCall(e) => {
+                f(&mut e.location);
+                e.object.visit_locations_mut(f);
+                visit_exprs(&mut e.arguments, f);
+            }
+            Expression::StaticCall(e) => {
+                f(&mut e.location);
+                e.class.visit_locations_mut(f);
+                visit_exprs(&mut e.arguments, f);
+            }
+            Expression::StaticMember(e) => {
+                f(&mut e.location);
+                e.class.visit_locations_mut(f);
+            }
+            Expression::MemberAccess(e) => {
+                f(&mut e.location);
+                e.object.visit_locations_mut(f);
+            }
+            Expression::ArrayAccess(e) => {
+                f(&mut e.location);
+                e.array.visit_locations_mut(f);
+                e.index.visit_locations_mut(f);
+            }
+            Expression::UnaryOp(e) => {
+                f(&mut e.location);
+                e.operand.visit_locations_mut(f);
+            }
+            Expression::BinaryOp(e) => {
+                f(&mut e.location);
+                e.left.visit_locations_mut(f);
+                e.right.visit_locations_mut(f);
+            }
+            Expression::Ternary(e) => {
+                f(&mut e.location);
+                e.condition.visit_locations_mut(f);
+                e.then_expr.visit_locations_mut(f);
+                e.else_expr.visit_locations_mut(f);
+            }
+            Expression::New(e) => {
+                f(&mut e.location);
+                e.class.visit_locations_mut(f);
+                visit_exprs(&mut e.arguments, f);
+            }
+            Expression::Closure(e) => {
+                f(&mut e.location);
+                visit_params(&mut e.params, f);
+                visit_stmts(&mut e.body, f);
+            }
+            Expression::ArrowFunction(e) => {
+                f(&mut e.location);
+                f(&mut e.body_location);
+                visit_params(&mut e.params, f);
+                e.body.visit_locations_mut(f);
+            }
+            Expression::This(e) => f(&mut e.location),
+            Expression::Super(e) => f(&mut e.location),
+            Expression::PostfixOp(e) => {
+                f(&mut e.location);
+                e.operand.visit_locations_mut(f);
+            }
+            Expression::StringInterpolation(e) => {
+                f(&mut e.location);
+                visit_exprs(&mut e.parts, f);
+            }
+            Expression::Elvis(e) => {
+                f(&mut e.location);
+                e.left.visit_locations_mut(f);
+                e.right.visit_locations_mut(f);
+            }
+            Expression::Spread(e) => e.visit_locations_mut(f),
+            Expression::NamedArgument(e) => {
+                f(&mut e.location);
+                e.value.visit_locations_mut(f);
+            }
+            Expression::Empty => {}
+        }
+    }
+}
+
+impl Statement {
+    /// The statement's extent (see the module docs).
+    pub fn location(&self) -> SourceLocation {
+        match self {
+            Statement::Expression(s) => s.location,
+            Statement::Assignment(s) => s.location,
+            Statement::Return(s) => s.location,
+            Statement::If(s) => s.location,
+            Statement::Switch(s) => s.location,
+            Statement::For(s) => s.location,
+            Statement::ForIn(s) => s.location,
+            Statement::While(s) => s.location,
+            Statement::Do(s) => s.location,
+            Statement::Break(s) => s.location,
+            Statement::Continue(s) => s.location,
+            Statement::Try(s) => s.location,
+            Statement::Throw(s) => s.location,
+            Statement::Rethrow(l) => *l,
+            Statement::Import(s) => s.location,
+            Statement::Var(s) => s.location,
+            Statement::ComponentDecl(s) => s.component.location,
+            Statement::InterfaceDecl(s) => s.interface.location,
+            Statement::FunctionDecl(s) => s.func.location,
+            Statement::Output(s) => s.location,
+            Statement::Include(s) => s.location,
+        }
+    }
+
+    /// Replace the statement's extent. Only the node's own location changes:
+    /// nested nodes keep theirs.
+    pub fn set_location(&mut self, loc: SourceLocation) {
+        match self {
+            Statement::Expression(s) => s.location = loc,
+            Statement::Assignment(s) => s.location = loc,
+            Statement::Return(s) => s.location = loc,
+            Statement::If(s) => s.location = loc,
+            Statement::Switch(s) => s.location = loc,
+            Statement::For(s) => s.location = loc,
+            Statement::ForIn(s) => s.location = loc,
+            Statement::While(s) => s.location = loc,
+            Statement::Do(s) => s.location = loc,
+            Statement::Break(s) => s.location = loc,
+            Statement::Continue(s) => s.location = loc,
+            Statement::Try(s) => s.location = loc,
+            Statement::Throw(s) => s.location = loc,
+            Statement::Rethrow(l) => *l = loc,
+            Statement::Import(s) => s.location = loc,
+            Statement::Var(s) => s.location = loc,
+            Statement::ComponentDecl(s) => s.component.location = loc,
+            Statement::InterfaceDecl(s) => s.interface.location = loc,
+            Statement::FunctionDecl(s) => s.func.location = loc,
+            Statement::Output(s) => s.location = loc,
+            Statement::Include(s) => s.location = loc,
+        }
+    }
+}
+
+impl Expression {
+    /// The expression's extent (see the module docs). `Empty` has none.
+    pub fn location(&self) -> SourceLocation {
+        match self {
+            Expression::Literal(e) => e.location,
+            Expression::Identifier(e) => e.location,
+            Expression::Array(e) => e.location,
+            Expression::Struct(e) => e.location,
+            Expression::FunctionCall(e) => e.location,
+            Expression::MethodCall(e) => e.location,
+            Expression::StaticCall(e) => e.location,
+            Expression::StaticMember(e) => e.location,
+            Expression::MemberAccess(e) => e.location,
+            Expression::ArrayAccess(e) => e.location,
+            Expression::UnaryOp(e) => e.location,
+            Expression::BinaryOp(e) => e.location,
+            Expression::Ternary(e) => e.location,
+            Expression::New(e) => e.location,
+            Expression::Closure(e) => e.location,
+            Expression::ArrowFunction(e) => e.location,
+            Expression::This(e) => e.location,
+            Expression::Super(e) => e.location,
+            Expression::PostfixOp(e) => e.location,
+            Expression::StringInterpolation(e) => e.location,
+            Expression::Elvis(e) => e.location,
+            Expression::Spread(e) => e.location(),
+            Expression::NamedArgument(e) => e.location,
+            Expression::Empty => SourceLocation::SYNTHETIC,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -545,6 +961,9 @@ pub struct ArrowFunction {
     pub params: Vec<Param>,
     pub body: Box<Expression>,
     pub location: SourceLocation,
+    /// Where the body expression is: it is the function's one statement (an implicit
+    /// `return`).
+    pub body_location: SourceLocation,
 }
 
 #[derive(Debug, Clone)]

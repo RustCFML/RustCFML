@@ -653,8 +653,8 @@ tests/oop/subinc/included.cfm	f527dd973c1fc7c3	fc61b319551ece0f
 tests/oop/tagbody/LoudTag.cfc	272dc15009eaf3e2	e3ee9cf36d0b25cc
 tests/oop/tagbody/SilentTag.cfc	d543412028051082	28e1e9b58a8e2d82
 tests/oop/template_classes/class_in_function.cfm	ERR:b0547db155402b5b	-
-tests/oop/template_classes/duplicate_inner.cfm	ERR:5ea6b5d24eda0460	-
-tests/oop/template_classes/duplicate_name.cfm	ERR:d1c8bf06df5a29b0	-
+tests/oop/template_classes/duplicate_inner.cfm	ERR:d6e3c4619863f0d2	-
+tests/oop/template_classes/duplicate_name.cfm	ERR:5ee99fd1fe13683e	-
 tests/oop/template_classes/include_probe.cfm	b85d0519a70a3566	0d3da9b2041fed88
 tests/oop/test_abstract_function_enforcement.cfm	1ac84816593c47f1	5ec03c76718479db
 tests/oop/test_abstract_redeclare_and_type_aliases.cfm	7cc7b579109e87ad	f21888a25cae9ed1
@@ -839,7 +839,7 @@ tests/stdlib/test_arrayfind_closure.cfm	4540c246d0964f1a	cecb6f7fc61335ac
 tests/stdlib/test_arraysort_callback.cfm	28d12d0eacd6b35c	ee9e62f7a85fbbfa
 tests/stdlib/test_arraysort_callback_reverse.cfm	4a2457cdd73a047f	6db6aaf90f372bcf
 tests/stdlib/test_arraysort_left_right_keys.cfm	e7bc2a6f99806ce1	463ac54e4b1377bd
-tests/stdlib/test_ast_functions.cfm	e19c7fc62d1b1e0f	c769d32a6ff00311
+tests/stdlib/test_ast_functions.cfm	ee17cc7a4cb3b977	a057e434fabf61af
 tests/stdlib/test_base64_hex_codec.cfm	538cb2ca53f27a24	37d3c32642e930e0
 tests/stdlib/test_bcrypt.cfm	331be052edc37019	ec0da261e57dc957
 tests/stdlib/test_binary_as_array.cfm	4a62dfb3567baaca	b41d8db1f81f7d02
@@ -1166,7 +1166,7 @@ tests/tags/test_cfexecute_interpolation.cfm	8d4c9898eda611e7	142531d2343db9d7
 tests/tags/test_cfexecute_nonzero_exit.cfm	e4d3ca95b38ce0a1	9141c72f532560c7
 tests/tags/test_cffile_script_form.cfm	4f707a53feb1b00f	aab5191df0669a7f
 tests/tags/test_cffile_upload_accept.cfm	01f43cf4508a3f92	1ba61c3a73eb7f0c
-tests/tags/test_cffile_upload_accept_tag.cfm	e1a68ebbb301a73b	386e47ea99395c97	J
+tests/tags/test_cffile_upload_accept_tag.cfm	6cbcdb7b79b30c71	386e47ea99395c97	J
 tests/tags/test_cffinally_tag_body.cfm	1b5e8bae8d737be8	a0fe6563d2da54c4
 tests/tags/test_cfflush.cfm	81407ca941b1589c	fca641a4ae403e0a
 tests/tags/test_cffunction_output_true_body.cfm	3325726ce78bbf6c	f84190c09d09881a

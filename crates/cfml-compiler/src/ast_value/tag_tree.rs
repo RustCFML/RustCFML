@@ -184,11 +184,18 @@ impl<'a> TagTree<'a> {
         } else {
             let (attrs, quoted, order, end) = tp::parse_tag_attributes_ordered(chars, name_end, len);
             tag_end = end;
+            // Where the next attribute expression can start: attributes are in source order.
+            let mut cursor = name_end;
             for key in order {
                 let raw = attrs.get(&key).cloned().unwrap_or_default();
                 let value = if quoted.contains(&key) {
                     match tp::single_hash_expr(&raw) {
-                        Some(expr) => self.expression(&expr, start)?,
+                        Some(expr) => {
+                            // The expression sits between the `#`s of the value; when the
+                            // text cannot be found as written, the tag's start stands in.
+                            let at = self.find_text(&expr, cursor, tag_end).inspect(|&f| cursor = f + expr.chars().count()).unwrap_or(start);
+                            self.expression(&expr, at)?
+                        }
                         None => self.attr_string(&raw, true),
                     }
                 } else {
@@ -247,6 +254,15 @@ impl<'a> TagTree<'a> {
             m.insert("body".to_string(), b);
         }
         Ok(CfmlValue::strukt(m))
+    }
+
+    /// The offset of the first occurrence of `text` in `from..to`.
+    fn find_text(&self, text: &str, from: usize, to: usize) -> Option<usize> {
+        let needle: Vec<char> = text.chars().collect();
+        if needle.is_empty() || to > self.chars.len() || from + needle.len() > to {
+            return None;
+        }
+        (from..=to - needle.len()).find(|&i| self.chars[i..i + needle.len()] == needle[..])
     }
 
     fn attribute(&self, name: &str, value: CfmlValue) -> CfmlValue {

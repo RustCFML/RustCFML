@@ -77,10 +77,12 @@ impl Lexer {
         // allocating ~1.75x the buffer and copying it along the way.
         let mut chars: Vec<char> = Vec::with_capacity(source.len());
         let mut marks = Vec::new();
-        if source.contains(cfml_source::marks::MARK_START) {
-            Self::strip_marks(&source, &mut chars, &mut marks);
+        // A byte-order mark is not part of the text: positions count from the char after it.
+        let text = source.strip_prefix('\u{feff}').unwrap_or(&source);
+        if text.contains(cfml_source::marks::MARK_START) {
+            Self::strip_marks(text, &mut chars, &mut marks);
         } else {
-            chars.extend(source.chars());
+            chars.extend(text.chars());
         }
         Self {
             source: chars,
@@ -554,17 +556,28 @@ impl Lexer {
     }
 
     fn string(&mut self, quote: char) {
-        let start_line = self.line;
-        let start_column = self.column;
-        let start_offset = self.off;
+        // The string starts at its opening quote, already consumed by `scan_token`.
+        let start_line = self.token_start_line;
+        let start_column = self.token_start_column;
+        let start_offset = self.token_start_offset;
 
         // Handle #expr# interpolation in both single and double-quoted strings
         {
-            let mut parts: Vec<(bool, String)> = Vec::new(); // (is_expr, content)
+            // (is_expr, content, start, end): where the part sits in the source
+            // (an expression's content excludes its `#` delimiters).
+            let mut parts: Vec<(bool, String, Position, Position)> = Vec::new();
             let mut current_str = String::new();
+            let mut run_start: Option<Position> = None;
             let mut has_interpolation = false;
+            // Where the scan stood at the top of its last iteration: at the
+            // closing quote when the string ends normally.
+            let mut closing = self.here();
 
             while !self.is_at_end() {
+                closing = self.here();
+                if run_start.is_none() {
+                    run_start = Some(closing);
+                }
                 // Check for closing quote (but doubled quote "" is an escape)
                 if self.current() == quote {
                     if self.peek(1) == quote {
@@ -601,10 +614,12 @@ impl Lexer {
                     let hash_offset = self.off;
                     has_interpolation = true;
                     if !current_str.is_empty() {
-                        parts.push((false, current_str.clone()));
+                        parts.push((false, current_str.clone(), run_start.unwrap_or_else(|| self.here()), self.here()));
                         current_str.clear();
                     }
+                    run_start = None;
                     self.advance(); // skip opening #
+                    let expr_start = self.here();
                     let mut expr_str = String::new();
                     let mut depth = 0;
                     // Scan to the matching (depth-0) '#'. A lone, unbalanced '#'
@@ -662,9 +677,10 @@ impl Lexer {
                         });
                         return;
                     }
+                    let expr_end = self.here();
                     self.advance(); // skip closing #
                     if !expr_str.is_empty() {
-                        parts.push((true, expr_str));
+                        parts.push((true, expr_str, expr_start, expr_end));
                     }
                 } else {
                     current_str.push(self.current());
@@ -678,7 +694,8 @@ impl Lexer {
 
             if has_interpolation {
                 if !current_str.is_empty() {
-                    parts.push((false, current_str));
+                    // The run ends before the closing quote.
+                    parts.push((false, current_str, run_start.unwrap_or(closing), closing));
                 }
                 // Emit InterpolatedStringStart, then parts, then InterpolatedStringEnd
                 self.tokens.push(TokenWithLoc {
@@ -688,23 +705,12 @@ impl Lexer {
                         self.here(),
                     ),
                 });
-                for (is_expr, content) in parts {
+                for (is_expr, content, part_start, part_end) in parts {
+                    let location = SourceLocation::new(part_start, part_end);
                     if is_expr {
-                        self.tokens.push(TokenWithLoc {
-                            token: Token::InterpolatedExpr(content),
-                            location: SourceLocation::new(
-                                Position::at(start_line, start_column, start_offset),
-                                self.here(),
-                            ),
-                        });
+                        self.tokens.push(TokenWithLoc { token: Token::InterpolatedExpr(content), location });
                     } else {
-                        self.tokens.push(TokenWithLoc {
-                            token: Token::String(content),
-                            location: SourceLocation::new(
-                                Position::at(start_line, start_column, start_offset),
-                                self.here(),
-                            ),
-                        });
+                        self.tokens.push(TokenWithLoc { token: Token::String(content), location });
                     }
                 }
                 self.tokens.push(TokenWithLoc {
