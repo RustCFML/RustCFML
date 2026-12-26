@@ -521,12 +521,45 @@ fn w2_writeback_to_url_form_session_application_request_scope() {
 }
 
 #[test]
-#[ignore = "GAP-7: write-back (pending_result_writeback, shared with cfquery name=) resolves dotted paths but not bracket paths such as a[2]"]
 fn w3_writeback_to_a_struct_key_and_array_index() {
     assert_eq!(
         out(r##"<cfset s={}><cfset a=[1,2]><cfpdf action="merge" name="s.k"><cfpdfparam source="a"></cfpdf><cfpdf action="merge" name="a[2]"><cfpdfparam source="b"></cfpdf><cfoutput>#s.k#|#a[2]#</cfoutput>"##),
         "merge:a|merge:b"
     );
+}
+
+#[test]
+fn w4_writeback_through_brackets_quotes_and_nesting() {
+    // A quoted key, a key holding a dot, a position inside a nested struct, and
+    // a scope written with brackets, each delivered where an assignment would.
+    assert_eq!(
+        out(r##"<cfset s={list=[{name=""}]}><cfpdf action="read" result="s['k.x']"><cfpdf action="merge" name="s.list[1].name"><cfpdfparam source="a"></cfpdf><cfpdf action="read" variable='variables["v"]'><cfoutput>#s["k.x"]#|#s.list[1].name#|#v#</cfoutput>"##),
+        "read:|merge:a|read:"
+    );
+}
+
+#[test]
+fn w5_writeback_past_the_end_of_an_array_grows_it_and_a_missing_struct_is_created() {
+    assert_eq!(
+        out(r##"<cfset a=[1]><cfpdf action="read" result="a[3]"><cfpdf action="read" result="fresh['k']"><cfoutput>#arrayLen(a)#|#isNull(a[2])#|#a[3]#|#fresh.k#</cfoutput>"##),
+        "3|true|read:|read:"
+    );
+}
+
+#[test]
+fn w6_a_target_that_cannot_be_followed_is_refused_not_stored_under_its_own_text() {
+    let r = out(
+        r##"<cfset n=5><cfset i=1><cfset a=[1]><cfscript>
+        try { pdf action="read" name="n[1]"; } catch(any e) { writeOutput(e.message & "||"); }
+        try { pdf action="read" name="a[i]"; } catch(any e) { writeOutput(e.message & "||"); }
+        try { pdf action="read" name="a[0]"; } catch(any e) { writeOutput(e.message & "||"); }
+        writeOutput(structKeyExists(variables, "a[i]") ? "stored-as-text" : "clean");
+        </cfscript>"##,
+    );
+    assert!(r.contains("[n] is a simple value"), "{r}");
+    assert!(r.contains("a literal position or a quoted key"), "{r}");
+    assert!(r.contains("positions start at 1"), "{r}");
+    assert!(r.ends_with("clean"), "{r}");
 }
 
 // ===========================================================================
@@ -547,10 +580,35 @@ fn r2_handler_error_carries_tag_context() {
 }
 
 #[test]
-#[ignore = "GAP-8: engine-wide, not extension specific: tagContext frames carry template/line only, never a tag name"]
 fn r3_tag_context_names_the_tag() {
     let r = out(r##"<cfscript>try { pdfparam source="x"; } catch(any e) { writeOutput(serializeJson(e.tagContext[1])); }</cfscript>"##);
     assert!(r.to_lowercase().contains("pdfparam"), "{r}");
+    assert!(r.contains(r#""tag":"cfpdfparam""#), "{r}");
+}
+
+#[test]
+fn r4_tag_context_names_the_tag_for_a_refusal_in_the_block_and_tag_forms() {
+    // `document` needs a body (refused at its start), `gauge` takes none.
+    let r = out(
+        r##"<cfscript>
+        try { document name="d"; } catch(any e) { writeOutput(e.tagContext[1].tag & "|"); }
+        try { gauge value="1" { } } catch(any e) { writeOutput(e.tagContext[1].tag & "|"); }
+        </cfscript><cftry><cfgauge value="1">x</cfgauge><cfcatch><cfoutput>#cfcatch.tagContext[1].tag#</cfoutput></cfcatch></cftry>"##,
+    );
+    assert!(r.starts_with("cfdocument|cfgauge|"), "{r}");
+}
+
+#[test]
+fn r5_only_a_failing_extension_tag_is_named_in_the_context() {
+    // A plain error, and a failure inside an extension tag's body (which runs in
+    // the caller, not in the handler), carry no `tag`.
+    let r = out(
+        r##"<cfscript>
+        try { throw("plain"); } catch(any e) { writeOutput(structKeyExists(e.tagContext[1], "tag") & "|"); }
+        try { echo a="1" { throw("in body"); } } catch(any e) { writeOutput(structKeyExists(e.tagContext[1], "tag") & "|"); }
+        </cfscript>"##,
+    );
+    assert_eq!(r, "false|false|");
 }
 
 // ===========================================================================
@@ -558,10 +616,39 @@ fn r3_tag_context_names_the_tag() {
 // ===========================================================================
 
 #[test]
-#[ignore = "GAP-9: getBaseTagList()/getBaseTagData() do not see extension tags (documented in extensions.md; decide whether they should)"]
 fn i1_get_base_tag_list_sees_an_open_extension_tag() {
     let r = out(r##"<cfdocument name="d"><cfoutput>#getBaseTagList()#</cfoutput></cfdocument><cfoutput>|#d#</cfoutput>"##);
     assert!(r.to_lowercase().contains("cfdocument"), "{r}");
+    assert!(r.contains("body=CFDOCUMENT"), "listed as Lucee lists a built-in tag: {r}");
+}
+
+#[test]
+fn i4_the_ancestry_is_innermost_first_and_empty_again_after_the_tag() {
+    assert_eq!(
+        out(r##"<cfoutput>[#getBaseTagList()#]</cfoutput><cfdocument name="d"><cfdocumentsection><cfset seen=getBaseTagList()></cfdocumentsection></cfdocument><cfoutput>[#getBaseTagList()#]#seen#</cfoutput>"##),
+        "[][]CFDOCUMENTSECTION,CFDOCUMENT"
+    );
+}
+
+#[test]
+fn i5_get_base_tag_data_returns_the_attributes_of_the_open_tag() {
+    assert_eq!(
+        out(r##"<cfdocument name="d" saveAsName="x.pdf"><cfset data=getBaseTagData("CFDOCUMENT")><cfset seen=data.attributes.saveAsName & "|" & data.thistag.hasEndTag></cfdocument><cfoutput>#seen#</cfoutput>"##),
+        "x.pdf|true"
+    );
+}
+
+#[test]
+fn i6_no_ancestor_is_left_behind_by_a_throw_or_a_missing_tag() {
+    let r = out(
+        r##"<cfscript>
+        try { document name="d" { throw("x"); } } catch(any e) { }
+        writeOutput("[" & getBaseTagList() & "]");
+        try { getBaseTagData("cfdocument"); } catch(any e) { writeOutput(e.message); }
+        </cfscript>"##,
+    );
+    assert!(r.starts_with("[]"), "a thrown body leaves the ancestry clean: {r}");
+    assert!(r.contains("can't find base tag with name [cfdocument]"), "{r}");
 }
 
 // ===========================================================================
