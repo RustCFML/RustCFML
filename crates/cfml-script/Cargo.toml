@@ -1,0 +1,19 @@
+[package]
+name = "cfml-script"
+description = "The CFScript front end of RustCFML: token, lexer and recursive-descent parser producing the cfml-ast syntax tree."
+keywords = ["cfml", "coldfusion", "parser", "rustcfml"]
+categories = ["parser-implementations", "compilers"]
+readme = "../../README.md"
+documentation = "https://docs.rs/cfml-script"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+# Not published to crates.io — RustCFML ships as binaries (see cfml-compiler).
+publish = false
+
+[dependencies]
+cfml-ast = { workspace = true }
+cfml-source = { workspace = true }

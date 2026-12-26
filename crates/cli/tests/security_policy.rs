@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-mod common;
+use crate::common;
 
 struct Server {
     proc: common::ServerProc,
@@ -467,4 +467,26 @@ fn cfloginuser_rotates_the_session_id_when_configured() {
     assert!(login.contains("user=[bob]"), "login failed:\n{login}");
     let after = cfid(&login).expect("no new CFID after login");
     assert_ne!(before, after, "session id was not rotated");
+}
+
+/// `astFromPath` reads a file and returns what it holds, so it follows `fileRead`.
+#[test]
+fn disallowing_fileread_disallows_astfrompath() {
+    let page = format!(
+        r#"{PROBE_HELPER}<cfscript>
+probe("astPath", function(){{ return astFromPath(expandPath("./t.cfm")); }});
+probe("astString", function(){{ return astFromString("x = 1;", "script"); }});
+probe("fileRead", function(){{ return fileRead(expandPath("./t.cfm")); }});
+</cfscript>"#
+    );
+    let server = start(
+        "disallowed-astpath",
+        r#"{"security":{"disallowedFunctions":["fileRead"]}}"#,
+        &[("t.cfm", &page)],
+        &[],
+    );
+    let body = get(server.port, "/t.cfm");
+    assert!(body.contains("astPath=refused"), "{body}");
+    assert!(body.contains("fileRead=refused"), "{body}");
+    assert!(body.contains("astString=ALLOWED"), "{body}");
 }

@@ -223,10 +223,10 @@ Full detail, scope tables, and examples: **[Threading](docs/threads.md)**.
 
 ```plaintext
 CFML Source (.cfm / .cfc)
-    → Tag Preprocessor → CFScript → Lexer → Parser → AST → Compiler → Bytecode → VM → Output
+    → Tag front end (tags → AST) / Lexer → Parser (script → AST) → Compiler → Bytecode → VM → Output
 ```
 
-RustCFML is a Cargo workspace of focused crates (`cfml-common`, `cfml-compiler`, `cfml-codegen`, `cfml-vm`, `cfml-stdlib`, `cli`, `wasm`). See **[Architecture](docs/architecture.md)** for the full breakdown.
+RustCFML is a Cargo workspace of focused crates (`cfml-common`, `cfml-source`, `cfml-ast`, `cfml-script`, `cfml-tags`, `cfml-compiler`, `cfml-codegen`, `cfml-vm`, `cfml-stdlib`, `cli`, `wasm`). See **[Architecture](docs/architecture.md)** for the full breakdown.
 
 ## Building from Source
 

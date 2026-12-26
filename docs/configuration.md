@@ -379,6 +379,7 @@ The resolved directory is readable from CFML as
 |---|---|---|---|
 | `sandbox` | bool | `false` | Same as `--sandbox`: refuses host filesystem writes and process execution (`cfexecute`, `java.lang.ProcessBuilder`, stdio `mcpConnect`). In a self-contained (`--build`) binary it also hides host files from reads; a server running an application from disk still reads its own files. See [Deployment › Sandbox](deployment.md#sandbox--virtual-filesystem-web-and-cli) |
 | `disallowedFunctions` | string[] | `[]` | Case-insensitive BIF/user-function names that are refused, however they are called: directly, as a member (`"a".ucase()`), through `evaluate()`, or by a tag. `"cfexecute"` covers `<cfexecute>`, `cfexecute()` and `execute …;` |
+| `sandboxAllowExtensions` | string[] | `[]` | With `sandbox` on, no `.rcx` extension loads unless it is named here (by declared name). Extensions are native code the sandbox cannot confine; each one that loads this way is logged at startup. Server-level only. See [Deployment › Sandbox](deployment.md#sandbox--virtual-filesystem-web-and-cli) |
 | `disallowedImports` | string[] | `[]` | Regex patterns blocking `createObject("component"\|"rust"\|"java", ...)` — e.g. `"java\\.lang\\.ProcessBuilder"` |
 | `blockedPaths` | string[] | `["*.cfm.bak","*.cfm~","Application.cfc","*.config.cfm"]` | URL globs returning 404 |
 | `csrfEnabled` | bool | `true` | When false, `csrfGenerateToken` / `csrfVerifyToken` error out |

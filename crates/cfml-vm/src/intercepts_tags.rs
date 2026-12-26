@@ -75,11 +75,39 @@ impl CfmlVirtualMachine {
         args: Vec<CfmlValue>,
         parent_locals: &ValueMap,
     ) -> CfmlResult {
-        match name_lower {
+        // The tag a failure belongs to, for `tagContext`: named by the start
+        // call's first argument, and by the open run for the end call.
+        let tag = match name_lower {
+            "__cftag_start" => args.first().map(|v| v.as_string().to_lowercase()),
+            "__cftag_end" => self
+                .custom_tag_stack
+                .last()
+                .and_then(|s| s.ext_tag.as_ref())
+                .map(|run| run.tag.name.to_lowercase()),
+            _ => None,
+        };
+        let result = match name_lower {
             "__cftag_start" => self.ext_tag_start(args, parent_locals),
             "__cftag_end" => self.ext_tag_end(parent_locals),
-            _ => Err(intercepts_common::unhandled()),
+            _ => return Err(intercepts_common::unhandled()),
+        };
+        result.map_err(|e| self.name_tag_in_frame(e, tag))
+    }
+
+    /// Record on the innermost frame of an error that the extension tag `tag`
+    /// was running, so `tagContext[1].tag` names it. The frames are captured
+    /// here, at the throw site, which is also where the line is right.
+    fn name_tag_in_frame(&self, mut e: CfmlError, tag: Option<String>) -> CfmlError {
+        let Some(tag) = tag else { return e };
+        if e.stack_trace.is_empty() {
+            e.stack_trace = self.build_stack_trace();
         }
+        if let Some(frame) = e.stack_trace.first_mut() {
+            if frame.tag.is_none() {
+                frame.tag = Some(format!("cf{tag}"));
+            }
+        }
+        e
     }
 
     fn ext_tag_start(&mut self, args: Vec<CfmlValue>, parent_locals: &ValueMap) -> CfmlResult {
@@ -91,11 +119,27 @@ impl CfmlVirtualMachine {
         let has_body = args.next().map(|v| v.is_true()).unwrap_or(false);
 
         let Some(tag) = self.foreign_tags.get(name.as_str()).copied() else {
+            let hint = if cfml_compiler::parser::is_known_extension_tag(&name) {
+                " It is a tag an extension provides: install one with `rustcfml ext install <file.rcx>`."
+            } else {
+                ""
+            };
             return Err(CfmlError::runtime(format!(
-                "Tag <cf{}> is not implemented, and no loaded extension provides it.",
-                name
+                "Tag <cf{}> is not implemented, and no loaded extension provides it.{}",
+                name, hint
             )));
         };
+        // An extension tag is policed by name like any function: disallowing
+        // `cfpdf` (or `pdf`) refuses it.
+        if let Some(e) = self
+            .disallowed_refusal(&format!("cf{name}"))
+            .or_else(|| self.disallowed_refusal(&name))
+        {
+            return Err(e);
+        }
+        if let Some(e) = self.extension_sandbox_refusal(tag.module) {
+            return Err(e);
+        }
         match (tag.body, has_body) {
             (foreign::TagBody::None, true) => {
                 return Err(CfmlError::runtime(format!(
@@ -150,12 +194,30 @@ impl CfmlVirtualMachine {
 
         self.saved_output_buffers.push(std::mem::take(&mut self.output_buffer));
         let body_depth = self.saved_output_buffers.len();
+        // The tag is an ancestor of everything in its body, so
+        // `getBaseTagList()` / `getBaseTagData()` see it there. It is listed as
+        // Lucee lists a built-in tag, `CF<NAME>`; the unwinding that drops an
+        // abandoned tag restores `base_tag_stack` to `base_tag_depth`.
+        let base_tag_depth = self.base_tag_stack.len();
+        let mut tag_vars = ValueMap::default();
+        tag_vars.insert("attributes".to_string(), attributes.clone());
+        let mut this_tag = ValueMap::default();
+        this_tag.insert("hastag".to_string(), CfmlValue::Bool(true));
+        this_tag.insert("hasendtag".to_string(), CfmlValue::Bool(has_body));
+        tag_vars.insert("thistag".to_string(), CfmlValue::strukt(this_tag));
+        let tag_vars = CfmlStruct::new(tag_vars);
+        self.base_tag_stack.push(BaseTagEntry {
+            name: std::borrow::Cow::Owned(format!("CF{}", tag.name.to_uppercase())),
+            tag_vars: Some(tag_vars.clone()),
+            capture_depth: 0,
+            stem: format!("cf{}", tag.name.to_lowercase()),
+        });
         self.custom_tag_stack.push(CustomTagState {
             template_path: String::new(),
             attributes,
-            tag_vars: CfmlStruct::new(ValueMap::default()),
+            tag_vars,
             exit_tag: false,
-            base_tag_depth: self.base_tag_stack.len(),
+            base_tag_depth,
             ext_tag: Some(Box::new(ExtTagRun {
                 tag,
                 has_body,
@@ -171,7 +233,14 @@ impl CfmlVirtualMachine {
     fn ext_tag_end(&mut self, parent_locals: &ValueMap) -> CfmlResult {
         let body = std::mem::take(&mut self.output_buffer);
         self.output_buffer = self.saved_output_buffers.pop().unwrap_or_default();
-        let Some(mut state) = self.custom_tag_stack.pop().filter(|s| s.ext_tag.is_some()) else {
+        let popped = self.custom_tag_stack.pop();
+        // The tag stops being an ancestor while its handler runs; the entry is
+        // kept so a repeated pass (below) can put it back.
+        let base_entry = popped.as_ref().and_then(|s| self.base_tag_stack.get(s.base_tag_depth).cloned());
+        if let Some(s) = &popped {
+            self.base_tag_stack.truncate(s.base_tag_depth);
+        }
+        let Some(mut state) = popped.filter(|s| s.ext_tag.is_some()) else {
             return Err(CfmlError::runtime(
                 "__cftag_end without a matching extension tag start".to_string(),
             ));
@@ -182,6 +251,7 @@ impl CfmlVirtualMachine {
 
         let body_value =
             if run.has_body { CfmlValue::string(body) } else { CfmlValue::Null };
+        let children = CfmlValue::array(std::mem::take(&mut run.children));
         let mut repeat = false;
         let result = match tag.handler {
             Some(handler) => {
@@ -195,7 +265,7 @@ impl CfmlVirtualMachine {
                     handler.call(vec![
                         attributes.clone(),
                         body_value.clone(),
-                        CfmlValue::array(std::mem::take(&mut run.children)),
+                        children.clone(),
                     ])
                 };
                 repeat = std::mem::replace(&mut self.ext_tag_call, outer)
@@ -212,6 +282,10 @@ impl CfmlVirtualMachine {
             // right after this call rewinds to the body. This pass's result is
             // discarded: no write-back and no record on the parent.
             run.pass += 1;
+            // Back inside its own body: `getBaseTagList()` lists the tag again.
+            if let Some(entry) = base_entry {
+                self.base_tag_stack.push(entry);
+            }
             self.saved_output_buffers.push(std::mem::take(&mut self.output_buffer));
             run.body_depth = self.saved_output_buffers.len();
             state.ext_tag = Some(Box::new(run));
@@ -273,6 +347,9 @@ impl CfmlVirtualMachine {
             record.insert("body".to_string(), body_value);
             record.insert("offset".to_string(), CfmlValue::Int(offset as i64));
             record.insert("result".to_string(), result);
+            // The children this tag collected itself, so a parent can read a
+            // nested family (`chart` > `chartseries` > `chartdata`) in one pass.
+            record.insert("children".to_string(), children);
             match self.custom_tag_stack.get_mut(index).and_then(|s| s.ext_tag.as_mut()) {
                 Some(parent) => parent.children.push(CfmlValue::strukt(record)),
                 None => {
@@ -291,5 +368,72 @@ impl CfmlVirtualMachine {
             self.pending_result_writeback.get_or_insert_with(Vec::new).extend(writes);
         }
         Ok(CfmlValue::Null)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tags in getBaseTagList()
+// ---------------------------------------------------------------------------
+//
+// Lucee lists a built-in tag while its body runs when the tag is a runtime
+// object (`<cfsavecontent>`, `<cfsilent>`, `<cflock>`, `<cftransaction>`,
+// `<cfprocessingdirective>`, and the body of `<cfquery>`, `<cfmail>` and
+// `<cfmailpart>`). Tags compiled inline (`<cfoutput>`, every `<cfloop>`,
+// `<cfif>`, `<cfswitch>`, `<cftry>`, `<cfscript>`, a function body, `<cfthread>`)
+// are never listed. They carry no data: `getBaseTagData()` skips them. See
+// docs/extension-tags-gaps.md for the probes.
+impl CfmlVirtualMachine {
+    /// The name Lucee lists for the built-in tag whose key a lowering passed to
+    /// `__cfsavecontent_start`, or `None` for an unlisted tag.
+    pub(crate) fn builtin_base_tag_name(key: &CfmlValue) -> Option<&'static str> {
+        let CfmlValue::String(k) = key else { return None };
+        Some(match k.as_str() {
+            "cfsavecontent" => "CFSAVECONTENT",
+            "cfsilent" => "CFSILENT",
+            "cfquery" => "CFQUERY",
+            "cfmail" => "CFMAIL",
+            "cfmailpart" => "CFMAILPART",
+            "cfprocessingdirective" => "CFPROCESSINGDIRECTIVE",
+            _ => return None,
+        })
+    }
+
+    /// How many open tags own an `attributes` scope: custom, `cfmodule` and
+    /// extension tags. A built-in entry (`<cflock>`, …) never does, so it must not
+    /// count when the engine decides whether `attributes` names a tag's scope or a
+    /// cfthread's.
+    pub(crate) fn data_base_tag_count(&self) -> usize {
+        self.base_tag_stack.iter().filter(|e| e.tag_vars.is_some()).count()
+    }
+
+    pub(crate) fn push_builtin_base_tag(&mut self, name: &'static str, capture_depth: usize) {
+        self.base_tag_stack.push(BaseTagEntry {
+            name: std::borrow::Cow::Borrowed(name),
+            tag_vars: None,
+            capture_depth,
+            stem: String::new(),
+        });
+    }
+
+    /// Remove the innermost built-in entry named `name` and anything left above
+    /// it (an inner tag a `break`/`continue` abandoned).
+    pub(crate) fn end_builtin_base_tag(&mut self, name: &str) {
+        if let Some(pos) = self
+            .base_tag_stack
+            .iter()
+            .rposition(|e| e.tag_vars.is_none() && e.capture_depth == 0 && e.name == name)
+        {
+            self.base_tag_stack.truncate(pos);
+        }
+    }
+
+    /// The capture whose buffer sat at `depth` ended: drop its entry, if it had one.
+    pub(crate) fn end_capture_base_tag(&mut self, depth: usize) {
+        if depth == 0 || self.base_tag_stack.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.base_tag_stack.iter().rposition(|e| e.capture_depth == depth) {
+            self.base_tag_stack.truncate(pos);
+        }
     }
 }

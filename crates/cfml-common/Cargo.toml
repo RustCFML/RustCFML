@@ -60,6 +60,7 @@ call-phases = []
 exists-census = []
 
 [dependencies]
+cfml-source = { workspace = true }
 parking_lot = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 rustc-hash = { workspace = true }
