@@ -80,8 +80,19 @@ impl CfmlVirtualMachine {
         &self,
         parent_locals: &ValueMap,
     ) -> Option<Arc<BytecodeFunction>> {
+        self.user_defined_override(parent_locals, "oteltracecontext")
+    }
+
+    /// The function the application defines under `name_lower` (a component
+    /// method of the caller, or a global user function), which wins over a
+    /// built-in of the same name.
+    pub(crate) fn user_defined_override(
+        &self,
+        parent_locals: &ValueMap,
+        name_lower: &str,
+    ) -> Option<Arc<BytecodeFunction>> {
         if let Some(CfmlValue::Struct(vars)) = parent_locals.get("__variables") {
-            if let Some(CfmlValue::Function(f)) = vars.get_ci("oteltracecontext") {
+            if let Some(CfmlValue::Function(f)) = vars.get_ci(name_lower) {
                 if let cfml_common::dynamic::CfmlClosureBody::Expression(body) = &f.body {
                     if let CfmlValue::Int(idx) = body.as_ref() {
                         if let Some(user_func) = self.resolve_fn(*idx) {
@@ -91,7 +102,7 @@ impl CfmlVirtualMachine {
                 }
             }
         }
-        self.user_fn_lookup_ci("oteltracecontext").map(|(_, f)| f.clone())
+        self.user_fn_lookup_ci(name_lower).map(|(_, f)| f.clone())
     }
 
     pub(crate) fn otel_trace_context_value(&self) -> CfmlValue {
