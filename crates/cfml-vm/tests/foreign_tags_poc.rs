@@ -753,6 +753,26 @@ fn i3_the_ast_names_a_tag_the_engine_does_not_list() {
     assert!(r.to_lowercase().contains("gauge"), "{r}");
 }
 
+/// Every way of writing an extension tag in script is the `CFMLTag` the source wrote, with the
+/// extension that provides it, as Lucee reports an ordinary tag of the same form (`lock {}`,
+/// `setting x=1;`). None of them shows the lowering (`__CFTAG_START`, an output block).
+#[test]
+fn i8_ast_from_string_script_forms_of_an_extension_tag_are_cftag_nodes() {
+    let forms = [
+        ("statement", "echo a=1;"),
+        ("cf call", "cfecho( a=1 );"),
+        ("block with attributes", "echo a=1 { x = 1; }"),
+        ("cf call with a block", "cfecho( a=1 ) { x = 1; }"),
+        ("block without attributes", "echo { x = 1; }"),
+    ];
+    for (label, src) in forms {
+        let r = out(&format!(
+            r##"<cfscript>a = astFromString('{src}', "script"); n = a.body[1]; writeOutput(n.type & "|" & ( n.name ?: "" ) & "|" & ( n.extension ?: "" ) & "|" & arrayLen(a.body) & "|" & serializeJson(a).findNoCase("__CFTAG"));</cfscript>"##
+        ));
+        assert_eq!(r, "CFMLTag|echo|tagpoc|1|0", "{label}: `{src}` gave {r}");
+    }
+}
+
 // ===========================================================================
 // 8. Policy, coverage, cache
 // ===========================================================================
