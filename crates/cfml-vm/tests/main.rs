@@ -15,6 +15,8 @@
 //!     duplicate-symbol error.
 //!   * `template_case_insensitive` — `set_current_dir` (changes the cwd under
 //!     every concurrently running test).
+//!   * `foreign_tags_poc` — declares a loadable module with `module!` (same
+//!     duplicate-symbol reason as the `foreign_*` targets above).
 //!   * `tag_ast_golden` — compiles the whole corpus of `.cfm`/`.cfc` files and is run
 //!     on its own with `--test tag_ast_golden` (environment switches `BLESS*`, `GOLDEN_DUMP`).
 //!   * `gc_instance_scope_not_pinned` — arms/enables the global cycle collector

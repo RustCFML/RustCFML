@@ -66,6 +66,13 @@ fn compute_cache_key(source_bytes: &[u8], source_file: Option<&str>) -> [u8; 32]
     if let Some(path) = source_file {
         hasher.update(path.as_bytes());
     }
+    // Tags an extension declares change how a script parses, so the set they
+    // form is part of what the bytecode was compiled against.
+    let tags = cfml_compiler::ext_tags::digest();
+    if tags != 0 {
+        hasher.update(b"ext-tags:");
+        hasher.update(tags.to_le_bytes());
+    }
     hasher.finalize().into()
 }
 

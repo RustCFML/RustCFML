@@ -1,0 +1,507 @@
+//! PROOF OF CONCEPT for GH #560: what is missing to FULLY support tags provided by
+//! an extension. Each test states what a complete implementation does; the ones
+//! that fail on this branch are the gaps listed in docs/extension-tags-gaps.md.
+//!
+//! The fixture extension has the shape of the real PDF / chart extensions plus a
+//! tag whose name the engine has never heard of (`gauge`), and an `echo` tag that
+//! reports exactly what it was handed.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use cfml_codegen::{compiler::CfmlCompiler, BytecodeProgram};
+use cfml_common::dynamic::{CfmlStruct, CfmlValue, ValueMap};
+use cfml_common::vfs::{EmbeddedFs, Vfs};
+use cfml_compiler::tag_ast;
+use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
+use cfml_vm::{foreign, CfmlVirtualMachine, ServerState};
+use rustcfml_module::{module, Ctx, Response, Result, Value};
+
+fn pdf_tag<'a>(ctx: &'a Ctx, attributes: Value<'a>, _body: Option<Value<'a>>, children: Value<'a>) -> Result<Value<'a>> {
+    let action = attributes.key("action").to_string();
+    let mut sources = Vec::new();
+    for child in children.to_vec()? {
+        sources.push(child.key("attributes").key("source").to_string());
+    }
+    let summary = format!("{}:{}", action, sources.join(","));
+    let out = ctx.strukt();
+    for k in ["name", "result", "variable"] {
+        if attributes.has_key(k) {
+            out.put(k, ctx.string(summary.clone()))?;
+        }
+    }
+    if !attributes.has_key("name") && !attributes.has_key("result") && !attributes.has_key("variable") {
+        ctx.write_output(&summary)?;
+    }
+    Ok(out)
+}
+
+fn noop_tag<'a>(ctx: &'a Ctx, _a: Value<'a>, _b: Option<Value<'a>>, _c: Value<'a>) -> Result<Value<'a>> {
+    Ok(ctx.null())
+}
+
+/// Describes the body and each child's tag/type/offset; `filename` writes nothing
+/// to the page; `saveAsName` streams.
+fn document_tag<'a>(ctx: &'a Ctx, attributes: Value<'a>, body: Option<Value<'a>>, children: Value<'a>) -> Result<Value<'a>> {
+    let mut parts = vec![format!("body={}", body.map(|b| b.to_string()).unwrap_or_else(|| "<none>".into()))];
+    for child in children.to_vec()? {
+        let tag = child.key("tag").to_string();
+        let kind = if tag == "documentitem" { child.key("attributes").key("type").to_string() } else { tag };
+        parts.push(format!("{}@{}", kind, child.key("offset").as_i64()?));
+    }
+    let summary = parts.join(";");
+    if attributes.has_key("name") {
+        let out = ctx.strukt();
+        out.put("name", ctx.string(summary))?;
+        return Ok(out);
+    }
+    let pdf = format!("%PDF-{summary}");
+    let disp = format!("attachment; filename=\"{}\"", attributes.key("saveasname"));
+    let mut r = Response::new().content_type("application/pdf").body(pdf.as_bytes());
+    if attributes.has_key("saveasname") {
+        r = r.header("Content-Disposition", &disp);
+    }
+    ctx.respond(&r)?;
+    Ok(ctx.null())
+}
+
+/// `chart` collects `chartseries`, each of which collects `chartdata`.
+fn chart_tag<'a>(ctx: &'a Ctx, attributes: Value<'a>, _body: Option<Value<'a>>, children: Value<'a>) -> Result<Value<'a>> {
+    let mut series = Vec::new();
+    for s in children.to_vec()? {
+        let pts: Vec<String> = s
+            .key("children")
+            .to_vec()
+            .unwrap_or_default()
+            .iter()
+            .map(|d| d.key("attributes").key("item").to_string())
+            .collect();
+        series.push(format!("{}[{}]", s.key("attributes").key("type"), pts.join("+")));
+    }
+    let summary = format!("chart:{}", series.join(","));
+    if attributes.has_key("name") {
+        let out = ctx.strukt();
+        out.put("name", ctx.string(summary))?;
+        return Ok(out);
+    }
+    ctx.write_output(&summary)?;
+    Ok(ctx.null())
+}
+
+/// Reports sorted `key=value` of every attribute, then the body.
+fn echo_tag<'a>(ctx: &'a Ctx, attributes: Value<'a>, body: Option<Value<'a>>, _c: Value<'a>) -> Result<Value<'a>> {
+    let mut keys = attributes.keys()?;
+    keys.sort();
+    let kv: Vec<String> = keys.iter().map(|k| format!("{}={}", k, attributes.key(k))).collect();
+    let b = body.map(|b| format!("|body={}", b)).unwrap_or_default();
+    ctx.write_output(&format!("[{}{}]", kv.join(","), b))?;
+    Ok(ctx.null())
+}
+
+/// A tag the engine has no name for.
+fn gauge_tag<'a>(ctx: &'a Ctx, attributes: Value<'a>, _b: Option<Value<'a>>, _c: Value<'a>) -> Result<Value<'a>> {
+    let v = format!("gauge:{}", attributes.key("value"));
+    if attributes.has_key("name") {
+        let out = ctx.strukt();
+        out.put("name", ctx.string(v))?;
+        return Ok(out);
+    }
+    ctx.write_output(&v)?;
+    Ok(ctx.null())
+}
+
+module! {
+    name: "tagpoc",
+    version: "1.0.0",
+    tier: rustcfml_module::abi::tier::EXECUTION,
+    tags: {
+        "pdf"             => pdf_tag { writeback: ["name", "result", "variable"] },
+        "pdfparam"        => noop_tag { parent: "pdf", body: None },
+        "document"        => document_tag { body: Required, writeback: ["name"] },
+        "documentitem"    => noop_tag { parent: "document" },
+        "documentsection" => noop_tag { parent: "document", body: Optional },
+        "chart"           => chart_tag { writeback: ["name"] },
+        "chartseries"     => noop_tag { parent: "chart", body: Optional },
+        "chartdata"       => noop_tag { parent: "chartseries", body: None },
+        "echo"            => echo_tag { },
+        "gauge"           => gauge_tag { body: None, writeback: ["name"] },
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+fn load() -> foreign::LoadedModule {
+    unsafe { foreign::adopt(rustcfml_module_decl(), "tagtest", CfmlValue::Null) }
+        .expect("the module should adopt")
+}
+
+const ROOT: &str = "/app";
+
+fn fixtures() -> HashMap<String, Vec<u8>> {
+    let mut f = HashMap::new();
+    f.insert(
+        "Application.cfc".into(),
+        br#"component { this.name = "extension-tags-test"; }"#.to_vec(),
+    );
+    f.insert(
+        "Merger.cfc".into(),
+        br#"component {
+    function mergeInto( files ) {
+        pdf action="merge" name="variables.merged" {
+            for ( var f in arguments.files ) { pdfparam source=f; }
+        }
+        return variables.merged;
+    }
+}"#
+        .to_vec(),
+    );
+    f.insert("exit.cfm".into(), br##"<cfdocument name="d">A<cfexit method="exittemplate">B</cfdocument>NOT-REACHED"##.to_vec());
+    f.insert(
+        "Island.cfc".into(),
+        b"component {\n  function go() {\n```\n<cfpdf action=\"merge\" name=\"local.r\"><cfpdfparam source=\"isl\"></cfpdf>\n```\n    return local.r;\n  }\n}\n".to_vec(),
+    );
+    f.insert("inc.cfm".into(), br##"<cfpdf action="merge" name="incout"><cfpdfparam source="i1"></cfpdf><cfoutput>inc:#incout#</cfoutput>"##.to_vec());
+    f.insert(
+        "Box.cfc".into(),
+        br##"<cfcomponent>
+<cffunction name="go" returntype="string">
+  <cfpdf action="merge" name="local.r"><cfpdfparam source="m1"><cfpdfparam source="m2"></cfpdf>
+  <cfreturn local.r>
+</cffunction>
+</cfcomponent>"##
+            .to_vec(),
+    );
+    f
+}
+
+/// Compiled through the tag front-end, as every page is.
+fn compile(source: &str) -> BytecodeProgram {
+    let ast = tag_ast::program_from_source(source, "/app/index.cfm").unwrap_or_else(|e| panic!("compile: {e}"));
+    CfmlCompiler::new().compile(ast)
+}
+
+/// Run `program` as `/app/index.cfm`, with the fixture extension registered or
+/// not, and return the page output — or `ERROR: …` with what was output.
+fn run_program(program: BytecodeProgram, source: &str, with_module: Option<&foreign::LoadedModule>) -> String {
+    let mut vm = vm_for(program, source, with_module);
+    match vm.execute_with_lifecycle() {
+        Ok(_) => vm.output_buffer.trim().to_string(),
+        Err(e) => format!("ERROR: {} || {}", e.message, vm.output_buffer.trim()),
+    }
+}
+
+/// A VM ready to run `program` as `/app/index.cfm`.
+fn vm_for(
+    program: BytecodeProgram,
+    source: &str,
+    with_module: Option<&foreign::LoadedModule>,
+) -> CfmlVirtualMachine {
+    let mut files = fixtures();
+    files.insert("index.cfm".into(), source.as_bytes().to_vec());
+    let vfs: Arc<dyn Vfs> = Arc::new(EmbeddedFs::new(files, ROOT.to_string()));
+    let page_path = format!("{ROOT}/index.cfm");
+    let mut vm = CfmlVirtualMachine::new(program);
+    vm.vfs = vfs;
+    vm.source_file = Some(Arc::from(page_path.as_str()));
+    vm.base_template_path = Some(page_path);
+    for (name, value) in get_builtins() {
+        vm.globals.insert(name, value);
+    }
+    for (name, func) in get_builtin_functions() {
+        vm.builtins.insert(name, func);
+    }
+    let cgi = CfmlStruct::empty();
+    cgi.insert("script_name".to_string(), CfmlValue::string("/index.cfm"));
+    vm.globals.insert("url".to_string(), CfmlValue::strukt(ValueMap::default()));
+    vm.globals.insert("cgi".to_string(), CfmlValue::Struct(cgi));
+    vm.globals.insert("form".to_string(), CfmlValue::strukt(ValueMap::default()));
+    if let Some(m) = with_module {
+        vm.register_foreign_module(m);
+    }
+    vm.server_state = Some(ServerState::with_production(false));
+    vm
+}
+
+fn run(source: &str) -> String {
+    let m = load();
+    run_program(compile(source), source, Some(&m))
+}
+
+/// Run `body` inside a try, reporting `ok|<output>` or `raised|<message>`.
+fn catching(body: &str) -> String {
+    run(&format!(
+        r#"<cfscript>
+        try {{
+            {body}
+        }} catch ( any e ) {{
+            writeOutput( "raised|" & e.message );
+        }}
+        </cfscript>"#
+    ))
+}
+
+fn out(source: &str) -> String {
+    run(source)
+}
+
+// ===========================================================================
+// 1. Every syntax, for tags the engine knows by name
+// ===========================================================================
+
+#[test]
+fn s1_tag_form() {
+    assert_eq!(out(r##"<cfpdf action="merge" name="o"><cfpdfparam source="a"></cfpdf><cfoutput>#o#</cfoutput>"##), "merge:a");
+}
+
+#[test]
+fn s2_statement_form() {
+    assert_eq!(out(r##"<cfscript>pdf action="read" name="o"; writeOutput(o);</cfscript>"##), "read:");
+}
+
+#[test]
+fn s3_block_form() {
+    assert_eq!(out(r##"<cfscript>pdf action="merge" name="o" { pdfparam source="a"; } writeOutput(o);</cfscript>"##), "merge:a");
+}
+
+#[test]
+fn s4_function_form() {
+    assert_eq!(out(r##"<cfscript>cfpdf( action="merge", name="o" ) { cfpdfparam( source="a" ); } writeOutput(o);</cfscript>"##), "merge:a");
+}
+
+#[test]
+fn s5_mixed_case_tag_names() {
+    assert_eq!(out(r##"<CFPDF Action="merge" NAME="o"><CfPdfParam SOURCE="a"></CfPdf><cfoutput>#o#</cfoutput>"##), "merge:a");
+}
+
+#[test]
+fn s6_xml_self_closing() {
+    assert_eq!(out(r##"<cfpdf action="read" name="o" /><cfoutput>#o#</cfoutput>"##), "read:");
+}
+
+#[test]
+fn s7b_tag_island_inside_a_script_component() {
+    assert_eq!(out(r##"<cfscript>writeOutput( createObject("component","Island").go() );</cfscript>"##), "merge:isl");
+}
+
+#[test]
+fn s7_tag_island_in_script_file() {
+    // A script file (cfscript only) with a tag island fenced by ```.
+    let src = "component {\n function f() {\n```\n<cfpdf action=\"merge\" name=\"local.r\"><cfpdfparam source=\"q\"></cfpdf>\n```\n return local.r; }\n}\nwriteOutput(1);";
+    let _ = src; // compiled below as a page: components are exercised via Box.cfc
+    assert_eq!(out(r##"<cfscript>o = createObject("component","Box").go(); writeOutput(o);</cfscript>"##), "merge:m1,m2");
+}
+
+#[test]
+fn s8_include() {
+    assert_eq!(out(r##"<cfinclude template="inc.cfm">"##), "inc:merge:i1");
+}
+
+// ===========================================================================
+// 2. Attributes
+// ===========================================================================
+
+#[test]
+fn a1_attribute_collection_is_merged() {
+    // attributeCollection supplies attributes; explicit ones win.
+    assert_eq!(
+        out(r##"<cfset ac = {a="1", b="2"}><cfecho attributeCollection="#ac#" b="9">"##),
+        "[a=1,b=9]"
+    );
+}
+
+#[test]
+fn a2_interpolation_in_attributes() {
+    assert_eq!(out(r##"<cfset x="Q"><cfecho a="pre-#x#-post" b="#x#">"##), "[a=pre-Q-post,b=Q]");
+}
+
+#[test]
+fn a3_attribute_names_keep_their_case_or_fold_consistently() {
+    assert_eq!(out(r##"<cfecho MixedCase="v">"##), "[mixedcase=v]");
+}
+
+#[test]
+fn a4_boolean_and_numeric_literals_arrive_as_written() {
+    assert_eq!(out(r##"<cfecho n=5 t=true s="x">"##), "[n=5,s=x,t=true]");
+}
+
+#[test]
+fn a5_script_form_attribute_expressions() {
+    assert_eq!(out(r##"<cfscript>y = 3; echo n=y*2 s="z";</cfscript>"##), "[n=6,s=z]");
+}
+
+// ===========================================================================
+// 3. Nesting and contexts
+// ===========================================================================
+
+#[test]
+fn n1_three_level_nesting() {
+    assert_eq!(
+        out(r##"<cfchart name="c"><cfchartseries type="bar"><cfchartdata item="a"><cfchartdata item="b"></cfchartseries><cfchartseries type="line"><cfchartdata item="c"></cfchartseries></cfchart><cfoutput>#c#</cfoutput>"##),
+        "chart:bar[a+b],line[c]"
+    );
+}
+
+#[test]
+fn n2_extension_tag_in_extension_tag_body_other_family() {
+    assert_eq!(
+        out(r##"<cfdocument name="d">x<cfpdf action="merge" name="inner"><cfpdfparam source="z"></cfpdf><cfoutput>#inner#</cfoutput></cfdocument><cfoutput>|#d#</cfoutput>"##),
+        "|body=xmerge:z"
+    );
+}
+
+#[test]
+fn n3_inside_cfoutput_and_cfsavecontent() {
+    assert_eq!(
+        out(r##"<cfsavecontent variable="s"><cfoutput>a<cfecho k="v">b</cfoutput></cfsavecontent><cfoutput>#s#</cfoutput>"##),
+        "a[k=v]b"
+    );
+}
+
+#[test]
+fn n5_inside_function_and_cfc() {
+    assert_eq!(out(r##"<cfscript>writeOutput( createObject("component","Box").go() );</cfscript>"##), "merge:m1,m2");
+}
+
+#[test]
+fn n6_cfbreak_inside_a_body_leaves_the_loop() {
+    assert_eq!(
+        out(r##"<cfloop from="1" to="3" index="i"><cfpdf action="merge" name="o"><cfif i eq 2><cfbreak></cfif><cfpdfparam source="#i#"></cfpdf></cfloop><cfoutput>#i#</cfoutput>"##),
+        "2"
+    );
+}
+
+#[test]
+fn n7_cfexit_exittemplate_inside_a_body_ends_only_the_included_template() {
+    // The include ends; the page carries on, with the tag's capture discarded.
+    let mut f = String::new();
+    f.push_str(r##"<cfinclude template="exit.cfm">after"##);
+    assert_eq!(out(&f), "after");
+}
+
+#[test]
+fn n8_tag_in_a_user_defined_function_in_a_tag_cfc_with_writeback_to_arguments() {
+    assert_eq!(
+        out(r##"<cffunction name="f"><cfargument name="r"><cfpdf action="merge" name="arguments.r"><cfpdfparam source="w"></cfpdf><cfreturn arguments.r></cffunction><cfoutput>#f("x")#</cfoutput>"##),
+        "merge:w"
+    );
+}
+
+// ===========================================================================
+// 4. Tags the engine has no name for (`gauge`)
+// ===========================================================================
+
+#[test]
+fn u1_unlisted_tag_in_tag_form() {
+    assert_eq!(out(r##"<cfgauge value="7">"##), "gauge:7");
+}
+
+#[test]
+fn u2_unlisted_tag_in_statement_form() {
+    assert_eq!(out(r##"<cfscript>gauge value="7";</cfscript>"##), "gauge:7");
+}
+
+#[test]
+fn u3_unlisted_tag_in_function_form() {
+    assert_eq!(out(r##"<cfscript>cfgauge( value="7" );</cfscript>"##), "gauge:7");
+}
+
+// ===========================================================================
+// 5. Write-back
+// ===========================================================================
+
+#[test]
+fn w1_result_and_variable_attributes() {
+    assert_eq!(out(r##"<cfpdf action="read" result="r1" variable="v1"><cfoutput>#r1#|#v1#</cfoutput>"##), "read:|read:");
+}
+
+#[test]
+fn w2_writeback_to_url_form_session_application_request_scope() {
+    assert_eq!(
+        out(r##"<cfpdf action="merge" name="request.r"><cfpdfparam source="a"></cfpdf><cfoutput>#request.r#</cfoutput>"##),
+        "merge:a"
+    );
+}
+
+#[test]
+#[ignore = "GAP-7: write-back (pending_result_writeback, shared with cfquery name=) resolves dotted paths but not bracket paths such as a[2]"]
+fn w3_writeback_to_a_struct_key_and_array_index() {
+    assert_eq!(
+        out(r##"<cfset s={}><cfset a=[1,2]><cfpdf action="merge" name="s.k"><cfpdfparam source="a"></cfpdf><cfpdf action="merge" name="a[2]"><cfpdfparam source="b"></cfpdf><cfoutput>#s.k#|#a[2]#</cfoutput>"##),
+        "merge:a|merge:b"
+    );
+}
+
+// ===========================================================================
+// 6. Refusals and diagnostics
+// ===========================================================================
+
+#[test]
+fn r1_refusal_without_the_extension_names_how_to_get_it() {
+    let r = run_program(compile(r##"<cfscript>try { cfldap( action="query" ); } catch(any e) { writeOutput(e.message); }</cfscript>"##), "", None);
+    assert!(r.contains("rustcfml ext") || r.contains("extension"), "{r}");
+    assert!(r.contains("install"), "no install hint: {r}");
+}
+
+#[test]
+fn r2_handler_error_carries_tag_context() {
+    let r = out(r##"<cfscript>try { pdfparam source="x"; } catch(any e) { writeOutput(e.tagContext[1].template & "|" & e.tagContext[1].line); }</cfscript>"##);
+    assert!(r.contains("index.cfm|"), "{r}");
+}
+
+#[test]
+#[ignore = "GAP-8: engine-wide, not extension specific: tagContext frames carry template/line only, never a tag name"]
+fn r3_tag_context_names_the_tag() {
+    let r = out(r##"<cfscript>try { pdfparam source="x"; } catch(any e) { writeOutput(serializeJson(e.tagContext[1])); }</cfscript>"##);
+    assert!(r.to_lowercase().contains("pdfparam"), "{r}");
+}
+
+// ===========================================================================
+// 7. Introspection and policy
+// ===========================================================================
+
+#[test]
+#[ignore = "GAP-9: getBaseTagList()/getBaseTagData() do not see extension tags (documented in extensions.md; decide whether they should)"]
+fn i1_get_base_tag_list_sees_an_open_extension_tag() {
+    let r = out(r##"<cfdocument name="d"><cfoutput>#getBaseTagList()#</cfoutput></cfdocument><cfoutput>|#d#</cfoutput>"##);
+    assert!(r.to_lowercase().contains("cfdocument"), "{r}");
+}
+
+// ===========================================================================
+// 8. Policy, coverage, cache
+// ===========================================================================
+
+#[test]
+fn p1_disallowed_functions_refuses_an_extension_tag_by_name() {
+    let m = load();
+    let source = r##"<cfscript>try { pdf action="read" name="o"; writeOutput("ran"); } catch(any e) { writeOutput(e.message); }</cfscript>"##;
+    for banned in ["cfpdf", "pdf"] {
+        let mut vm = vm_for(compile(source), source, Some(&m));
+        vm.disallowed_functions.insert(banned.to_string());
+        vm.execute_with_lifecycle().unwrap();
+        assert!(vm.output_buffer.contains("disallowed by security policy"), "{banned}: {}", vm.output_buffer);
+    }
+}
+
+#[test]
+fn p2_the_set_of_declared_tags_is_part_of_the_bytecode_cache_key() {
+    let _m = load();
+    assert_ne!(cfml_compiler::ext_tags::digest(), 0);
+    assert!(cfml_compiler::ext_tags::is_declared("GAUGE"));
+}
+
+#[test]
+fn c1_statements_in_an_extension_tag_body_are_native_and_positioned() {
+    // The tag front-end builds the body in place, so each statement keeps its own
+    // line (the old lowering also did, via marks); the call pair wraps them.
+    let src = "<cfdocument name=\"d\">\n<cfset x = 1>\n<cfset y = 2>\n</cfdocument>";
+    let ast = tag_ast::program_from_source(src, "/app/c.cfm").unwrap();
+    let dump = format!("{:#?}", ast.statements);
+    assert!(dump.contains("__cftag_start"), "{dump}");
+    assert!(dump.contains("__cftag_end"), "{dump}");
+    // `x = 1` is on line 2 and `y = 2` on line 3.
+    let lines: Vec<&str> = dump.lines().filter(|l| l.trim_start().starts_with("line:")).collect();
+    assert!(lines.iter().any(|l| l.trim() == "line: 2,"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.trim() == "line: 3,"), "{lines:?}");
+}

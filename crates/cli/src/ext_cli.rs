@@ -762,12 +762,21 @@ fn cmd_list(_args: &[String]) -> i32 {
     }
     for e in loaded {
         println!(
-            "  ok {} {} — {} bif(s), {} class(es), {} tag(s)",
+            "  ok {} {} — {} bif(s), {} class(es), {} tag(s){}",
             e.name,
             e.version,
             e.module.bifs.len(),
             e.module.classes.len(),
-            e.module.tags.len()
+            e.module.tags.len(),
+            // Which extension a tag comes from is what an error about it needs.
+            if e.module.tags.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ": {}",
+                    e.module.tags.iter().map(|t| format!("<cf{}>", t.name)).collect::<Vec<_>>().join(" ")
+                )
+            }
         );
     }
     0

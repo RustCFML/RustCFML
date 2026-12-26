@@ -4,6 +4,7 @@
 //! a front end, and scanners that locate strings, comments and tag islands
 //! without building a tree. No dependencies, so it compiles first.
 
+pub mod ext_tags;
 pub mod lowering;
 pub mod marks;
 pub mod position;

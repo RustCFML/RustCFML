@@ -91,11 +91,24 @@ impl CfmlVirtualMachine {
         let has_body = args.next().map(|v| v.is_true()).unwrap_or(false);
 
         let Some(tag) = self.foreign_tags.get(name.as_str()).copied() else {
+            let hint = if cfml_compiler::parser::is_known_extension_tag(&name) {
+                " It is a tag an extension provides: install one with `rustcfml ext install <file.rcx>`."
+            } else {
+                ""
+            };
             return Err(CfmlError::runtime(format!(
-                "Tag <cf{}> is not implemented, and no loaded extension provides it.",
-                name
+                "Tag <cf{}> is not implemented, and no loaded extension provides it.{}",
+                name, hint
             )));
         };
+        // An extension tag is policed by name like any function: disallowing
+        // `cfpdf` (or `pdf`) refuses it.
+        if let Some(e) = self
+            .disallowed_refusal(&format!("cf{name}"))
+            .or_else(|| self.disallowed_refusal(&name))
+        {
+            return Err(e);
+        }
         match (tag.body, has_body) {
             (foreign::TagBody::None, true) => {
                 return Err(CfmlError::runtime(format!(
@@ -182,6 +195,7 @@ impl CfmlVirtualMachine {
 
         let body_value =
             if run.has_body { CfmlValue::string(body) } else { CfmlValue::Null };
+        let children = CfmlValue::array(std::mem::take(&mut run.children));
         let mut repeat = false;
         let result = match tag.handler {
             Some(handler) => {
@@ -195,7 +209,7 @@ impl CfmlVirtualMachine {
                     handler.call(vec![
                         attributes.clone(),
                         body_value.clone(),
-                        CfmlValue::array(std::mem::take(&mut run.children)),
+                        children.clone(),
                     ])
                 };
                 repeat = std::mem::replace(&mut self.ext_tag_call, outer)
@@ -273,6 +287,9 @@ impl CfmlVirtualMachine {
             record.insert("body".to_string(), body_value);
             record.insert("offset".to_string(), CfmlValue::Int(offset as i64));
             record.insert("result".to_string(), result);
+            // The children this tag collected itself, so a parent can read a
+            // nested family (`chart` > `chartseries` > `chartdata`) in one pass.
+            record.insert("children".to_string(), children);
             match self.custom_tag_stack.get_mut(index).and_then(|s| s.ext_tag.as_mut()) {
                 Some(parent) => parent.children.push(CfmlValue::strukt(record)),
                 None => {
