@@ -368,10 +368,20 @@ fn translate_cfml_regex(pat: &str) -> std::borrow::Cow<'_, str> {
                     .flatten();
                 match posix_end {
                     Some(j) => {
-                        out.extend(&chars[i..=j + 1]);
+                        // Rust's POSIX classes are ASCII-only; Lucee's (Oro) are
+                        // Java's `Character.isLetter` / `isLetterOrDigit`, so
+                        // `[[:alpha:]]` matches é and д.
+                        let name: String = chars[i + 2..j].iter().collect();
+                        match name.as_str() {
+                            "alpha" => out.push_str("\\p{L}"),
+                            "alnum" => out.push_str("\\p{L}\\p{Nd}"),
+                            _ => out.extend(&chars[i..=j + 1]),
+                        }
                         i = j + 2;
                         class_pos += 1;
-                        prev_was_shorthand = false;
+                        // A POSIX class is a set, like `\w`: a `-` next to it is a
+                        // literal hyphen, not a range endpoint.
+                        prev_was_shorthand = true;
                         continue;
                     }
                     None => out.push_str("\\["),
@@ -1812,11 +1822,6 @@ fn wide_units(c: char) -> usize {
     if (c as u32) >= 0x10000 && cfml_common::utf16::marker_unit(c).is_none() { 2 } else { 1 }
 }
 
-/// 0-based CHARACTER count preceding the given byte offset in `s`.
-fn byte_to_char_index(s: &str, byte_idx: usize) -> usize {
-    cfml_common::utf16::unit_len(&s[..byte_idx.min(s.len())])
-}
-
 /// Argument `idx` as a shared string handle: the caller's own `Arc` when it is
 /// already a string (no copy), otherwise its string coercion.
 fn arc_str_arg(args: &[CfmlValue], idx: usize) -> CfmString {
@@ -2373,15 +2378,67 @@ fn fn_re_find_no_case(args: Vec<CfmlValue>) -> CfmlResult {
     re_find_impl(args, true)
 }
 
+/// Byte offset of the UTF-16 unit index `unit_idx` in a string holding astral
+/// chars, as `(byte, units_before_byte, inside_pair)`. An index that falls on
+/// the LOW half of an astral char returns that char's byte offset with
+/// `inside_pair` set (the caller must split the pair to search from there).
+/// Past the end it is `(len, total_units, false)`.
+fn wide_unit_to_byte(s: &str, unit_idx: usize) -> (usize, usize, bool) {
+    let mut units = 0usize;
+    for (b, c) in s.char_indices() {
+        if units >= unit_idx {
+            return (b, units, false);
+        }
+        let w = wide_units(c);
+        if units + w > unit_idx {
+            return (b, units, true);
+        }
+        units += w;
+    }
+    (s.len(), units, false)
+}
+
+/// Maps byte offsets of a searched text to 0-based UTF-16 unit positions
+/// without walking from the start each time: it keeps a (byte, unit) cursor and
+/// counts only the distance moved. ASCII text is the identity.
+struct PosMap<'a> {
+    text: &'a str,
+    ascii: bool,
+    bo: usize,
+    ci: usize,
+}
+
+impl<'a> PosMap<'a> {
+    fn new(text: &'a str, ascii: bool, bo: usize, ci: usize) -> Self {
+        PosMap { text, ascii, bo, ci }
+    }
+
+    fn at(&mut self, byte: usize) -> usize {
+        let byte = byte.min(self.text.len());
+        if self.ascii {
+            return byte;
+        }
+        if byte >= self.bo {
+            self.ci += cfml_common::utf16::unit_len(&self.text[self.bo..byte]);
+        } else {
+            self.ci = cfml_common::utf16::unit_len(&self.text[..byte]);
+        }
+        self.bo = byte;
+        self.ci
+    }
+}
+
 fn re_find_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
     if args.len() < 2 {
         return Ok(CfmlValue::Int(0));
     }
     let pattern = get_str(&args, 0);
-    let string = get_str(&args, 1);
-    // The `start` argument is a 1-based CHARACTER offset; convert to a byte
+    // The caller's own `Arc`, not a copy: reFind at the tail of a large string
+    // is called in loops, and cloning the subject made each call O(n).
+    let (string, enc) = arc_str_enc(&args, 1);
+    // The `start` argument is a 1-based offset in UTF-16 units; convert to a byte
     // offset for the regex engine. Returned match positions/lengths are mapped
-    // back to characters below so reFind stays consistent with Mid/Len/Find
+    // back to units below so reFind stays consistent with Mid/Len/Find
     // on non-ASCII input (GitHub #248).
     let start_char = if args.len() >= 3 { (get_int(&args, 2)?.max(1) as usize).saturating_sub(1) } else { 0 };
     let return_sub = if args.len() >= 4 { args[3].is_true() } else { false };
@@ -2405,16 +2462,51 @@ fn re_find_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
     // `reFind("^a","xax",2)` wrongly returned 2 instead of 0. Returned match
     // offsets from these APIs are already absolute, so they are NOT re-adjusted.
     // Clamp to len so an out-of-range start can't panic.
-    let start = char_index_to_byte(&string, start_char).min(string.len());
+    //
+    // A start on the LOW half of an astral char (units are Java's: the pair is
+    // two) searches a copy of the subject in which that one char is split into
+    // its two lone-surrogate halves, so the match can begin at the low half
+    // (`reFind( "[^\x20-\x7E]", "a😀b", 3 )` is 3 on Lucee, not 0).
+    let mut split: Option<String> = None;
+    let (start, start_units) = if enc == Enc::Wide {
+        let (b, units, inside) = wide_unit_to_byte(&string, start_char);
+        if inside {
+            let c = string[b..].chars().next().expect("inside a pair");
+            let cp = c as u32 - 0x10000;
+            let hi = cfml_common::utf16::lone_marker(0xD800 + (cp >> 10) as u16);
+            let lo = cfml_common::utf16::lone_marker(0xDC00 + (cp & 0x3FF) as u16);
+            let mut t = String::with_capacity(string.len() + 4);
+            t.push_str(&string[..b]);
+            t.push(hi);
+            let lo_at = t.len();
+            t.push(lo);
+            t.push_str(&string[b + c.len_utf8()..]);
+            split = Some(t);
+            (lo_at, start_char)
+        } else {
+            (b, units)
+        }
+    } else {
+        match char_to_byte_memo(&string, start_char) {
+            Some(b) => (b, start_char),
+            None => (string.len(), 0),
+        }
+    };
+    let text: &str = split.as_deref().unwrap_or(string.as_str());
+    // A start past the end of a non-ASCII text has no known unit count: count
+    // from 0 on first use (the match, if any, is an empty one at the end).
+    let ascii = enc == Enc::Ascii && split.is_none();
+    let (pm_b, pm_c) = if !ascii && start == text.len() && start_units == 0 { (0, 0) } else { (start, start_units) };
+    let mut pm = PosMap::new(text, ascii, pm_b, pm_c);
 
     // One match's {pos, len, match} struct, in the key order Lucee reports.
-    let caps_to_struct = |caps: &CapList| -> CfmlValue {
+    let caps_to_struct = |caps: &CapList, pm: &mut PosMap| -> CfmlValue {
         let mut pos_arr = Vec::new();
         let mut match_arr = Vec::new();
         let mut len_arr = Vec::new();
         for cap in caps {
             if let Some((m_start, m_str)) = cap {
-                pos_arr.push(CfmlValue::Int((byte_to_char_index(&string, *m_start) + 1) as i64));
+                pos_arr.push(CfmlValue::Int((pm.at(*m_start) + 1) as i64));
                 len_arr.push(CfmlValue::Int(cfml_common::utf16::unit_len(m_str) as i64));
                 match_arr.push(CfmlValue::string(m_str.clone()));
             } else {
@@ -2444,25 +2536,23 @@ fn re_find_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
         let mut out: Vec<CfmlValue> = Vec::new();
         let mut at = start;
         loop {
-            let Some(caps) = re.captures_at_start(&string, at) else { break };
+            let Some(caps) = re.captures_at_start(text, at) else { break };
             let Some((m_start, m_str)) = caps.first().and_then(|c| c.clone()) else { break };
             if return_sub {
-                out.push(caps_to_struct(&caps));
+                out.push(caps_to_struct(&caps, &mut pm));
             } else {
-                out.push(CfmlValue::Int(
-                    (byte_to_char_index(&string, m_start) + 1) as i64,
-                ));
+                out.push(CfmlValue::Int((pm.at(m_start) + 1) as i64));
             }
             let next = if m_str.is_empty() {
                 // Step to the next char boundary; stop once past the end.
-                match string[m_start..].chars().next() {
+                match text[m_start..].chars().next() {
                     Some(c) => m_start + c.len_utf8(),
                     None => break,
                 }
             } else {
                 m_start + m_str.len()
             };
-            if next > string.len() {
+            if next > text.len() {
                 break;
             }
             at = next;
@@ -2482,13 +2572,13 @@ fn re_find_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
     }
 
     if return_sub {
-        match re.captures_at_start(&string, start) {
-            Some(caps) => Ok(caps_to_struct(&caps)),
+        match re.captures_at_start(text, start) {
+            Some(caps) => Ok(caps_to_struct(&caps, &mut pm)),
             None => Ok(empty_match_struct()),
         }
     } else {
-        match re.find_at_start(&string, start) {
-            Some(m_start) => Ok(CfmlValue::Int((byte_to_char_index(&string, m_start) + 1) as i64)),
+        match re.find_at_start(text, start) {
+            Some(m_start) => Ok(CfmlValue::Int((pm.at(m_start) + 1) as i64)),
             None => Ok(CfmlValue::Int(0)),
         }
     }
@@ -2572,7 +2662,7 @@ fn re_replace_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
     if args.len() < 3 {
         return Ok(CfmlValue::string(get_str(&args, 0)));
     }
-    let string = get_str(&args, 0);
+    let string = arc_str_arg(&args, 0);
     let pattern = get_str(&args, 1);
     let replacement = get_str(&args, 2);
     let scope = get_str(&args, 3).to_lowercase();
@@ -2582,7 +2672,7 @@ fn re_replace_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
 
     // Use a custom replacer so CFML's `\N` backreferences and `\u`/`\l`/`\U`/`\L`
     // case modifiers are honored (and `$` stays literal).
-    Ok(CfmlValue::string(re.replace_cfml(&string, &replacement, scope == "all")))
+    Ok(CfmlValue::string(re.replace_cfml(string.as_str(), &replacement, scope == "all")))
 }
 
 fn fn_re_match(args: Vec<CfmlValue>) -> CfmlResult {
@@ -2599,13 +2689,13 @@ fn re_match_impl(args: Vec<CfmlValue>, case_insensitive: bool) -> CfmlResult {
     }
     // reMatch(regex, string) - regex is first arg
     let pattern = get_str(&args, 0);
-    let string = get_str(&args, 1);
+    let string = arc_str_arg(&args, 1);
 
     let pat = if case_insensitive { format!("(?i){}", pattern) } else { pattern };
     let re = cached_regex(&pat)?;
 
     let matches: Vec<CfmlValue> = re
-        .find_all(&string)
+        .find_all(string.as_str())
         .into_iter()
         .map(CfmlValue::string)
         .collect();
@@ -25442,5 +25532,52 @@ mod canonical_path_tests {
         assert_eq!(c(""), format!("{}/", cwd));
         assert_eq!(c("zz_nope/../y/./x"), format!("{}/y/x", cwd));
         assert_eq!(c("a\\b/"), format!("{}/a/b/", cwd));
+    }
+}
+
+#[cfg(test)]
+mod refind_position_tests {
+    use super::*;
+
+    #[test]
+    fn wide_unit_to_byte_reports_a_start_inside_a_pair() {
+        let s = "a\u{1F600}b"; // units: a, D83D, DE00, b
+        assert_eq!(wide_unit_to_byte(s, 0), (0, 0, false));
+        assert_eq!(wide_unit_to_byte(s, 1), (1, 1, false));
+        assert_eq!(wide_unit_to_byte(s, 2), (1, 1, true), "low half of the pair");
+        assert_eq!(wide_unit_to_byte(s, 3), (5, 3, false));
+        assert_eq!(wide_unit_to_byte(s, 9), (6, 4, false));
+    }
+
+    #[test]
+    fn pos_map_counts_units_incrementally() {
+        let s = "\u{E9}a\u{1F600}b";
+        let mut pm = PosMap::new(s, false, 0, 0);
+        assert_eq!(pm.at(0), 0);
+        assert_eq!(pm.at(3), 2); // after é, a
+        assert_eq!(pm.at(7), 4); // after the pair (2 units)
+        assert_eq!(pm.at(2), 1); // backwards
+        let mut asc = PosMap::new("abc", true, 0, 0);
+        assert_eq!(asc.at(2), 2);
+    }
+
+    #[test]
+    fn posix_alpha_and_alnum_are_unicode_aware() {
+        let t = translate_cfml_regex("[[:alnum:]]x[[:alpha:]]y[[:digit:]]");
+        assert!(t.contains("\\p{L}\\p{Nd}") && t.contains("[\\p{L}]") && t.contains("[:digit:]"), "{t}");
+    }
+
+    #[test]
+    fn hyphen_next_to_a_posix_class_is_literal() {
+        for (pat, want) in [
+            ("[^[:alnum:]-_]", "[^\\p{L}\\p{Nd}\\-_]"),
+            ("[[:alpha:]-_]", "[\\p{L}\\-_]"),
+            ("[[:alpha:]-]", "[\\p{L}\\-]"),
+            ("[a-z]", "[a-z]"),
+        ] {
+            let t = translate_cfml_regex(pat);
+            assert_eq!(t, want, "{pat}");
+            assert!(regex::Regex::new(&t).is_ok(), "{pat} -> {t}");
+        }
     }
 }

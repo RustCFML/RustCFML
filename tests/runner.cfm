@@ -439,6 +439,7 @@ include "harness.cfm";
 <cf_runtest file="stdlib/test_lucee_json_date_form.cfm" />
 <cf_runtest file="stdlib/test_parse_offset_uses_request_timezone.cfm" />
 <cf_runtest file="stdlib/test_refind_scope_all.cfm" />
+<cf_runtest file="stdlib/test_refind_positions_and_posix.cfm" />
 <cf_runtest file="stdlib/test_image_exif_baseline_keys.cfm" />
 <cf_runtest file="stdlib/test_locale_functions.cfm" />
 <cf_runtest file="stdlib/test_lsparsenumber_grouping.cfm" />
