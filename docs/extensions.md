@@ -660,7 +660,7 @@ number at a time. Each call gets a fresh VM inside the application, exactly as a
 MCP tool or a WebSocket handler does: `onApplicationStart` runs if nothing has
 started the application yet, `application` and `server` are live, writes to
 `application` are kept even if the call then fails, and there is no request,
-session or page output.
+session or page output. `cgi`, `url`, `form` and `cookie` exist but are empty.
 
 - **`source`** is the file to run as. It decides which `Application.cfc` applies
   and what a relative component path is relative to. Absolute, or relative to

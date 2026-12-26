@@ -230,6 +230,15 @@ fn empty_magic_cgi() -> CfmlValue {
     CfmlValue::read_only_strukt(m)
 }
 
+/// Give `vm` the `url`, `cgi` and `form` scopes CFML guarantees, empty, where a
+/// request has not already filled them.
+fn ensure_web_scopes(vm: &mut CfmlVirtualMachine) {
+    let empty = || CfmlValue::strukt(ValueMap::default());
+    vm.globals.entry("url".to_string()).or_insert_with(empty);
+    vm.globals.entry("cgi".to_string()).or_insert_with(empty_magic_cgi);
+    vm.globals.entry("form".to_string()).or_insert_with(empty);
+}
+
 // ---------------------------------------------------------------------------
 // Native-module registrar
 // ---------------------------------------------------------------------------
@@ -1972,9 +1981,7 @@ fn compile_and_run(
     register_vm_runtime(&mut vm);
 
     // Ensure web scopes always exist (CFML guarantees url/cgi/form are always defined)
-    vm.globals.entry("url".to_string()).or_insert_with(|| CfmlValue::strukt(ValueMap::default()));
-    vm.globals.entry("cgi".to_string()).or_insert_with(empty_magic_cgi);
-    vm.globals.entry("form".to_string()).or_insert_with(|| CfmlValue::strukt(ValueMap::default()));
+    ensure_web_scopes(&mut vm);
 
     // Inject extra globals (web scopes, etc.) — overrides defaults above in serve mode
     for (name, value) in extra_globals {
@@ -5733,9 +5740,7 @@ fn run_repl(debug: bool) {
     vm.vfs = vfs::real_fs();
     register_vm_runtime(&mut vm);
     // CFML guarantees url/cgi/form always exist.
-    vm.globals.entry("url".to_string()).or_insert_with(|| CfmlValue::strukt(ValueMap::default()));
-    vm.globals.entry("cgi".to_string()).or_insert_with(empty_magic_cgi);
-    vm.globals.entry("form".to_string()).or_insert_with(|| CfmlValue::strukt(ValueMap::default()));
+    ensure_web_scopes(&mut vm);
 
     loop {
         print!("cfml> ");

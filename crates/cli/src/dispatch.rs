@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use cfml_common::cycle_gc;
+use cfml_common::dynamic::{CfmlValue, ValueMap};
 use cfml_common::vm::CfmlError;
 use cfml_vm::CfmlVirtualMachine;
 
@@ -99,6 +100,12 @@ impl CfmlDispatcher {
         vm.apply_cfconfig(&self.server_state.cfconfig);
         vm.source_file = source.map(Arc::from);
         vm.server_state = Some(self.server_state.clone());
+        // Empty, but there: an `Application.cfc` that reads `cgi.http_host`
+        // must start for a dispatch as it does for a page.
+        crate::ensure_web_scopes(&mut vm);
+        vm.globals
+            .entry("cookie".to_string())
+            .or_insert_with(|| CfmlValue::strukt(ValueMap::default()));
         vm
     }
 
@@ -154,7 +161,7 @@ pub(crate) async fn acquire_permit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfml_common::dynamic::{CfmlStruct, CfmlValue};
+    use cfml_common::dynamic::CfmlStruct;
 
     fn dispatcher() -> CfmlDispatcher {
         let config = Arc::new(cfml_config::RustCfmlConfig::default());
