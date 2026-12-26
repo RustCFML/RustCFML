@@ -17,8 +17,18 @@ e = "";
 cfexecute( name = "/usr/bin/printf", arguments = [ "[%s]|", "", "x" ], variable = "e", timeout = 10 );
 assert( "empty-string element is an argument", e, "[]|[x]|" );
 
+// Lucee reads stderr on a separate thread and can return before errorVariable is delivered
+// (a race: about one call in ten leaves it undefined, in short bursts, so immediate retries
+// tend to hit the same burst). On Lucee only the call is repeated, with a growing pause,
+// until the variable has its value. RustCFML runs each call once and asserts strictly.
+tries = isRustCFML() ? 1 : 8;
 r = ""; err = "";
-cfexecute( name = "/bin/sh", arguments = [ "-c", "echo out; echo bad >&2" ], variable = "r", errorVariable = "err", timeout = 10 );
+for ( attempt = 1; attempt <= tries; attempt++ ) {
+    r = ""; err = "";
+    cfexecute( name = "/bin/sh", arguments = [ "-c", "echo out; echo bad >&2" ], variable = "r", errorVariable = "err", timeout = 10 );
+    if ( isDefined( "err" ) && len( trim( err ) ) ) break;
+    sleep( 50 * attempt );
+}
 assert( "sh -c command runs", trim( r ), "out" );
 assert( "sh -c stderr captured", trim( err ), "bad" );
 
@@ -37,7 +47,14 @@ assert( "tag form with an array expression", t, "[a b]|" );
 function execIntoLocals() {
     var lo = "init";
     var le = "init";
-    cfexecute( name = "/bin/sh", arguments = [ "-c", "printf hi; printf x >&2" ], variable = "lo", errorVariable = "le", timeout = 10 );
+    // Same stderr race on Lucee as above: repeat there until errorVariable was written.
+    for ( var attempt = 1; attempt <= tries; attempt++ ) {
+        lo = "init"; le = "init";
+        cfexecute( name = "/bin/sh", arguments = [ "-c", "printf hi; printf x >&2" ], variable = "lo", errorVariable = "le", timeout = 10 );
+        // A late errorVariable leaves the variable undefined, not "init": test with isDefined().
+        if ( isDefined( "le" ) && le != "init" && len( trim( le ) ) ) break;
+        sleep( 50 * attempt );
+    }
     return { out: lo, err: le, leaked: structKeyExists( variables, "lo" ) };
 }
 localRes = execIntoLocals();
