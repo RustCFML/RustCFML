@@ -1445,4 +1445,7 @@ include "harness.cfm";
 <!--- cfexecute with a failing or slow process: Lucee's error rules, spawn failures and timeout. --->
 <cf_runtest file="tags/test_cfexecute_nonzero_exit.cfm" />
 
+<!--- pagePoolClear(): drop every compiled-page cache. --->
+<cf_runtest file="stdlib/test_pagepoolclear.cfm" />
+
 <cfscript> printSummary(); </cfscript>

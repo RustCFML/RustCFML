@@ -947,6 +947,7 @@ pub fn get_builtin_functions() -> HashMap<String, BuiltinFunction> {
     f.insert("__queryScopePush".to_string(), fn_query_scope_stub as BuiltinFunction);
     f.insert("__queryScopePop".to_string(), fn_query_scope_stub as BuiltinFunction);
     f.insert("otelTraceContext".to_string(), fn_otel_trace_context_stub as BuiltinFunction);
+    f.insert("pagePoolClear".to_string(), fn_page_pool_clear_stub as BuiltinFunction);
     // QoQ custom-function registration (VM-intercepted).
     f.insert("queryRegisterFunction".to_string(), fn_query_register_function_stub as BuiltinFunction);
 
@@ -21752,6 +21753,12 @@ fn fn_otel_trace_context_stub(_args: Vec<CfmlValue>) -> CfmlResult {
     let mut s = ValueMap::default();
     s.insert("enabled".to_string(), CfmlValue::Bool(false));
     Ok(CfmlValue::strukt(s))
+}
+
+/// `pagePoolClear()` drops the VM's compiled-page caches (see
+/// `cfml-vm/src/intercepts_pagepool.rs`); there is nothing to drop without a VM.
+fn fn_page_pool_clear_stub(_args: Vec<CfmlValue>) -> CfmlResult {
+    Err(CfmlError::runtime("pagePoolClear requires the VM".into()))
 }
 
 fn fn_query_move_cursor(args: Vec<CfmlValue>) -> CfmlResult {

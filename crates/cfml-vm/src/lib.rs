@@ -45,6 +45,7 @@ mod intercepts_varpath;
 mod intercepts_paths;
 mod intercepts_queryscope;
 mod intercepts_otel;
+mod intercepts_pagepool;
 mod intercepts_output;
 mod intercepts_realtime;
 mod intercepts_mcp;
@@ -1040,6 +1041,14 @@ impl BytecodeCache {
         for p in paths {
             entries.remove(*p);
         }
+    }
+
+    /// Drop every cached program (`pagePoolClear()`). Returns how many were held.
+    pub fn clear(&self) -> usize {
+        let mut entries = self.entries.write();
+        let n = entries.len();
+        entries.clear();
+        n
     }
 
     /// Insert a freshly compiled program into the cache.
@@ -20073,6 +20082,14 @@ impl CfmlVirtualMachine {
 
             if intercepts_queryscope::handles(&name_lower) {
                 return self.dispatch_query_scope(&name_lower, args);
+            }
+
+            if intercepts_pagepool::handles(&name_lower) {
+                // An application's own `pagePoolClear` wins over the built-in.
+                if let Some(user_func) = self.user_defined_override(parent_locals, &name_lower) {
+                    return self.execute_function_with_args(&user_func, args, Some(parent_locals));
+                }
+                return Ok(self.page_pool_clear());
             }
 
             if intercepts_otel::handles(&name_lower) {
