@@ -779,6 +779,26 @@ impl Instance {
                     .filter(|v| matches!(v, CfmlValue::Function(_)))
             })
     }
+
+    /// [`lookup_method`](Self::lookup_method) for a call made THROUGH the
+    /// instance (`obj.name()`), which also says whether a non-function `this`
+    /// member hides the method: `this.name = [...]` replaces the public member,
+    /// so the same-named function left in `variables` is not callable that way
+    /// (Lucee: "Member [name] of component [...] is not a function"). One probe
+    /// of `this`, the same one `lookup_method` makes, answers both.
+    pub fn lookup_member_method(&self, name: impl crate::dynamic::ProbeKey) -> (Option<CfmlValue>, bool) {
+        let k = name.probe();
+        let hidden = match self.this_members.get_ci(k) {
+            Some(v) if matches!(v, CfmlValue::Function(_)) => return (Some(v), false),
+            Some(_) => true,
+            None => false,
+        };
+        let func = self
+            .variables_members
+            .get_ci(k)
+            .filter(|v| matches!(v, CfmlValue::Function(_)));
+        (func, hidden)
+    }
 }
 
 /// Extract the pure user-DATA subset of a component scope map: drop methods

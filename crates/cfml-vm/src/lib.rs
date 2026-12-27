@@ -16421,6 +16421,30 @@ impl CfmlVirtualMachine {
                         _ => None,
                     };
                     if let Some(own_table) = replay_own_table {
+                        // Declaring a function REPLACES a same-named value the
+                        // parent's pseudo-constructor left in `variables` (this
+                        // body runs after the parent's). A first construction
+                        // gets that from the merge, which lays the child's
+                        // functions over the parent's values; here the functions
+                        // are in the table and the value would hide them, so a
+                        // class rebuilt on a later request read the parent's
+                        // value where the first request read the function (as
+                        // Lucee does). The body's own assignments run after this
+                        // and put a value back. Costs one probe per value the
+                        // frame holds, once per class rebuild.
+                        if let Some(vars) = &frame_vars {
+                            let hidden: Vec<cfml_common::key::Key> = vars.with_read(|m| {
+                                m.iter()
+                                    .filter(|(k, v)| {
+                                        !matches!(v, CfmlValue::Function(_)) && own_table.contains_key(k.as_str())
+                                    })
+                                    .map(|(k, _)| k.clone())
+                                    .collect()
+                            });
+                            for k in hidden {
+                                vars.remove(k.as_str());
+                            }
+                        }
                         // For the body's duration the template `this` answers for
                         // the WHOLE class (own + inherited), as Lucee's does; the
                         // resolver's finalize puts the own table back before the
@@ -39697,10 +39721,10 @@ impl CfmlVirtualMachine {
         // dispatches back onto this same instance would otherwise deadlock. The
         // CfmlStruct clones are shared Arc handles (cheap), so mutations through
         // them still land on the live instance.
-        let (func, variables_scope, this_members, variables_members, static_scope) = {
+        let ((func, hidden_by_this), variables_scope, this_members, variables_members, static_scope) = {
             let g = inst.read();
             (
-                g.lookup_method(method_key),
+                g.lookup_member_method(method_key),
                 CfmlValue::Struct(g.private_map_handle()),
                 g.public_map_handle(),
                 g.private_map_handle(),
@@ -39711,16 +39735,14 @@ impl CfmlVirtualMachine {
         // scope (Lucee). The lookup above then fell through to the same-named
         // function in `variables`, which is not reachable as a member: calling it
         // through the instance is an error, as on Lucee.
-        if func.is_some() {
-            if let Some(member) = this_members.get_ci(method_key) {
-                if !matches!(member, CfmlValue::Function(_)) {
-                    return Err(CfmlError::expression(format!(
-                        "Member [{}] of component [{}] is not a function",
-                        method,
-                        inst.read().class.name
-                    )));
-                }
-            }
+        // The lookup reports it from its own probe of `this`, so the common call
+        // (no such member, or the function itself) pays nothing for the check.
+        if hidden_by_this && func.is_some() {
+            return Err(CfmlError::expression(format!(
+                "Member [{}] of component [{}] is not a function",
+                method,
+                inst.read().class.name
+            )));
         }
         // Only the fallback paths below (no resolvable method) need to know
         // whether the class defines onMissingMethod; a direct dispatch — the
@@ -43997,6 +44019,25 @@ impl CfmlVirtualMachine {
             .collect();
         if !parent_vars.is_empty() || !child_vars.is_empty() {
             let mut merged_vars = parent_vars;
+            // Replay: the maps hold data only, so the child's own functions are
+            // not in `child_vars` to overlay the parent's data as they do on a
+            // first construction. A function the child declares still REPLACES a
+            // same-named value the parent's pseudo-constructor left in
+            // `variables` (the child's body runs after the parent's), unless the
+            // child's own pseudo-constructor assigned the name again. Without
+            // this the parent's value hid the child's function from the second
+            // request on, where the first request saw the function (as Lucee does).
+            if replaying && !merged_vars.is_empty() {
+                // The child template's table is its OWN functions by now (the
+                // resolver's finalize put it back before this merge).
+                if let Some(own) = child_map.method_table().filter(|t| !t.is_empty()) {
+                    merged_vars.retain(|k, v| {
+                        matches!(v, CfmlValue::Function(_))
+                            || !own.contains_key(k.as_str())
+                            || child_vars.contains_key(k.as_str())
+                    });
+                }
+            }
             for (k, v) in child_vars {
                 if !ledger.skip_overlay.is_empty()
                     && matches!(v, CfmlValue::Function(_))

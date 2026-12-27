@@ -24,6 +24,13 @@ chk( "GrandChild: extends Mid extends Base", tryFlags( "oop.fixtures.extends_fn_
 chk( "PkgA: extends=""s1.Base"" (package path)", tryFlags( "oop.fixtures.extends_fn_var.PkgA" ), ab );
 // Lucee: the parent's variables.FLAGS shadows the child's flags() -> same error RustCFML gives for A
 chkExc( "ChildOwnsFn: parent pseudo-ctor assigns, child owns flags() (Lucee throws too)", tryFlags( "oop.fixtures.extends_fn_var.s1.ChildOwnsFn" ), "has an invalid return value" );
+// The same two outcomes one level further down, through a child that adds nothing.
+chk( "InheritsDataOverFn: empty child of A keeps A's assignment", tryFlags( "oop.fixtures.extends_fn_var.s1.InheritsDataOverFn" ), ab );
+chkExc( "InheritsFnOverData: empty child of ChildOwnsFn keeps its function", tryFlags( "oop.fixtures.extends_fn_var.s1.InheritsFnOverData" ), "has an invalid return value" );
+// A second instance in the same request, and (served) a later request, must agree with
+// the first: the parent's value hid the child's function from the second construction on.
+chkExc( "ChildOwnsFn again: a later construction agrees with the first", tryFlags( "oop.fixtures.extends_fn_var.s1.ChildOwnsFn" ), "has an invalid return value" );
+chk( "A again: a later construction agrees with the first", tryFlags( "oop.fixtures.extends_fn_var.s1.A" ), ab );
 // Lucee: this.FLAGS = [...] REPLACES the member function flags(), so calling it throws.
 chkExc( "ThisB: this.FLAGS replaces flags(), no extends", tryFlags( "oop.fixtures.extends_fn_var.s1.ThisB" ), "is not a function" );
 chkExc( "ThisA: this.FLAGS replaces flags(), extends Base", tryFlags( "oop.fixtures.extends_fn_var.s1.ThisA" ), "is not a function" );
