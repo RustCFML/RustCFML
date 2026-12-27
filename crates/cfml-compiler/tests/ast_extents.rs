@@ -683,7 +683,7 @@ fn every_node_of_the_repository_corpus_has_its_true_extent() {
     assert!(files.len() > 200, "corpus not found under {repo:?}");
 
     let mut out = Violations::new();
-    let (mut parsed, mut failed) = (0usize, 0usize);
+    let (mut parsed, mut failed, mut skipped) = (0usize, 0usize, 0usize);
     let only = std::env::var("EXTENT_ONLY").ok();
     for f in &files {
         let Ok(src) = std::fs::read_to_string(f) else { continue };
@@ -693,6 +693,15 @@ fn every_node_of_the_repository_corpus_has_its_true_extent() {
         }
         let src = src.strip_prefix('\u{feff}').unwrap_or(&src).to_string();
         let tag = rel.ends_with(".cfm") || cfml_compiler::tag_parser::has_cfml_tags(&src);
+        // A script holding tag islands answers with the island lowered to statements, each placed
+        // at its tag (a loop's body lies outside the loop's own extent): these rules describe the
+        // nodes of a tag tree and of plain script, not that lowering. Only one corpus file has
+        // islands AND names `<cfimport` (tests/core/test_tag_islands.cfm); astFromString used to
+        // refuse any source that merely mentioned `<cfimport`, which kept it out of this walk.
+        if tag && src.contains("```") && src.to_ascii_lowercase().contains("<cfimport") {
+            skipped += 1;
+            continue;
+        }
         let Ok(tree) = ast_from_source(&src, &rel, tag) else {
             failed += 1;
             continue;
@@ -709,7 +718,8 @@ fn every_node_of_the_repository_corpus_has_its_true_extent() {
         }
         check(&tree, "", None, &mut Vec::new(), &Ctx { chars: &chars, file: &rel }, &mut out);
     }
-    println!("{parsed} sources walked, {failed} the AST functions reject");
+    println!("{parsed} sources walked, {failed} the AST functions reject, {skipped} with islands not walked");
+    assert!(skipped <= 1, "{skipped} files skipped: only tests/core/test_tag_islands.cfm may be");
 
     let mut unexpected = Vec::new();
     for ((ty, rule), (n, example)) in &out {

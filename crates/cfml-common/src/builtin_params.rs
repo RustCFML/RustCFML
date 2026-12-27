@@ -112,6 +112,9 @@ static SIGNATURES: &[(&str, &[&[&str]])] = &[
     ("arrayswap", &[&["array"], &["position1", "index1"], &["position2", "index2"]]),
     ("arraytolist", &[&["array"], &["delimiter", "delimiters"]]),
     ("asc", &[&["string", "character"]]),
+    // Lucee 7 names them `cfmlCode` / `mode` and `path`.
+    ("astfrompath", &[&["path"]]),
+    ("astfromstring", &[&["cfmlcode"], &["mode"]]),
     (
         "binarydecode",
         &[

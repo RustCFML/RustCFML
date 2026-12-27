@@ -546,11 +546,26 @@ impl AstValue {
                 ("argument", self.expr(&u.operand)),
             ]),
             Expression::BinaryOp(b) => {
-                let ty = match b.operator {
-                    BinaryOpType::Assign => "AssignmentExpression",
-                    _ => "BinaryExpression",
-                };
-                self.node(ty, &b.location, vec![("operator", s(binary_name(b.operator))), ("left", self.expr(&b.left)), ("right", self.expr(&b.right))])
+                // `a + b + c + ...` parses to a LEFT-deep tree (up to the parser's
+                // chain-term limit); recursing on `left` cost one native frame per
+                // operand and overflowed the stack on a chain the engine itself
+                // runs. Walk the left spine down, then build the nodes bottom-up.
+                let mut spine: Vec<&BinaryOp> = vec![b];
+                let mut leftmost: &Expression = &b.left;
+                while let Expression::BinaryOp(inner) = leftmost {
+                    spine.push(inner);
+                    leftmost = &inner.left;
+                }
+                let mut acc = self.expr(leftmost);
+                for node in spine.iter().rev() {
+                    let ty = match node.operator {
+                        BinaryOpType::Assign => "AssignmentExpression",
+                        _ => "BinaryExpression",
+                    };
+                    let right = self.expr(&node.right);
+                    acc = self.node(ty, &node.location, vec![("operator", s(binary_name(node.operator))), ("left", acc), ("right", right)]);
+                }
+                acc
             }
             Expression::Ternary(t) => self.node("ConditionalExpression", &t.location, vec![
                 ("test", self.expr(&t.condition)),
@@ -611,10 +626,8 @@ pub fn ast_from_source(source: &str, _path: &str, tag: bool) -> Result<CfmlValue
     if source.len() > MAX_AST_SOURCE {
         return Err(format!("source is {} bytes; astFromString/astFromPath accept at most {MAX_AST_SOURCE}", source.len()));
     }
-    if tag && source.to_ascii_lowercase().contains("<cfimport") {
-        return Err("<cfimport> is not supported when parsing to an AST".to_string());
-    }
-    // Describing a source never reads the file system: a `<cfimport taglib=...>` inside a tag island of
+    // Describing a source never reads the file system: a `<cfimport>` tag is refused where the tag tree
+    // meets it (`tag_tree.rs`), and a `<cfimport taglib=...>` inside a tag island of
     // a script or component would otherwise open the taglib's directory, outside the sandbox.
     crate::tag_parser::without_taglib_reads(|| ast_from_source_inner(source, tag))
 }

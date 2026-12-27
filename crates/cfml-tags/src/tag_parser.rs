@@ -644,6 +644,24 @@ pub fn parse_tag_attributes_ordered(
     start: usize,
     len: usize,
 ) -> (std::collections::HashMap<String, String>, std::collections::HashSet<String>, Vec<String>, usize) {
+    let (attrs, quoted, order, end, _) = parse_tag_attributes_spans(chars, start, len);
+    (attrs, quoted, order, end)
+}
+
+/// `parse_tag_attributes_ordered`, plus where each attribute's value starts in `chars`
+/// (inside the quotes of a quoted one), keyed like the attributes.
+pub fn parse_tag_attributes_spans(
+    chars: &[char],
+    start: usize,
+    len: usize,
+) -> (
+    std::collections::HashMap<String, String>,
+    std::collections::HashSet<String>,
+    Vec<String>,
+    usize,
+    std::collections::HashMap<String, usize>,
+) {
+    let mut value_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut attrs = std::collections::HashMap::new();
     let mut quoted: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut order: Vec<String> = Vec::new();
@@ -740,6 +758,7 @@ pub fn parse_tag_attributes_ordered(
                 }
                 let key = attr_name.to_lowercase();
                 quoted.insert(key.clone());
+                value_at.insert(key.clone(), val_start);
                 if !attrs.contains_key(&key) {
                     order.push(key.clone());
                 }
@@ -778,6 +797,7 @@ pub fn parse_tag_attributes_ordered(
                 }
                 let val: String = chars[val_start..i].iter().collect();
                 let key = attr_name.to_lowercase();
+                value_at.insert(key.clone(), val_start);
                 if !attrs.contains_key(&key) {
                     order.push(key.clone());
                 }
@@ -799,7 +819,7 @@ pub fn parse_tag_attributes_ordered(
 
     // Find the actual end of the tag
     let tag_end = find_tag_end(chars, i, len);
-    (attrs, quoted, order, tag_end)
+    (attrs, quoted, order, tag_end, value_at)
 }
 
 /// Decode the CFML source escaping of a *quoted* tag attribute value (GH #287).
@@ -1299,7 +1319,7 @@ pub fn is_cfml_comment_open(chars: &[char], i: usize, len: usize) -> bool {
 /// End (exclusive) of the CFML comment that opens at `i` (`is_cfml_comment_open`).
 /// Comments nest and a comment ends at `--->`, never at a bare `-->`; an unclosed
 /// one runs to `len`. The one scanner every comment skip goes through.
-pub(crate) fn skip_cfml_comment(chars: &[char], i: usize, len: usize) -> usize {
+pub fn skip_cfml_comment(chars: &[char], i: usize, len: usize) -> usize {
     let mut j = i + 5;
     let mut nest = 1usize;
     while j < len {
