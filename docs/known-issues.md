@@ -4853,6 +4853,10 @@ what the body wrote is dropped with its `variable=` left unassigned, all as Luce
   capture runs first, its output going with the dropped body; one opened outside runs after.
 - `return`, and an exception caught outside the capture: the VM unwinds the buffers (frame exit, `restore_capture_state`).
 - A `<cfexit method="exittemplate">` inside an `<cfinclude>`d page ends just that include, as in Lucee.
+- `<cfprocessingdirective suppresswhitespace="true">` is the exception: Lucee has no capture there, so the text written
+  before a `break`, `continue` or `return` is page output and is kept (an exception still drops it). RustCFML holds the
+  body back to collapse its whitespace, and writes it on those three exits
+  (`tests/tags/test_processingdirective_jumps.cfm`).
 
 Still different: a `<cfexit method="exittemplate">` at page level inside an open capture. Lucee prints what the capture had
 written (`a` for `<cfsavecontent>a<cfexit …>b</cfsavecontent>`); RustCFML drops it, because the frame that owns the exit

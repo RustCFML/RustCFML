@@ -847,18 +847,22 @@ impl Parser {
                             location: stmt_loc,
                         })));
                     }
-                    let call = |name: &str| {
+                    let call_with = |name: &str, arguments: Vec<Expression>| {
                         Expression::FunctionCall(Box::new(FunctionCall {
                             name: Box::new(Expression::Identifier(Identifier {
                                 name: name.to_string(),
                                 location: stmt_loc,
                             })),
-                            arguments: vec![],
+                            arguments,
                             location: stmt_loc,
                         }))
                     };
+                    let call = |name: &str| call_with(name, vec![]);
+                    // `true` marks page output being rewritten, as in the tag
+                    // form: a break/continue out of the body still writes it.
+                    let keep = Expression::Literal(Literal { value: LiteralValue::Bool(true), location: stmt_loc });
                     let mut stmts = vec![Statement::Expression(ExpressionStatement {
-                        expr: call("__cfsavecontent_start"),
+                        expr: call_with("__cfsavecontent_start", vec![keep]),
                         location: stmt_loc,
                     })];
                     stmts.extend(body);

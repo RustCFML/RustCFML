@@ -1,5 +1,6 @@
 //! CFML Code Generator - AST to bytecode
 
+use cfml_common::position::SourceLocation;
 use cfml_compiler::ast::*;
 pub use cfml_common::name::Name;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -123,7 +124,13 @@ enum TagPair {
     /// An output capture. `finally_depth` is `finally_stack.len()` when it
     /// opened: a `finally` above that depth runs INSIDE the capture, so a jump
     /// out of both runs it before the capture is abandoned.
-    Capture { finally_depth: usize, try_depth: usize },
+    ///
+    /// `keep` is set (to the start call's location) for a capture whose text is
+    /// page output held back only to be rewritten, not captured for a variable:
+    /// `<cfprocessingdirective suppresswhitespace>`, opened by
+    /// `__cfsavecontent_start(true)`. A jump out of it writes what the body has
+    /// produced so far (collapsed), where a plain capture drops it.
+    Capture { finally_depth: usize, try_depth: usize, keep: Option<SourceLocation> },
 }
 
 pub struct CfmlCompiler {
@@ -2415,11 +2422,18 @@ impl CfmlCompiler {
         };
         for pair in pairs.iter().rev() {
             let is_capture = matches!(pair, TagPair::Capture { .. });
-            if let TagPair::Capture { finally_depth: opened_at, try_depth: tries_at } = pair {
+            if let TagPair::Capture { finally_depth: opened_at, try_depth: tries_at, keep } = pair {
                 if finally_cur > *opened_at {
                     flush(&mut run, instructions);
                     self.emit_finally_range(*opened_at, finally_cur, *tries_at, instructions);
                     finally_cur = *opened_at;
+                }
+                if let Some(loc) = keep {
+                    // Not abandoned: end it as its own end statement would, so
+                    // the text written before the jump reaches the page.
+                    flush(&mut run, instructions);
+                    self.emit_kept_capture_end(*loc, instructions);
+                    continue;
                 }
             }
             run = match run {
@@ -2468,6 +2482,31 @@ impl CfmlCompiler {
             instructions.push(BytecodeOp::TryEnd);
         }
         self.finally_stack = saved;
+    }
+
+    /// Emit `writeOutput(__cfprocessingdirective_collapse(__cfsavecontent_end()))`,
+    /// the statement that ends a `keep` capture (see [`TagPair::Capture`]), for a
+    /// `break`/`continue` that jumps past the one in the source.
+    fn emit_kept_capture_end(&mut self, loc: SourceLocation, instructions: &mut Vec<BytecodeOp>) {
+        let call = |name: &str, arguments: Vec<Expression>| {
+            Expression::FunctionCall(Box::new(FunctionCall {
+                name: Box::new(Expression::Identifier(Identifier { name: name.to_string(), location: loc })),
+                arguments,
+                location: loc,
+            }))
+        };
+        let end = Statement::Expression(ExpressionStatement {
+            expr: call(
+                "writeOutput",
+                vec![call("__cfprocessingdirective_collapse", vec![call("__cfsavecontent_end", vec![])])],
+            ),
+            location: loc,
+        });
+        // Compiling the end call pops the innermost capture; the jump leaves the
+        // statement stream's own bookkeeping as it was.
+        let saved = self.tag_pair_stack.clone();
+        self.compile_statement(&end, instructions);
+        self.tag_pair_stack = saved;
     }
 
     /// `Some(true)` for a call to `__cfsavecontent_start`, `Some(false)` for
@@ -3702,7 +3741,23 @@ impl CfmlCompiler {
                 // bodies run on a clean operand stack (they are not guaranteed
                 // net-zero relative to an extra value sitting beneath them); the
                 // `__`-prefix keeps the temp out of the variables-scope writeback.
-                if !self.finally_stack.is_empty() {
+                //
+                // A `return` out of a `<cfprocessingdirective suppresswhitespace>`
+                // body also has to end that capture, or the frame exit drops the
+                // text the body wrote (Lucee writes it). The same unwind a
+                // `break` uses does both, in the right order; it is taken only
+                // when such a capture is open, so every other `return` compiles
+                // as before.
+                let leaves_kept_capture = self
+                    .tag_pair_stack
+                    .iter()
+                    .any(|p| matches!(p, TagPair::Capture { keep: Some(_), .. }));
+                if leaves_kept_capture {
+                    instructions.push(BytecodeOp::DeclareLocal(Name::intern("__cf_finally_retval")));
+                    instructions.push(BytecodeOp::StoreLocal(Name::intern("__cf_finally_retval")));
+                    self.emit_unwind(0, 0, 0, instructions);
+                    instructions.push(BytecodeOp::LoadLocal(Name::intern("__cf_finally_retval")));
+                } else if !self.finally_stack.is_empty() {
                     // Declare the temp as a function local first. Undeclared, the
                     // store landed in the component's shared `variables` scope, so
                     // concurrent calls on one instance (a singleton service) could
@@ -6108,7 +6163,12 @@ impl CfmlCompiler {
         // so a `break`/`continue` out of the body can abandon it.
         if let Expression::FunctionCall(call) = expr {
             match Self::capture_call(call) {
-                Some(true) => self.tag_pair_stack.push(TagPair::Capture { finally_depth: self.finally_stack.len(), try_depth: self.open_tries.len() }),
+                Some(true) => self.tag_pair_stack.push(TagPair::Capture {
+                    finally_depth: self.finally_stack.len(),
+                    try_depth: self.open_tries.len(),
+                    // `__cfsavecontent_start(true)`: see `TagPair::Capture::keep`.
+                    keep: (!call.arguments.is_empty()).then_some(call.location),
+                }),
                 Some(false) => {
                     if matches!(self.tag_pair_stack.last(), Some(TagPair::Capture { .. })) {
                         self.tag_pair_stack.pop();
