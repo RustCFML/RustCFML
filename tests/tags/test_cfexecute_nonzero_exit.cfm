@@ -104,7 +104,11 @@ if ( missingShell() || !have( "git" ) ) {
         chk( p & "background child holding the pipe: NO exception", r.exc, false );
         chk( p & "  variable = what the command wrote", r.o, "hi" & chr(10) );
         chk( p & "  errorVariable = what the command wrote", r.er, "oops" & chr(10) );
-        assertTrue( p & "  returned at the command's exit, not when the child ended (" & elapsed & " ms)", elapsed < 4500 );
+        // RustCFML only. Lucee is racy here: the JVM hands over what is in the pipe when the
+        // command exits, but a reader already blocked on the pipe stays blocked until the
+        // background child writes or ends. Measured on 7.1.2.191: 12 ms on one machine, the
+        // child's full 6 s on another (macOS, Java 21), where this assertion failed.
+        if ( isRustCFML() ) assertTrue( p & "  returned at the command's exit, not when the child ended (" & elapsed & " ms)", elapsed < 4500 );
 
         // a failing call overwrites variables that already hold something
         r = run( "sh", shErr, true );

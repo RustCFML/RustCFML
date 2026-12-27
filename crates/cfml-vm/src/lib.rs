@@ -26253,6 +26253,9 @@ impl CfmlVirtualMachine {
 
                         let deadline = (timeout_ms > 0)
                             .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+                        // Poll for the exit, finely at first so a short command
+                        // (`echo`) is not held to a fixed 5 ms tick.
+                        let mut poll_us: u64 = 100;
                         let status = loop {
                             match child.try_wait() {
                                 Ok(Some(st)) => break Ok(st),
@@ -26277,40 +26280,64 @@ impl CfmlVirtualMachine {
                                     timeout_ms, display_cmd
                                 )));
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            std::thread::sleep(std::time::Duration::from_micros(poll_us));
+                            poll_us = (poll_us * 2).min(5_000);
                         };
                         let status = match status {
                             Ok(st) => st,
                             Err(e) => return Err(exec_error(format!("java.io.IOException: {}", e))),
                         };
-                        // The command has ended. Wait for each pipe's end-of-file, but
-                        // only while bytes are still arriving: when nothing has come
-                        // for 300 ms, a background child of the command holds the pipe
-                        // open and what we have is all there will be (Lucee returns at
-                        // the command's exit and does the same).
-                        let grab = |buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>, rx: std::sync::mpsc::Receiver<()>| {
-                            let mut seen = usize::MAX;
-                            let mut quiet = 0u32;
-                            loop {
-                                if rx.recv_timeout(std::time::Duration::from_millis(50)).is_ok() {
-                                    break;
+                        // The command has ended, and Lucee returns what it wrote by
+                        // then. Normally each pipe is at end-of-file and its reader
+                        // says so at once. When one is not, a background child of the
+                        // command still holds it: all the command itself wrote is
+                        // already in the pipe, so the reader needs only the moment it
+                        // takes to drain it. A pipe is left at its first 40 ms without
+                        // a new byte, and both are left 500 ms after the command
+                        // ended, so a background child that keeps writing (`yes &`)
+                        // can neither hold the request nor grow the buffer without
+                        // limit.
+                        let exited_at = std::time::Instant::now();
+                        // Per pipe: (buffer, end-of-file signal, bytes seen, quiet ticks, finished).
+                        let mut pipes = [
+                            (out_buf, out_rx, 0usize, 0u32, false),
+                            (err_buf, err_rx, 0usize, 0u32, false),
+                        ];
+                        loop {
+                            for (buf, rx, seen, quiet, finished) in pipes.iter_mut() {
+                                if *finished {
+                                    continue;
+                                }
+                                if !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                                    *finished = true;
+                                    continue;
                                 }
                                 let now = buf.lock().unwrap().len();
-                                if now == seen {
-                                    quiet += 1;
-                                    if quiet >= 6 {
-                                        break;
-                                    }
+                                if now == *seen {
+                                    *quiet += 1;
+                                    *finished = *quiet > 4;
                                 } else {
-                                    seen = now;
-                                    quiet = 0;
+                                    *seen = now;
+                                    *quiet = 0;
                                 }
                             }
-                            let bytes = buf.lock().unwrap().clone();
-                            bytes
-                        };
-                        let stdout = String::from_utf8_lossy(&grab(out_buf, out_rx)).to_string();
-                        let stderr = String::from_utf8_lossy(&grab(err_buf, err_rx)).to_string();
+                            if pipes.iter().all(|p| p.4)
+                                || exited_at.elapsed() >= std::time::Duration::from_millis(500)
+                            {
+                                break;
+                            }
+                            // Wait on a pipe that is still open: its end-of-file wakes us early.
+                            if let Some(open) = pipes.iter_mut().find(|p| !p.4) {
+                                if !matches!(
+                                    open.1.recv_timeout(std::time::Duration::from_millis(10)),
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                ) {
+                                    open.4 = true;
+                                }
+                            }
+                        }
+                        let stdout = String::from_utf8_lossy(&pipes[0].0.lock().unwrap()).to_string();
+                        let stderr = String::from_utf8_lossy(&pipes[1].0.lock().unwrap()).to_string();
 
                         // Lucee's rule: a NON-ZERO exit that also wrote to stderr
                         // is an error (stderr rides in the detail). Its variables
