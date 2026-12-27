@@ -344,6 +344,16 @@ impl Template {
         }
     }
 
+    /// Run `f` with `level` the innermost grouped tag, as a `<cfscript>` in the
+    /// body must see it: `Some((query, suffix))` for the body of a grouped level,
+    /// `None` for a block with no group to walk.
+    fn in_group<T>(&self, level: Option<(String, String)>, f: impl FnOnce() -> T) -> T {
+        self.group_ctx.borrow_mut().push(level);
+        let result = f();
+        self.group_ctx.borrow_mut().pop();
+        result
+    }
+
     /// One level of a control break over the body `from..to` of a grouped tag:
     /// what comes before the detail block runs once per group, the detail block
     /// walks the group's rows (or breaks again on its own `group=`), what comes
@@ -360,15 +370,19 @@ impl Template {
         inner_tag: &str,
         out: bool,
         depth: usize,
+        at: SourceLocation,
     ) -> Result<Vec<Statement>, Fallback> {
         let (chars, (from, to)) = (&self.chars, range);
         let column = self.expression(&format!("\"{}\"", tp::strip_hashes(group)), shell.start)?;
         let compare = if case_sensitive { "compare" } else { "compareNoCase" };
         let sfx = format!("{}_{depth}", shell.start);
         let brk = build::ControlBreak { rows, q, column, compare, sfx: &sfx };
-        let loc = shell.loc;
+        // The loop of this level is the statement of the tag that opens it: the
+        // outer tag at depth 0, the nested detail tag below.
+        let loc = at;
         let Some(open) = self.detail_block(from, to, inner_tag) else {
-            return Ok(brk.build(self.range_nodes(from, to, out)?, vec![], vec![], loc));
+            let body = self.in_group(Some((q.to_string(), sfx.clone())), || self.range_nodes(from, to, out))?;
+            return Ok(brk.build(body, vec![], vec![], loc));
         };
         let name_end = open + 1 + inner_tag.len();
         let (attrs, _, tag_end) = tp::parse_tag_attributes(chars, name_end, to);
@@ -386,10 +400,12 @@ impl Template {
         if let Some(kind) = &detail_encode_for {
             tp::push_encode_for(kind.clone());
         }
+        let inner_loc = tp::location_of(open, tag_end);
         let detail = if let Some(next) = attrs.get("group") {
-            self.group_level(shell, &sub, q, next, tp::group_case_sensitive(&attrs), inner, inner_tag, out, depth + 1)
+            self.group_level(shell, &sub, q, next, tp::group_case_sensitive(&attrs), inner, inner_tag, out, depth + 1, inner_loc)
         } else {
-            self.range_nodes(inner.0, inner.1, out).map(|body| brk.rows_of_group(body, loc))
+            // Inside the detail block there is no further group to walk.
+            self.in_group(None, || self.range_nodes(inner.0, inner.1, out)).map(|body| brk.rows_of_group(body, inner_loc))
         };
         if detail_encode_for.is_some() {
             tp::pop_encode_for();
@@ -399,7 +415,7 @@ impl Template {
         // of the other kind that runs once), so the body is walked once, whole, and
         // the detail is put where the block stands rather than the body cut around it.
         self.detail_slots.borrow_mut().insert(open, (detail, close_end));
-        let body = self.range_nodes(from, to, out);
+        let body = self.in_group(Some((q.to_string(), sfx.clone())), || self.range_nodes(from, to, out));
         if self.detail_slots.borrow_mut().remove(&open).is_some() {
             return fb(format!("the nested <{inner_tag}> of a grouped tag is not a block of its body"));
         }
@@ -431,7 +447,7 @@ impl Template {
         let rows = format!("__cfloopq_rows_{}", shell.start);
         let group = shell.get("group").expect("a grouped loop has its group").clone();
         let prelude = self.grouped_rows(shell, &n, &rows, &group, window)?;
-        let level = self.group_level(shell, &rows, &n.q, &group, tp::group_case_sensitive(&shell.attrs), (open_end, close), "cfloop", out, 0)?;
+        let level = self.group_level(shell, &rows, &n.q, &group, tp::group_case_sensitive(&shell.attrs), (open_end, close), "cfloop", out, 0, loc)?;
         Ok(build::grouped_query(prelude, &n.cur, &n.q, &n.depth, level, loc))
     }
 
@@ -446,7 +462,7 @@ impl Template {
         let rows = format!("__cfoq_rows_{}", shell.start);
         let group = shell.get("group").expect("a grouped output has its group").clone();
         let prelude = self.grouped_rows(shell, &n, &rows, &group, window)?;
-        let level = self.group_level(shell, &rows, &n.q, &group, tp::group_case_sensitive(&shell.attrs), (open_end, close), "cfoutput", true, 0)?;
+        let level = self.group_level(shell, &rows, &n.q, &group, tp::group_case_sensitive(&shell.attrs), (open_end, close), "cfoutput", true, 0, loc)?;
         Ok(build::grouped_query(prelude, &n.cur, &n.q, &n.depth, level, loc))
     }
 }

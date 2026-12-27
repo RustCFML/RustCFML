@@ -53,8 +53,8 @@ crates/cfml-vm/tests/fixtures/tag_loops/array_list_forms.cfm	554e43cadce9f2a8	7f
 crates/cfml-vm/tests/fixtures/tag_loops/array_no_binding.cfm	1696d58a0b640095	ERR:280046c699ebddea	-
 crates/cfml-vm/tests/fixtures/tag_loops/encode_query.cfm	3a04f780a79b6757	8668a7fe972aac89	b0baf4fdefc38ff3
 crates/cfml-vm/tests/fixtures/tag_loops/index_forms.cfm	522576c53dc7ae15	7c966713df72cffe	79ce02f426c86ae2
-crates/cfml-vm/tests/fixtures/tag_loops/output_forms.cfm	7845fb8032e5a13f	93b34722b84b43d5	da7e551f97990a6d
-crates/cfml-vm/tests/fixtures/tag_loops/query_loops.cfm	ba39073579786574	028ca2d9ada71ac1	c337400f16879369
+crates/cfml-vm/tests/fixtures/tag_loops/output_forms.cfm	7845fb8032e5a13f	4134ee04e2342919	a1c3456c97429f55
+crates/cfml-vm/tests/fixtures/tag_loops/query_loops.cfm	ba39073579786574	30dd392ef8dc276b	4c5dd11e11f73131
 examples/01_hello.cfm	34ab78ef64f5c77d	9aeac2b8dcfc5fb7	811d187b8e512a41
 examples/02_variables.cfm	35764d5afa5fe08f	f39ae90cd3b64547	1dd68b46d868d735
 examples/03_conditionals.cfm	4f4e30748ce2d6d6	0080931ae902513f	2450631bd1dd78f5
@@ -804,7 +804,7 @@ tests/qoq/test_queryexecute_maxrows_list.cfm	781b464fe8b4791a	b830d0102c6b6bbd	7
 tests/qoq/test_queryexecute_returntype_result.cfm	c5cfa7b865e1decb	9129f7a1a793e882	cb3fe2e8e1d7a686
 tests/repro/deserializejson/adjacent_numbers.cfm	53f9476e2d80efde	245939b869519bab	8a51ad72d86fa055
 tests/run_cap_eviction.cfm	14549288a759b4c4	47f84bc52a250974	81cb0a2687de4950
-tests/runner.cfm	8cb0e8fb8fc0736a	2b5a7b25dde5652f	8a8358869dbfae6d
+tests/runner.cfm	80e5a6926606e945	9223249958d3ca96	9ad9c15318b2dcfa
 tests/runtest.cfm	6dd7ec4d41eb3de6	51b127f4217c562f	c71706d5b5c175b1
 tests/s3/test_s3_app_config.cfm	5043bcafedd42be8	2c0894ad604a0235	ce6ff6f7ee25e17d
 tests/s3/test_s3_functions.cfm	e41a81d6d5a3fcf0	610930a1b55428ea	b8fa6e31dee00814
@@ -1192,7 +1192,7 @@ tests/tags/test_cfmail_runtime_body.cfm	e317572d8149dbf2	2c2b5ad67df55417	1480ad
 tests/tags/test_cfmailpart_script_form.cfm	8e046dcfb846142c	4568a508c6b61621	83791bee1000c711
 tests/tags/test_cfmodule_script_form.cfm	9aec6e405ba3503a	f796c8b2afce0d19	09b2bc01634fb287
 tests/tags/test_cfoutput_encodefor.cfm	debadcf85077f59b	f4e43050a4c2f820	322c4b8799fe826c
-tests/tags/test_cfoutput_grouped_encodefor.cfm	8b522d2d10e411be	3c0c9cc2ba0ba014	befd22455c89fa36
+tests/tags/test_cfoutput_grouped_encodefor.cfm	8b522d2d10e411be	9583e84a761eea34	d58d2afc0d85ecae
 tests/tags/test_cfparam_bracket_key_colon.cfm	b73c2cff6ed4fb23	02c48d30e19c8c2f	24c7d7ba166a30b9
 tests/tags/test_cfprocparam_null.cfm	be4e451c289b5a3e	835c785b79d60e63	c2799b060fa6c62d
 tests/tags/test_cfprocparam_out.cfm	ec48b19d24b0a19f	4cd0a3c725f4a5f1	bf2c9efe8789877b
@@ -1244,8 +1244,9 @@ tests/tags/test_gh485_storedproc_script_form.cfm	dffbcbabf8248019	7f2620067e9e13
 tests/tags/test_http_script_body_runtime.cfm	2fddf5db991f77f2	fb15dd7e830bc529	7f19de0c1ca7cf9f
 tests/tags/test_include_udf_no_caller_locals.cfm	4a30f8a97d8d86b5	f0287387cfd9bb3a	ece813a4970bcddc
 tests/tags/test_loop_file_lines.cfm	b8acb7940f7fd672	d932454822bf47ae	ea3d643a892dfa02
-tests/tags/test_loop_group.cfm	afb3edec3b333d8a	f3909ed81c632150	769934d0c45ad260
-tests/tags/test_loop_group_mixed.cfm	ee26cdbcd8de84b1	f0f82dbc2a951a64	5500cd4055de1c80
+tests/tags/test_loop_group.cfm	afb3edec3b333d8a	6c2cae6d2daa2b2a	3ab23169d2715a98
+tests/tags/test_loop_group_mixed.cfm	ee26cdbcd8de84b1	5eabea557f0be628	e6a40a52e8260fba
+tests/tags/test_loop_group_script.cfm	56fd5b84a2f88cbc	3e16c41f84121127	b906e44af148cd8f
 tests/tags/test_mapping_dotdot_normalization.cfm	b38d94f5b6f168ab	f0fa16d1bdc7fde5	f811c8b296890ed3
 tests/tags/test_mapping_include.cfm	5a0b4f3748f39367	bffb7b93852adbb7	ceb7ca2546bfa907
 tests/tags/test_mapping_prefix_boundary.cfm	34b15ab008484419	dd06baeced30a6db	7263b76f1e8b2f3b
@@ -1262,7 +1263,7 @@ tests/tags/test_pg_pool_stale_connection_retry.cfm	9da2f0db15425998	36e45f191c55
 tests/tags/test_pg_temporal_param_binds.cfm	266f2321981c2b77	0d9117c7c73ae463	5f05f0bb1198f7cb
 tests/tags/test_pg_vector_param_binds.cfm	9c389922ab372906	ada8c7cebba724de	d7b7e247039c565e
 tests/tags/test_processingdirective_jumps.cfm	8c53bf4a698bfcc4	851fc5f905cbd7ab	e20d0ba95f720409
-tests/tags/test_query_loop_scope.cfm	0e3036233f793322	77c570b479aea8ca	cb5013b3455d1b06
+tests/tags/test_query_loop_scope.cfm	0e3036233f793322	5a1f9983e7676dea	49e1f0b9433c5516
 tests/tags/test_queryexecute_param_structs.cfm	c0671953fae93c07	aff6f57d8146e541	baa70a9a8a0bd335
 tests/tags/test_script_child_tags.cfm	9b29e7a73016fe6f	58b3ea2589df13bd	597b046b2fcf6299
 tests/tags/test_script_loop.cfm	85dc4d8eb5e762e2	f0de0bc1bd1830b6	09a73eb3abff0e1c
@@ -1298,10 +1299,10 @@ tests/tags/test_tags_cfhttpparam_interpolation.cfm	d5f3d6392432695d	4bf26c38bee2
 tests/tags/test_tags_cfimport.cfm	345abeb1567e6f85	8d774a91ba69b59b	b4364367395dcd4f
 tests/tags/test_tags_cfinvoke_webservice.cfm	c88c4235fa15a978	3632e0902ba532cd	c2090d1b44b9cd35
 tests/tags/test_tags_cflock_scope.cfm	c54d95052b9692fe	b6c6cab47c2c996d	e31efc7542247b57
-tests/tags/test_tags_cfloop_query_window_group.cfm	584ff800bc17b8de	1ae33ac6960a5537	80a7af825bfc2cb5
+tests/tags/test_tags_cfloop_query_window_group.cfm	584ff800bc17b8de	3437466f96e67bfb	e865d91ea928611d
 tests/tags/test_tags_cfmail.cfm	736b4d1fed55df01	e0759e30b5bc3179	679daa5e335aaf5f
 tests/tags/test_tags_cfoutput_nested_interp.cfm	d06ee4b07e5e9207	8fea2f7d10450c04	9bf99efd4009f452
-tests/tags/test_tags_cfoutput_query.cfm	48036513acdee297	3d0f8caacd0e3390	00a36ecc4c68d9de
+tests/tags/test_tags_cfoutput_query.cfm	48036513acdee297	61657f0b8b098690	9ac91df7b8e8b888
 tests/tags/test_tags_cfquery_control_tags.cfm	0164f99cdaa6f838	c45ef544fb561277	1628eaf352add40f
 tests/tags/test_tags_cfqueryparam_attribute_collection.cfm	61ebd5cb32e3b9db	bccffd73cf8e19ea	d360549ba1a21eb6
 tests/tags/test_tags_cfscript_statements.cfm	5e1cc6ccfbfabf4d	31393242c5954c9c	c51c7601fd4c164a
