@@ -80,9 +80,10 @@ if (isRustCFML()) {
 	assert("tag if: starts at the tag", ast.body[1].start.offset, 0);
 	assert("tag if: ends after the closing tag", ast.body[1].end.offset, 25);
 
-	// offsets count UTF-16 units: an astral character is two
+	// RustCFML's offsets count code points, the unit of its own mid() and len(): an astral
+	// character is one. Lucee counts UTF-16 units, where it is two.
 	ast = astFromString("a = '" & chr(128512) & "'; b = 2;", "script");
-	assert("astral character: offset of the second statement", ast.body[2].start.offset, 10);
+	assert("astral character: offset of the second statement", ast.body[2].start.offset, isRustCFML() ? 9 : 10);
 
 	// astFromPath reads the file and picks the mode like the engine does
 	dir = getTempDirectory();
@@ -104,6 +105,107 @@ if (isRustCFML()) {
 	}
 	assertThrows("a missing file is an error", function() { astFromPath(dir & "no_such_file_" & createUUID() & ".cfm"); });
 }
+
+// Where a statement ends relative to its `;`, probed per kind on Lucee 7.1.2.191 (a node's `end` is
+// exclusive, so `left(src, end)` is its text). An expression statement ends BEFORE the `;` (so it has
+// the extent of the call / assignment it holds); a keyword statement keeps it; a block ends at `}`.
+// A follower statement (` z();`) keeps the end-of-file out of it. (RustCFML wraps an expression in an
+// ExpressionStatement that has the expression's extent; Lucee has the bare expression.)
+function astStmtText(src) {
+	var full = src & " z();";
+	var n = astFromString(full, "script").body[1];
+	return left(full, n.end.offset);
+}
+// expression statements: before the `;`
+assert("end: call statement", astStmtText("save( a );"), "save( a )");
+assert("end: assignment statement", astStmtText("x = 1;"), "x = 1");
+assert("end: member assignment statement", astStmtText("x.y = 2;"), "x.y = 2");
+assert("end: var with initialiser", astStmtText("var x = 1;"), "var x = 1");
+assert("end: call of a function expression assignment", astStmtText("x = function(){ return 1; };"), "x = function(){ return 1; }");
+// the statements that carry their `;`
+assert("end: var without initialiser", astStmtText("var x;"), "var x;");
+assert("end: return value", astStmtText("return x;"), "return x;");
+assert("end: bare return", astStmtText("return;"), "return;");
+assert("end: break", astStmtText("break;"), "break;");
+assert("end: continue", astStmtText("continue;"), "continue;");
+assert("end: throw", astStmtText("throw ""x"";"), "throw ""x"";");
+assert("end: include", astStmtText("include ""f"";"), "include ""f"";");
+assert("end: abort", astStmtText("abort;"), "abort;");
+assert("end: exit", astStmtText("exit;"), "exit;");
+assert("end: script-form tag", astStmtText("location url=""x"";"), "location url=""x"";");
+// blocks end at their `}`, never at a `;` that follows
+assert("end: if", astStmtText("if (a) { b(); };"), "if (a) { b(); }");
+assert("end: while", astStmtText("while (a) { b(); };"), "while (a) { b(); }");
+assert("end: for", astStmtText("for (i=1;i<2;i++) { b(); };"), "for (i=1;i<2;i++) { b(); }");
+assert("end: try", astStmtText("try { a(); } catch (any e) { b(); };"), "try { a(); } catch (any e) { b(); }");
+assert("end: switch", astStmtText("switch (a) { case 1: b(); break; };"), "switch (a) { case 1: b(); break; }");
+assert("end: function declaration", astStmtText("function f() { return 1; };"), "function f() { return 1; }");
+if (isRustCFML()) {
+	// the statement node itself is the call's extent: the property a mutation tester relies on
+	n = astFromString("save( a ); b();", "script").body[1];
+	assert("ExpressionStatement extent == its expression's", n.type & ":" & n.end.offset & ":" & n.start.offset, "ExpressionStatement:9:0");
+	assert("ExpressionStatement extent == its expression's (expression)", n.expression.end.offset & ":" & n.expression.start.offset, "9:0");
+}
+
+// Operator and literal shapes, verified against Lucee 7.1.2.191: && / || / and / or / xor /
+// eqv / imp are BinaryExpression (no LogicalExpression), `?:` is a BinaryExpression ELVIS,
+// operators are spelled MULTIPLY / DIVIDE / MODULUS / EXPONENT / STRICT_EQ / CONTAINS ...
+function astExprOf(src) {
+	var e = astFromString(src & ";", "script").body[1];
+	// RustCFML wraps an expression statement in ExpressionStatement; Lucee does not.
+	if (e.type == "ExpressionStatement") e = e.expression;
+	return structKeyExists(e, "right") && e.type == "AssignmentExpression" ? e.right : e;
+}
+function astOpOf(src) {
+	var e = astExprOf("x = " & src);
+	return e.type & ":" & e.operator;
+}
+assert("a && b", astOpOf("a && b"), "BinaryExpression:AND");
+assert("a and b", astOpOf("a and b"), "BinaryExpression:AND");
+assert("a || b", astOpOf("a || b"), "BinaryExpression:OR");
+assert("a or b", astOpOf("a or b"), "BinaryExpression:OR");
+assert("a xor b", astOpOf("a xor b"), "BinaryExpression:XOR");
+assert("a eqv b", astOpOf("a eqv b"), "BinaryExpression:EQV");
+assert("a imp b", astOpOf("a imp b"), "BinaryExpression:IMP");
+assert("a == b", astOpOf("a == b"), "BinaryExpression:EQ");
+assert("a eq b", astOpOf("a eq b"), "BinaryExpression:EQ");
+assert("a mod b", astOpOf("a mod b"), "BinaryExpression:MODULUS");
+assert("a % b", astOpOf("a % b"), "BinaryExpression:MODULUS");
+assert("a & b", astOpOf("a & b"), "BinaryExpression:CONCAT");
+assert("a ^ b", astOpOf("a ^ b"), "BinaryExpression:EXPONENT");
+assert("a * b", astOpOf("a * b"), "BinaryExpression:MULTIPLY");
+assert("a / b", astOpOf("a / b"), "BinaryExpression:DIVIDE");
+assert("a \ b", astOpOf("a \ b"), "BinaryExpression:INTDIV");
+assert("a === b", astOpOf("a === b"), "BinaryExpression:STRICT_EQ");
+assert("a !== b", astOpOf("a !== b"), "BinaryExpression:STRICT_NEQ");
+assert("a contains b", astOpOf("a contains b"), "BinaryExpression:CONTAINS");
+assert("a does not contain b", astOpOf("a does not contain b"), "BinaryExpression:NOT_CONTAINS");
+assert("a ?: b", astOpOf("a ?: b"), "BinaryExpression:ELVIS");
+assert("a ? b : c", astExprOf("x = a ? b : c").type, "ConditionalExpression");
+assert("!a", astExprOf("x = !a").operator, "NOT");
+assert("not a", astExprOf("x = not a").operator, "NOT");
+assert("-a", astExprOf("x = -a").operator, "NEGATE");
+// precedence: (a && b) || c
+precE = astExprOf("x = a && b || c");
+assert("precedence: top is OR", precE.operator, "OR");
+assert("precedence: left is AND", precE.left.operator, "AND");
+
+// Literals: NumberLiteral and StringLiteral carry `raw`; BooleanLiteral and NullLiteral do not.
+function astLitOf(src) { return astExprOf("x = " & src); }
+n = astLitOf("1");     assert("1: type", n.type, "NumberLiteral"); assert("1: raw", n.raw, "1"); assert("1: value", n.value, 1);
+n = astLitOf("1.5");   assert("1.5: raw", n.raw, "1.5"); assert("1.5: value", n.value, 1.5);
+n = astLitOf("1.50");  assert("1.50: raw keeps the digits", n.raw, "1.50");
+n = astLitOf("007");   assert("007: raw keeps the digits", n.raw, "007");
+n = astLitOf("1e3");   assert("1e3: raw", n.raw, "1e3"); assert("1e3: value", n.value, 1000);
+n = astLitOf("1E3");   assert("1E3: raw is lower-cased", n.raw, "1e3");
+n = astLitOf("1e+3");  assert("1e+3: raw", n.raw, "1e+3");
+n = astLitOf(".5");    assert(".5: raw gains a leading zero", n.raw, "0.5"); assert(".5: value", n.value, 0.5);
+s1 = astLitOf('"s"');  assert("string: type", s1.type, "StringLiteral"); assert("string: value", s1.value, "s");
+assert("string: raw", s1.raw, '"s"'); assert("string: quoteChar", s1.quoteChar, '"');
+s1 = astLitOf("'s'");  assert("single-quoted: raw is double-quoted", s1.raw, '"s"'); assert("single-quoted: quoteChar", s1.quoteChar, "'");
+s1 = astLitOf("'a""b'"); assert("embedded quote is doubled in raw", s1.raw, '"a""b"');
+b = astLitOf("true");  assert("true: type", b.type, "BooleanLiteral"); assert("true: value", b.value, true); assert("true: no raw", structKeyExists(b, "raw"), false);
+b = astLitOf("null");  assert("null: type", b.type, "NullLiteral");
 
 suiteEnd();
 </cfscript>

@@ -28,6 +28,12 @@ pub struct Parser {
     /// `parse_statement` without ever re-entering `parse_expression`, so the
     /// expression guard alone does not bound them.
     stmt_depth: usize,
+    /// Where the statement being parsed starts (its first token).
+    stmt_start: SourceLocation,
+    /// Set by the statement being parsed when it is an expression statement
+    /// (a call, an assignment, `x++`, `var x = 1;`), whose extent ends BEFORE its
+    /// trailing `;` as Lucee's does. See [`Parser::statement_span`].
+    stmt_ends_before_semicolon: bool,
     /// How many function/closure bodies enclose the current position. A class
     /// may not be declared inside one (BoxLang's rule for template classes).
     fn_body_depth: usize,
@@ -168,6 +174,8 @@ impl Parser {
             expr_depth: 0,
             stmt_lhs: false,
             stmt_depth: 0,
+            stmt_start: SourceLocation::default(),
+            stmt_ends_before_semicolon: false,
             fn_body_depth: 0,
             group_ctx: Vec::new(),
         }
@@ -239,9 +247,11 @@ impl Parser {
             statements.push(self.parse_statement()?);
         }
 
+        // The whole source: from its first character to its end (the EOF token).
+        let end = self.tokens.last().map(|t| t.location.end).unwrap_or_default();
         Ok(Program {
             statements,
-            location: self.current_location(),
+            location: SourceLocation::new(Position::start(), end),
         })
     }
 
@@ -340,6 +350,43 @@ impl Parser {
         } else {
             SourceLocation::default()
         }
+    }
+
+    /// The extent from `start`'s first character to the end of the last token
+    /// consumed: what a node that began at `start` and has just been fully parsed
+    /// covers. Capture `start` with [`Self::current_location`] BEFORE consuming
+    /// the node's first token.
+    fn span_from(&self, start: SourceLocation) -> SourceLocation {
+        if self.current == 0 {
+            return start;
+        }
+        let end = self.tokens[self.current - 1].location.end;
+        // Never end before the start (a rewound or synthetic position).
+        let end = if end.offset < start.start.offset { start.end } else { end };
+        SourceLocation { start: start.start, end }
+    }
+
+    /// [`Self::span_from`] for a whole statement. Whether the extent includes the
+    /// trailing `;` is a per-kind rule, matching Lucee 7.1's AST (probed with
+    /// `astFromString`, see known-issues section 124):
+    ///
+    /// * an EXPRESSION statement (`save( a );`, `x = 1;`, `x += 2;`, `x++;`, `var x = 1;`)
+    ///   ends BEFORE the `;`, so it has the extent of the expression it holds;
+    ///   `before_semicolon` is true for these (the parse sets
+    ///   `stmt_ends_before_semicolon`);
+    /// * every other statement that takes a `;` (`return`, `break`, `continue`,
+    ///   `throw`, `include`, `import`, `param`, `abort`, `exit`, a script tag such as
+    ///   `location url="x";`, `var x;`, `property …;`, `do … while (x);`) INCLUDES it;
+    /// * a block statement ends at its `}` (a `;` after it is a statement of its own).
+    fn statement_span(&self, start: SourceLocation, before_semicolon: bool) -> SourceLocation {
+        let mut loc = self.span_from(start);
+        if before_semicolon
+            && self.current >= 2
+            && matches!(self.tokens[self.current - 1].token, Token::Semicolon)
+        {
+            loc.end = self.tokens[self.current - 2].location.end;
+        }
+        loc
     }
 
     // Both return a REFERENCE. They used to clone the token — its String
@@ -453,7 +500,13 @@ impl Parser {
             label = self.extract_identifier().ok();
             self.advance(); // the colon
         }
+        let start = self.current_location();
+        let depth = self.stmt_depth;
+        let outer_start = std::mem::replace(&mut self.stmt_start, start);
+        let outer_flag = std::mem::replace(&mut self.stmt_ends_before_semicolon, false);
         let mut result = self.parse_statement_body();
+        let before_semicolon = std::mem::replace(&mut self.stmt_ends_before_semicolon, outer_flag);
+        self.stmt_start = outer_start;
         self.stmt_depth -= 1;
         if let (Some(label), Ok(node)) = (label, &mut result) {
             match node {
@@ -464,11 +517,41 @@ impl Parser {
                 _ => result = Err(self.parse_error(&format!("Only a loop can carry the label `{label}`"))),
             }
         }
+        // The statement's extent: from its first token through its last (and its
+        // `;`). The parse stamped the nodes it made from the statement's own
+        // location (`pending_location`) with an end it could not know yet; the
+        // lowering of a script-form tag makes several, and all of them span the
+        // whole statement. Scaffolding keeps its `generated` mark.
+        if let Ok(CfmlNode::Statement(st)) = &mut result {
+            let span = self.statement_span(start, before_semicolon);
+            let pending = Self::pending_end(depth);
+            st.visit_locations_mut(&mut |l| {
+                if l.end == pending {
+                    l.end = span.end;
+                }
+            });
+            if !st.location().is_uncounted() {
+                st.set_location(span);
+            }
+        }
         result
     }
 
+    /// The end a statement's location carries while the statement is parsed. No
+    /// real position has it, and `depth` tells nested statements apart.
+    fn pending_end(depth: usize) -> Position {
+        Position { line: u32::MAX, column: u32::MAX, offset: u32::MAX - depth as u32 }
+    }
+
+    /// The location a statement stamps on the nodes it makes from its own text: its
+    /// first token, with an end [`Self::parse_statement`] fills in once the
+    /// statement has been read.
+    fn pending_location(&self) -> SourceLocation {
+        SourceLocation { start: self.stmt_start.start, end: Self::pending_end(self.stmt_depth) }
+    }
+
     fn parse_statement_body(&mut self) -> Result<CfmlNode, ParseError> {
-        let stmt_loc = self.current_location();
+        let stmt_loc = self.pending_location();
 
         // Check for access modifiers before function — but only if followed by
         // function, static, or a return type + function.  Otherwise "private" etc.
@@ -505,7 +588,9 @@ impl Parser {
         }
 
         if self.match_stmt_keyword(&Token::Var) {
-            return Ok(CfmlNode::Statement(self.parse_var()?));
+            let var = self.parse_var()?;
+            self.stmt_ends_before_semicolon = Self::var_ends_before_semicolon(&var);
+            return Ok(CfmlNode::Statement(var));
         }
 
         if self.match_stmt_keyword(&Token::If) {
@@ -1146,6 +1231,7 @@ impl Parser {
                     value: cfhttp_call,
                     operator: AssignOp::Equal,
                     location: stmt_loc,
+                    target_location: SourceLocation::SYNTHETIC,
                 }))));
             }
             self.current = http_start;
@@ -1782,6 +1868,7 @@ impl Parser {
                     value: end_call,
                     operator: AssignOp::Equal,
                     location: stmt_loc.clone(),
+                    target_location: SourceLocation::SYNTHETIC,
                 }))
             } else {
                 Statement::Var(Var {
@@ -2206,6 +2293,7 @@ impl Parser {
                     value: marker,
                     operator: AssignOp::Equal,
                     location: stmt_loc,
+                    target_location: SourceLocation::SYNTHETIC,
                 }))));
             }
             // cfzipparam(source=…, prefix=…, …) → appends to the runtime array
@@ -2432,6 +2520,7 @@ impl Parser {
             self.advance(); // consume the operator
             let value = self.parse_expression()?;
             self.match_token(&Token::Semicolon);
+            self.stmt_ends_before_semicolon = true;
 
             let target = self.expression_to_assign_target(&expr)?;
             return Ok(CfmlNode::Statement(Statement::Assignment(Box::new(Assignment {
@@ -2439,6 +2528,7 @@ impl Parser {
                 value,
                 operator: assign_op,
                 location: stmt_loc,
+                target_location: expr.location(),
             }))));
         }
 
@@ -2448,13 +2538,15 @@ impl Parser {
                 Token::PlusPlus => PostfixOpType::Increment,
                 _ => PostfixOpType::Decrement,
             };
+            let postfix_loc = self.span_from(stmt_loc);
             self.match_token(&Token::Semicolon);
+            self.stmt_ends_before_semicolon = true;
             return Ok(CfmlNode::Statement(Statement::Expression(
                 ExpressionStatement {
                     expr: Expression::PostfixOp(Box::new(PostfixOp {
                         operand: Box::new(expr),
                         operator: op,
-                        location: stmt_loc,
+                        location: postfix_loc,
                     })),
                     location: stmt_loc,
                 },
@@ -2462,6 +2554,7 @@ impl Parser {
         }
 
         self.match_token(&Token::Semicolon);
+        self.stmt_ends_before_semicolon = true;
 
         Ok(CfmlNode::Statement(Statement::Expression(
             ExpressionStatement {
@@ -2469,6 +2562,12 @@ impl Parser {
                 location: stmt_loc,
             },
         )))
+    }
+
+    /// `var x = 1;` is an expression statement (it ends before its `;`); `var x;`
+    /// has no expression, and Lucee's extent keeps the `;`.
+    fn var_ends_before_semicolon(st: &Statement) -> bool {
+        matches!(st, Statement::Var(v) if v.value.is_some())
     }
 
     fn check_assignment_op(&self) -> Option<AssignOp> {
@@ -2503,8 +2602,8 @@ impl Parser {
     /// the normal assignment path handles scope prefixes and dotted paths. Returns
     /// None if the name doesn't parse to a simple lvalue (Identifier / member /
     /// index access), in which case the caller falls back to setVariable.
-    fn returnvar_lvalue(&self, name: &str) -> Option<Expression> {
-        let mut sub = Parser::new(format!("{};", name));
+    fn returnvar_lvalue(&self, name: &str, at: SourceLocation) -> Option<Expression> {
+        let mut sub = Parser::new(format!("{}{};", Self::mark_at(&at, Self::inside_quotes(&at, name)), name));
         let program = sub.parse().ok()?;
         let expr = program.statements.into_iter().find_map(|node| match node {
             CfmlNode::Statement(Statement::Expression(es)) => Some(es.expr),
@@ -2517,6 +2616,29 @@ impl Parser {
             | Expression::ArrayAccess(_) => Some(expr),
             _ => None,
         }
+    }
+
+    /// A source mark that makes the positions of the text it precedes the ones it
+    /// has in the file: counting resumes `shift` characters into `at` (frozen
+    /// where the lexer was frozen, as in generated code).
+    fn mark_at(at: &SourceLocation, shift: usize) -> String {
+        let mode = if at.start.offset == at.end.offset { 'F' } else { 'R' };
+        format!(
+            "{}{}{}:{}:{}{}",
+            cfml_source::marks::MARK_START,
+            mode,
+            at.start.line.max(1),
+            at.start.column.max(1) as usize + shift,
+            at.start.offset as usize + shift,
+            cfml_source::marks::MARK_END
+        )
+    }
+
+    /// 1 when `at` is a quoted string holding `text` (the text starts after the
+    /// quote), 0 when it is the text itself (an identifier).
+    fn inside_quotes(at: &SourceLocation, text: &str) -> usize {
+        let width = (at.end.offset - at.start.offset.min(at.end.offset)) as usize;
+        usize::from(width > text.chars().count())
     }
 
     /// The assignment target `expr` names, when it names one.
@@ -2659,6 +2781,7 @@ impl Parser {
                 value,
                 operator,
                 location: loc,
+                target_location: SourceLocation::SYNTHETIC,
             })));
         }
         self.match_token(&Token::Semicolon);
@@ -2710,19 +2833,24 @@ impl Parser {
                 let cond = self.parse_expression()?;
                 self.consume(&Token::RParen)?;
                 let body = parse_branch_body(self)?;
-                else_if.push(ElseIf { condition: cond, body, location: arm_loc });
+                let location = self.span_from(arm_loc);
+                else_if.push(ElseIf { condition: cond, body, location, if_location: arm_loc });
             } else if self.match_token(&Token::Else) {
+                // The condition belongs to the `if` keyword, whatever sits between it and
+                // the `else` (a comment, a line break): that is the line it is reported at.
+                let if_loc = self.current_location();
                 if self.match_token(&Token::If) || self.match_token(&Token::ElseIf) {
                     // `else if (…)` / `else elseif (…)`
                     self.consume(&Token::LParen)?;
                     let cond = self.parse_expression()?;
                     self.consume(&Token::RParen)?;
                     let body = parse_branch_body(self)?;
-                    else_if.push(ElseIf { condition: cond, body, location: arm_loc });
+                    let location = self.span_from(arm_loc);
+                    else_if.push(ElseIf { condition: cond, body, location, if_location: if_loc });
                 } else {
                     // terminal `else`
-                    else_location = Some(arm_loc);
                     else_branch = Some(parse_branch_body(self)?);
+                    else_location = Some(self.span_from(arm_loc));
                     break;
                 }
             } else {
@@ -2779,8 +2907,9 @@ impl Parser {
     }
 
     fn parse_for_statement(&mut self) -> Result<CfmlNode, ParseError> {
-        let loc = self.current_location();
+        let loc = self.pending_location();
         self.consume(&Token::LParen)?;
+        let init_start = self.current_location();
 
         // Check for for-in: for (var x in collection) or for (x in collection)
         let has_var = self.match_token(&Token::Var);
@@ -2881,7 +3010,9 @@ impl Parser {
 
         // Standard C-style for loop: for (init; condition; increment)
         let init = if has_var {
-            Some(Box::new(Statement::Var(self.parse_var_no_semicolon()?)))
+            let mut var = self.parse_var_no_semicolon()?;
+            var.location = self.span_from(init_start);
+            Some(Box::new(Statement::Var(var)))
         } else if !self.check(&Token::Semicolon) {
             let expr = self.parse_expression()?;
             // Check if it's an assignment
@@ -2891,18 +3022,18 @@ impl Parser {
                     Some(Box::new(Statement::Var(Var {
                         name: ident.name.clone(),
                         value: Some(value),
-                        location: self.current_location(),
+                        location: self.span_from(init_start),
                     })))
                 } else {
                     Some(Box::new(Statement::Expression(ExpressionStatement {
                         expr,
-                        location: self.current_location(),
+                        location: self.span_from(init_start),
                     })))
                 }
             } else {
                 Some(Box::new(Statement::Expression(ExpressionStatement {
                     expr,
-                    location: self.current_location(),
+                    location: self.span_from(init_start),
                 })))
             }
         } else {
@@ -2920,6 +3051,7 @@ impl Parser {
         self.consume(&Token::Semicolon)?;
 
         let increment = if !self.check(&Token::RParen) {
+            let inc_start = self.current_location();
             let expr = self.parse_expression()?;
             // Support compound assignment in the increment clause (`i += 2`).
             // Statement-level compound assignment is handled in the statement
@@ -2939,13 +3071,13 @@ impl Parser {
                         left: Box::new(expr.clone()),
                         operator: bin_op,
                         right: Box::new(value),
-                        location: self.current_location(),
+                        location: self.span_from(inc_start),
                     }));
                     Expression::BinaryOp(Box::new(BinaryOp {
                         left: Box::new(expr),
                         operator: BinaryOpType::Assign,
                         right: Box::new(combined),
-                        location: self.current_location(),
+                        location: self.span_from(inc_start),
                     }))
                 } else {
                     expr
@@ -3176,6 +3308,7 @@ impl Parser {
                 value,
                 operator: AssignOp::Equal,
                 location: loc,
+                target_location: SourceLocation::SYNTHETIC,
             }))
         };
         // `var name = value;` for the SYNTHESISED temporaries below. A plain
@@ -3248,7 +3381,8 @@ impl Parser {
         if let Some(cond) = get("condition") {
             let condition = match &cond {
                 Expression::Literal(Literal { value: LiteralValue::String(s), .. }) => {
-                    Self::reparse_expr_string(s).unwrap_or(cond)
+                    let at = cond.location();
+                    Self::reparse_expr_string(s, &at).unwrap_or(cond)
                 }
                 _ => cond,
             };
@@ -3598,8 +3732,8 @@ impl Parser {
     /// Reparse a string's contents as a standalone expression (used for the
     /// `loop condition="…"` attribute, whose value is CFML code written as a
     /// string). Returns None if the string isn't a valid expression.
-    fn reparse_expr_string(src: &str) -> Option<Expression> {
-        let mut sub = Parser::new(src.to_string());
+    fn reparse_expr_string(src: &str, at: &SourceLocation) -> Option<Expression> {
+        let mut sub = Parser::new(format!("{}{}", Self::mark_at(at, Self::inside_quotes(at, src)), src));
         sub.parse_expression().ok()
     }
 
@@ -3749,9 +3883,9 @@ impl Parser {
                     }
                 }
 
-                cases.push(SwitchCase { values, body, location: arm_loc });
+                let location = self.span_from(arm_loc);
+                cases.push(SwitchCase { values, body, location });
             } else if self.match_token(&Token::Default) {
-                default_location = Some(arm_loc);
                 self.consume(&Token::Colon)?;
 
                 let mut body = Vec::new();
@@ -3771,6 +3905,7 @@ impl Parser {
                     }
                 }
 
+                default_location = Some(self.span_from(arm_loc));
                 default_case = Some(body);
             } else {
                 self.advance(); // skip unknown token
@@ -3837,14 +3972,14 @@ impl Parser {
                 var_type,
                 var_name,
                 body: catch_body,
-                location: catch_loc,
+                location: self.span_from(catch_loc),
             });
         }
 
         let finally_loc = self.current_location();
         if self.match_token(&Token::Finally) {
-            finally_location = Some(finally_loc);
             finally_body = Some(self.parse_block()?);
+            finally_location = Some(self.span_from(finally_loc));
         }
 
         Ok(Try {
@@ -3918,6 +4053,7 @@ impl Parser {
                 value: default_val,
                 operator: AssignOp::Equal,
                 location: loc,
+                target_location: SourceLocation::SYNTHETIC,
             }))
         } else {
             Statement::Assignment(Box::new(Assignment {
@@ -3925,6 +4061,7 @@ impl Parser {
                 value: default_val,
                 operator: AssignOp::Equal,
                 location: loc,
+                target_location: SourceLocation::SYNTHETIC,
             }))
         };
 
@@ -4485,6 +4622,7 @@ impl Parser {
             }
             Some(rv) => rv,
         };
+        let rv_loc = rv.location();
         let static_name = match &rv {
             Expression::Literal(Literal { value: LiteralValue::String(s), .. }) => Some(s.clone()),
             Expression::Identifier(id) => Some(id.name.clone()),
@@ -4492,7 +4630,7 @@ impl Parser {
         };
         if let Some(name) = static_name {
             if !name.is_empty() {
-                if let Some(lvalue) = self.returnvar_lvalue(&name) {
+                if let Some(lvalue) = self.returnvar_lvalue(&name, rv_loc) {
                     return CfmlNode::Statement(Statement::Expression(ExpressionStatement {
                         expr: Expression::BinaryOp(Box::new(BinaryOp {
                             left: Box::new(lvalue),
@@ -4604,6 +4742,7 @@ impl Parser {
                         value: end_call,
                         operator: AssignOp::Equal,
                         location: loc,
+                        target_location: SourceLocation::SYNTHETIC,
                     })),
                     None => Statement::Var(Var {
                         name: "__savecontent_result".to_string(),
@@ -4711,6 +4850,7 @@ impl Parser {
                         value: Expression::Array(Array { elements: vec![], location: loc }),
                         operator: AssignOp::Equal,
                         location: loc,
+                        target_location: SourceLocation::SYNTHETIC,
                     })),
                     // __cfsavecontent_start();
                     Statement::Expression(ExpressionStatement {
@@ -4774,6 +4914,7 @@ impl Parser {
                         value: Expression::Array(Array { elements: vec![], location: loc }),
                         operator: AssignOp::Equal,
                         location: loc,
+                        target_location: SourceLocation::SYNTHETIC,
                     })),
                 ];
                 stmts.extend(body);
@@ -4787,6 +4928,7 @@ impl Parser {
                         value: zip_call,
                         operator: AssignOp::Equal,
                         location: loc,
+                        target_location: SourceLocation::SYNTHETIC,
                     })),
                     _ => Statement::Expression(ExpressionStatement { expr: zip_call, location: loc }),
                 });
@@ -4848,6 +4990,7 @@ impl Parser {
                     value: Expression::Array(Array { elements: vec![], location: loc }),
                     operator: AssignOp::Equal,
                     location: loc,
+                    target_location: SourceLocation::SYNTHETIC,
                 }))];
                 // OUT/INOUT procparams with a literal `variable`: their values are
                 // assigned after the call, so the names must be known here.
@@ -4891,6 +5034,7 @@ impl Parser {
                     value,
                     operator: AssignOp::Equal,
                     location: loc,
+                    target_location: SourceLocation::SYNTHETIC,
                 }));
                 // returnCode=true: the procedure's return value, as
                 // result.statusCode. result="x": { executionTime, statusCode }.
@@ -5184,6 +5328,7 @@ impl Parser {
                         value: Expression::Array(Array { elements: vec![], location: loc }),
                         operator: AssignOp::Equal,
                         location: loc,
+                        target_location: SourceLocation::SYNTHETIC,
                     })),
                 ];
                 stmts.extend(body);
@@ -5193,6 +5338,7 @@ impl Parser {
                     value: call("cfhttp", vec![opts_struct]),
                     operator: AssignOp::Equal,
                     location: loc,
+                    target_location: SourceLocation::SYNTHETIC,
                 })));
                 CfmlNode::Statement(Statement::Output(Output { body: stmts, location: loc }))
             }
@@ -5620,16 +5766,17 @@ impl Parser {
     fn throw_named_to_positional(
         &self,
         named: Vec<(String, Expression)>,
-        loc: SourceLocation,
+        _loc: SourceLocation,
     ) -> Vec<Expression> {
         let get_arg = |name: &str| -> Expression {
             named
                 .iter()
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone())
+                // An attribute the source did not write has no text to point at.
                 .unwrap_or(Expression::Literal(Literal {
                     value: LiteralValue::String(String::new()),
-                    location: loc,
+                    location: SourceLocation::SYNTHETIC,
                 }))
         };
         vec![
@@ -6112,6 +6259,7 @@ impl Parser {
             // `abstract` / `final` before the access modifier.
             let mut fn_modifier: Option<&'static str> = None;
             self.take_function_modifiers(&mut fn_modifier);
+            let member_loc = self.current_location();
             // Check for access modifiers — only consume if followed by function/property/static
             let access = if matches!(
                 self.peek(0),
@@ -6168,7 +6316,9 @@ impl Parser {
             let captured_rt = self.capture_dotted_return_type_before_function();
 
             if self.match_token(&Token::Property) {
-                spec.properties.push(self.parse_property()?);
+                let mut prop = self.parse_property()?;
+                prop.location = self.span_from(member_loc);
+                spec.properties.push(prop);
             } else if self.match_token(&Token::Function) {
                 let mut func_spec = self.parse_function()?;
                 func_spec.declared(access, is_static, captured_rt);
@@ -6178,11 +6328,15 @@ impl Parser {
                     func_spec.metadata.retain(|(k, _)| !k.eq_ignore_ascii_case("modifier"));
                     func_spec.metadata.push(("modifier".to_string(), m.to_string()));
                 }
+                func_spec.location = self.span_from(member_loc);
                 let mut func = func_spec.build();
                 self.apply_doc_to_function(member_start, &mut func);
                 spec.functions.push(func);
             } else if self.match_token(&Token::Var) {
-                spec.body.push(self.parse_var()?);
+                let mut var = self.parse_var()?;
+                let before = Self::var_ends_before_semicolon(&var);
+                var.set_location(self.statement_span(member_loc, before));
+                spec.body.push(var);
             } else {
                 let node = self.parse_statement()?;
                 if let CfmlNode::Statement(s) = node {
@@ -6312,6 +6466,7 @@ impl Parser {
             if self.match_token(&Token::Semicolon) {
                 continue;
             }
+            let member_loc = self.current_location();
 
             // Parse access modifier — only if followed by function declaration
             let access = if matches!(
@@ -6330,6 +6485,7 @@ impl Parser {
             if self.match_token(&Token::Function) {
                 let mut func_spec = self.parse_function()?;
                 func_spec.declared(access, false, captured_rt);
+                func_spec.location = self.span_from(member_loc);
                 spec.functions.push(func_spec.build());
             } else if let (Token::Identifier(f), Token::LParen, Token::String(marker)) = (self.peek(0).clone(), self.peek(1).clone(), self.peek(2).clone()) {
                 if f == "__tag_island" {
@@ -6536,6 +6692,7 @@ impl Parser {
         }
 
         loop {
+            let param_start = self.current_location();
             // `required` is the modifier only when something follows it in this
             // parameter; a bare `required` is the parameter NAME (Lucee reads
             // `function f( required )` that way, and `f( required=1 )` then
@@ -6634,7 +6791,7 @@ impl Parser {
                 }
             }
 
-            params.push(ParamSpec { name, param_type, required, default, annotations });
+            params.push(ParamSpec { name, param_type, required, default, annotations, location: self.span_from(param_start) });
 
             if !self.match_token(&Token::Comma) {
                 // Lucee/ACF/BoxLang treat a newline between parameters as a soft
@@ -7224,6 +7381,7 @@ impl Parser {
     }
 
     fn parse_assignment_expr(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         // Only this level belongs to the statement; nested expressions do not.
         let stmt_lhs = std::mem::take(&mut self.stmt_lhs);
         let expr = self.parse_ternary()?;
@@ -7231,7 +7389,7 @@ impl Parser {
         if !stmt_lhs {
             if let Some(op) = self.compound_assign_binop() {
                 if Self::is_compound_target(&expr) {
-                    return self.parse_compound_value(expr, op);
+                    return self.parse_compound_value(expr, op, start);
                 }
             }
         }
@@ -7239,16 +7397,17 @@ impl Parser {
         if self.check(&Token::Equal) {
             if let Expression::Identifier(ref ident) = expr {
                 let name = ident.name.clone();
+                let ident_loc = ident.location;
                 self.advance(); // consume =
                 let value = self.parse_assignment_rhs()?;
                 return Ok(Expression::BinaryOp(Box::new(BinaryOp {
                     left: Box::new(Expression::Identifier(Identifier {
                         name,
-                        location: self.current_location(),
+                        location: ident_loc,
                     })),
                     operator: BinaryOpType::Assign,
                     right: Box::new(value),
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 })));
             } else if let Expression::MemberAccess(_) | Expression::ArrayAccess(_) = &expr {
                 self.advance(); // consume =
@@ -7257,7 +7416,7 @@ impl Parser {
                     left: Box::new(expr),
                     operator: BinaryOpType::Assign,
                     right: Box::new(value),
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 })));
             } else if matches!(
                 &expr,
@@ -7273,7 +7432,7 @@ impl Parser {
                     left: Box::new(expr),
                     operator: BinaryOpType::Assign,
                     right: Box::new(value),
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 })));
             }
         }
@@ -7290,6 +7449,7 @@ impl Parser {
     /// single-evaluation semantics of struct/array targets in codegen
     /// (Statement::Assignment / emit_load_current_target).
     fn parse_assignment_rhs(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let expr = self.parse_ternary()?;
 
         if self.check(&Token::Equal) {
@@ -7300,12 +7460,12 @@ impl Parser {
                     left: Box::new(expr),
                     operator: BinaryOpType::Assign,
                     right: Box::new(value),
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 })));
             }
         } else if let Some(op) = self.compound_assign_binop() {
             if Self::is_compound_target(&expr) {
-                return self.parse_compound_value(expr, op);
+                return self.parse_compound_value(expr, op, start);
             }
         }
 
@@ -7319,8 +7479,8 @@ impl Parser {
     /// `target OP= value` used as a value: `target = (target OP value)`, whose
     /// value is the new one. The target appears twice, so an index or a call in
     /// it goes into a temporary and runs once, as on Lucee.
-    fn parse_compound_value(&mut self, target: Expression, op: BinaryOpType) -> Result<Expression, ParseError> {
-        let location = self.current_location();
+    fn parse_compound_value(&mut self, target: Expression, op: BinaryOpType, start: SourceLocation) -> Result<Expression, ParseError> {
+        let operator_at = self.current_location();
         self.advance(); // consume the compound operator
         self.enter_expr_depth()?;
         let value = self.parse_assignment_rhs();
@@ -7329,7 +7489,8 @@ impl Parser {
         let mut read = target.clone();
         let mut write = target;
         let mut temps = 0;
-        let prefix = format!("__compound_{}_{}", location.start.line, location.start.column);
+        let location = self.span_from(start);
+        let prefix = format!("__compound_{}_{}", operator_at.start.line, operator_at.start.column);
         // `a[i] += i++` reads `i` as an index before the value changes it.
         let keep_names = Self::may_run_code(&value);
         Self::evaluate_once(&mut read, &mut write, keep_names, &prefix, &mut temps);
@@ -7394,6 +7555,7 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let expr = self.parse_imp()?;
 
         if self.match_token(&Token::Question) {
@@ -7406,7 +7568,7 @@ impl Parser {
                 return Ok(Expression::Elvis(Box::new(Elvis {
                     left: Box::new(expr),
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 })));
             }
             let then_expr = Box::new(self.parse_expression()?);
@@ -7417,7 +7579,7 @@ impl Parser {
                 condition: Box::new(expr),
                 then_expr,
                 else_expr,
-                location: self.current_location(),
+                location: self.span_from(start),
             })));
         }
 
@@ -7427,7 +7589,7 @@ impl Parser {
             return Ok(Expression::Elvis(Box::new(Elvis {
                 left: Box::new(expr),
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             })));
         }
 
@@ -7435,6 +7597,7 @@ impl Parser {
     }
 
     fn parse_imp(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_eqv()?;
         let mut terms = 0usize;
 
@@ -7445,7 +7608,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::Imp,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7453,6 +7616,7 @@ impl Parser {
     }
 
     fn parse_eqv(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_xor()?;
         let mut terms = 0usize;
 
@@ -7463,7 +7627,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::Eqv,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7471,6 +7635,7 @@ impl Parser {
     }
 
     fn parse_xor(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_or()?;
         let mut terms = 0usize;
 
@@ -7481,7 +7646,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::Xor,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7489,6 +7654,7 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_and()?;
         let mut terms = 0usize;
 
@@ -7499,7 +7665,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::Or,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7507,6 +7673,7 @@ impl Parser {
     }
 
     fn parse_and(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_not()?;
         let mut terms = 0usize;
 
@@ -7517,7 +7684,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::And,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7525,6 +7692,7 @@ impl Parser {
     }
 
     fn parse_not(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         if self.match_token(&Token::NotKeyword) || self.match_token(&Token::Bang) {
             // `!!!!...x` self-recurses without re-entering `parse_expression`.
             self.enter_expr_depth()?;
@@ -7534,7 +7702,7 @@ impl Parser {
             return Ok(Expression::UnaryOp(Box::new(UnaryOp {
                 operator: UnaryOpType::Not,
                 operand,
-                location: self.current_location(),
+                location: self.span_from(start),
             })));
         }
 
@@ -7542,6 +7710,7 @@ impl Parser {
     }
 
     fn parse_equality(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_comparison()?;
         let mut terms = 0usize;
 
@@ -7554,7 +7723,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::StrictEqual,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::BangEqualEqual) {
                 let right = Box::new(self.parse_comparison()?);
@@ -7563,7 +7732,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::StrictNotEqual,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::EqualEqual)
                 || self.match_token(&Token::EqKeyword)
@@ -7576,7 +7745,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::Equal,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::IsKeyword) {
                 // `IS NOT` is the verbose alias for NEQ; bare `IS` is EQ.
@@ -7591,7 +7760,7 @@ impl Parser {
                     left: Box::new(left),
                     operator,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::BangEqual) || self.match_token(&Token::NeqKeyword) {
                 let right = Box::new(self.parse_comparison()?);
@@ -7600,7 +7769,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::NotEqual,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if matches!(self.peek(0), Token::NotKeyword)
                 && (self.peek_word(1, "equal") || self.peek_word(1, "equals"))
@@ -7616,7 +7785,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::NotEqual,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else {
                 break;
@@ -7627,6 +7796,7 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_contains()?;
         let mut terms = 0usize;
 
@@ -7638,7 +7808,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::Greater,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::GreaterEqual) || self.match_token(&Token::GteKeyword) {
                 let right = Box::new(self.parse_contains()?);
@@ -7647,7 +7817,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::GreaterEqual,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::Less) || self.match_token(&Token::LtKeyword) {
                 let right = Box::new(self.parse_contains()?);
@@ -7656,7 +7826,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::Less,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::LessEqual) || self.match_token(&Token::LteKeyword) {
                 let right = Box::new(self.parse_contains()?);
@@ -7665,7 +7835,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::LessEqual,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.peek_word(0, "greater") && self.peek_word(1, "than") {
                 // `GREATER THAN` (GT) and `GREATER THAN OR EQUAL TO` (GTE).
@@ -7681,7 +7851,7 @@ impl Parser {
                     left: Box::new(left),
                     operator,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.peek_word(0, "less") && self.peek_word(1, "than") {
                 // `LESS THAN` (LT) and `LESS THAN OR EQUAL TO` (LTE).
@@ -7697,7 +7867,7 @@ impl Parser {
                     left: Box::new(left),
                     operator,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else {
                 break;
@@ -7729,6 +7899,7 @@ impl Parser {
     }
 
     fn parse_contains(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_concatenation()?;
 
         if self.match_token(&Token::Contains) {
@@ -7737,7 +7908,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::Contains,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         } else if self.peek_word(0, "does")
             && matches!(self.peek(1), Token::NotKeyword)
@@ -7756,7 +7927,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::DoesNotContain,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         } else if self.match_token(&Token::NotKeyword) {
             // "NOT CONTAINS" as two-word operator
@@ -7766,7 +7937,7 @@ impl Parser {
                     left: Box::new(left),
                     operator: BinaryOpType::DoesNotContain,
                     right,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else {
                 // It was just NOT used as unary, put it back
@@ -7778,6 +7949,7 @@ impl Parser {
     }
 
     fn parse_concatenation(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_term()?;
         let mut terms = 0usize;
 
@@ -7788,7 +7960,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::Concat,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7796,6 +7968,7 @@ impl Parser {
     }
 
     fn parse_term(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_factor()?;
         let mut terms = 0usize;
 
@@ -7810,7 +7983,7 @@ impl Parser {
                 left: Box::new(left),
                 operator,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7818,6 +7991,7 @@ impl Parser {
     }
 
     fn parse_factor(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_power()?;
         let mut terms = 0usize;
 
@@ -7839,7 +8013,7 @@ impl Parser {
                 left: Box::new(left),
                 operator,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7851,6 +8025,7 @@ impl Parser {
     /// on ACF; mathematics' right-associative convention does not apply.
     /// Consuming a single `^` here made the second one a parse error.
     fn parse_power(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut left = self.parse_unary()?;
         let mut terms = 0usize;
 
@@ -7861,7 +8036,7 @@ impl Parser {
                 left: Box::new(left),
                 operator: BinaryOpType::Pow,
                 right,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7869,6 +8044,7 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         if self.match_token(&Token::Minus) {
             // `----...x` self-recurses without re-entering `parse_expression`.
             self.enter_expr_depth()?;
@@ -7878,7 +8054,7 @@ impl Parser {
             return Ok(Expression::UnaryOp(Box::new(UnaryOp {
                 operator: UnaryOpType::Minus,
                 operand,
-                location: self.current_location(),
+                location: self.span_from(start),
             })));
         }
 
@@ -7898,7 +8074,7 @@ impl Parser {
             return Ok(Expression::UnaryOp(Box::new(UnaryOp {
                 operator: UnaryOpType::PrefixIncrement,
                 operand,
-                location: self.current_location(),
+                location: self.span_from(start),
             })));
         }
         if self.match_token(&Token::MinusMinus) {
@@ -7906,7 +8082,7 @@ impl Parser {
             return Ok(Expression::UnaryOp(Box::new(UnaryOp {
                 operator: UnaryOpType::PrefixDecrement,
                 operand,
-                location: self.current_location(),
+                location: self.span_from(start),
             })));
         }
 
@@ -7914,6 +8090,7 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut expr = self.parse_call()?;
 
         // Postfix ++ / --
@@ -7921,13 +8098,13 @@ impl Parser {
             expr = Expression::PostfixOp(Box::new(PostfixOp {
                 operand: Box::new(expr),
                 operator: PostfixOpType::Increment,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         } else if self.match_token(&Token::MinusMinus) {
             expr = Expression::PostfixOp(Box::new(PostfixOp {
                 operand: Box::new(expr),
                 operator: PostfixOpType::Decrement,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -7935,6 +8112,7 @@ impl Parser {
     }
 
     fn parse_call(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_location();
         let mut expr = self.parse_primary()?;
 
         let mut postfix_terms = 0usize;
@@ -7952,14 +8130,14 @@ impl Parser {
                 // Lucee/ACF accept this; treat it as bracket access.
                 if let Token::Integer(i) = self.peek(0).clone() {
                     self.advance();
-                    let loc = self.current_location();
+                    let key_loc = self.previous().location;
                     expr = Expression::ArrayAccess(Box::new(ArrayAccess {
                         array: Box::new(expr),
                         index: Box::new(Expression::Literal(Literal {
                             value: LiteralValue::Int(i),
-                            location: loc.clone(),
+                            location: key_loc,
                         })),
-                        location: loc,
+                        location: self.span_from(start),
                     }));
                     continue;
                 }
@@ -7971,16 +8149,39 @@ impl Parser {
                     let parts: Vec<&str> = text.split('.').collect();
                     if parts.len() == 2 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
                         self.advance();
-                        let loc = self.current_location();
-                        for part in parts {
+                        // The one token `1.2` holds two keys: the digits before its dot
+                        // and the digits after it.
+                        let tok = self.previous().location;
+                        let shift = |p: cfml_source::position::Position, n: usize, back: bool| {
+                            let mut p = p;
+                            if back {
+                                p.column = p.column.saturating_sub(n as u32);
+                                p.offset = p.offset.saturating_sub(n as u32);
+                            } else {
+                                p.column += n as u32;
+                                p.offset += n as u32;
+                            }
+                            p
+                        };
+                        let last = parts.len() - 1;
+                        for (k, part) in parts.iter().enumerate() {
                             if let Ok(n) = part.parse::<i64>() {
+                                let key_loc = if k == 0 {
+                                    SourceLocation::new(tok.start, shift(tok.start, part.len(), false))
+                                } else {
+                                    SourceLocation::new(shift(tok.end, part.len(), true), tok.end)
+                                };
+                                let mut access = self.span_from(start);
+                                if k < last {
+                                    access.end = key_loc.end;
+                                }
                                 expr = Expression::ArrayAccess(Box::new(ArrayAccess {
                                     array: Box::new(expr),
                                     index: Box::new(Expression::Literal(Literal {
                                         value: LiteralValue::Int(n),
-                                        location: loc.clone(),
+                                        location: key_loc,
                                     })),
-                                    location: loc.clone(),
+                                    location: access,
                                 }));
                             }
                         }
@@ -7996,14 +8197,14 @@ impl Parser {
                         method,
                         arguments: args,
                         null_safe: false,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }));
                 } else {
                     expr = Expression::MemberAccess(Box::new(MemberAccess {
                         object: Box::new(expr),
                         member: method,
                         null_safe: false,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }));
                 }
             } else if self.match_token(&Token::LParen) {
@@ -8018,7 +8219,7 @@ impl Parser {
                 expr = Expression::FunctionCall(Box::new(FunctionCall {
                     name: Box::new(expr),
                     arguments: args,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::LBracket) {
                 let index = Box::new(self.parse_expression()?);
@@ -8026,7 +8227,7 @@ impl Parser {
                 expr = Expression::ArrayAccess(Box::new(ArrayAccess {
                     array: Box::new(expr),
                     index,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }));
             } else if self.match_token(&Token::ColonColon) {
                 // `::` static member access. `Component::member` reads a static
@@ -8040,13 +8241,13 @@ impl Parser {
                         class: Box::new(expr),
                         method: member,
                         arguments: args,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }));
                 } else {
                     expr = Expression::StaticMember(Box::new(StaticMember {
                         class: Box::new(expr),
                         member,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }));
                 }
             } else if self.match_token(&Token::QuestionDot) {
@@ -8060,14 +8261,14 @@ impl Parser {
                         method: member,
                         arguments: args,
                         null_safe: true,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }));
                 } else {
                     expr = Expression::MemberAccess(Box::new(MemberAccess {
                         object: Box::new(expr),
                         member,
                         null_safe: true,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }));
                 }
             } else {
@@ -8142,6 +8343,7 @@ impl Parser {
         // they can be resolved at runtime.
         let mut collected: Vec<(Option<Expression>, Expression)> = Vec::new();
         let mut has_dynamic_name = false;
+        let args_start = self.current_location();
 
         loop {
             if self.match_token(&Token::DotDotDot) {
@@ -8172,7 +8374,7 @@ impl Parser {
                     let saved = self.current;
                     self.advance(); // consume '('
                     let name = self.extract_identifier()?;
-                    let loc = self.current_location();
+                    let loc = self.previous().location;
                     if !self.match_token(&Token::Equal) {
                         self.consume(&Token::Colon)?;
                     }
@@ -8199,7 +8401,7 @@ impl Parser {
                     // one: the detection above already established this is a
                     // name, so every keyword it accepted has to be consumable.
                     let name = self.extract_property_name()?;
-                    let loc = self.current_location();
+                    let loc = self.previous().location;
                     // Consume either = or :
                     if !self.match_token(&Token::Equal) {
                         self.consume(&Token::Colon)?;
@@ -8240,7 +8442,7 @@ impl Parser {
             // Fold them into a single `argumentCollection` struct literal so the
             // computed names resolve at call time (struct literals already
             // support dynamic/interpolated keys). Matches Lucee.
-            let loc = self.current_location();
+            let loc = self.span_from(args_start);
             let pairs: Vec<(Expression, Expression)> = collected
                 .into_iter()
                 .map(|(name, value)| (name.expect("all args named here"), value))
@@ -8264,6 +8466,9 @@ impl Parser {
                         value: LiteralValue::String(n),
                         location,
                     })) => {
+                        // The argument spans its name through its value.
+                        let end = value.location();
+                        let location = if end.is_synthetic() { location } else { location.merge(end) };
                         args.push(Expression::NamedArgument(Box::new(NamedArgument {
                             name: n,
                             value: Box::new(value),
@@ -8289,6 +8494,7 @@ impl Parser {
         if self.is_at_end() {
             return Err(self.parse_error("Unexpected end of input, expected an expression"));
         }
+        let start = self.current_location();
         let token = self.advance().token.clone();
 
         match token {
@@ -8304,42 +8510,47 @@ impl Parser {
             }
             Token::True => Ok(Expression::Literal(Literal {
                 value: LiteralValue::Bool(true),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::False => Ok(Expression::Literal(Literal {
                 value: LiteralValue::Bool(false),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Null => Ok(Expression::Literal(Literal {
                 value: LiteralValue::Null,
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Integer(i) => Ok(Expression::Literal(Literal {
                 value: LiteralValue::Int(i),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Double(d) => Ok(Expression::Literal(Literal {
                 value: LiteralValue::Double(d),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::String(s) => Ok(Expression::Literal(Literal {
                 value: LiteralValue::String(s),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::InterpolatedStringStart => {
                 let mut parts: Vec<Expression> = Vec::new();
                 while !self.is_at_end() && !self.check(&Token::InterpolatedStringEnd) {
                     let part_token = self.advance().token.clone();
+                    let part_loc = self.previous().location;
                     match part_token {
                         Token::String(s) => {
                             parts.push(Expression::Literal(Literal {
                                 value: LiteralValue::String(s),
-                                location: self.current_location(),
+                                location: part_loc,
                             }));
                         }
                         Token::InterpolatedExpr(expr_str) => {
-                            // Add semicolon so sub-parser can parse as a statement
-                            let mut sub_parser = Parser::new(format!("{};", expr_str));
+                            // Add semicolon so sub-parser can parse as a statement.
+                            // A source mark makes its positions the expression's own
+                            // in the file: it resumes counting at where the text sits
+                            // (frozen when the lexer was, as in generated code).
+                            let mark = Self::mark_at(&part_loc, 0);
+                            let mut sub_parser = Parser::new(format!("{mark}{};", expr_str));
                             if let Ok(program) = sub_parser.parse() {
                                 let expr = program.statements.into_iter().next().and_then(|node| {
                                     match node {
@@ -8358,7 +8569,7 @@ impl Parser {
                                 // Fallback: treat as identifier
                                 parts.push(Expression::Identifier(Identifier {
                                     name: expr_str.trim().to_string(),
-                                    location: self.current_location(),
+                                    location: part_loc,
                                 }));
                             }
                         }
@@ -8368,12 +8579,12 @@ impl Parser {
                 self.match_token(&Token::InterpolatedStringEnd);
                 Ok(Expression::StringInterpolation(StringInterpolation {
                     parts,
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }))
             }
             Token::Identifier(id) => Ok(Expression::Identifier(Identifier {
                 name: id,
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             // `throw(...)` in EXPRESSION position. Lucee exposes throw() as a
             // BIF, so idioms like `x ?: throw("msg","type")` are valid (Preside
@@ -8382,7 +8593,7 @@ impl Parser {
             // to a VM-intercepted `throw(...)` call, supporting both positional
             // and named args.
             Token::Throw => {
-                let loc = self.current_location();
+                let loc = start;
                 if self.check(&Token::LParen) {
                     self.consume(&Token::LParen)?;
                     let arguments = self.parse_throw_call_arguments(loc)?;
@@ -8393,7 +8604,7 @@ impl Parser {
                             location: loc,
                         })),
                         arguments,
-                        location: loc,
+                        location: self.span_from(start),
                     })))
                 } else {
                     // Bare `throw` with no parens — treat as an identifier
@@ -8407,79 +8618,79 @@ impl Parser {
             // CFML soft keywords used as variables in expressions
             Token::Component => Ok(Expression::Identifier(Identifier {
                 name: "component".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Local => Ok(Expression::Identifier(Identifier {
                 name: "local".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Param => Ok(Expression::Identifier(Identifier {
                 name: "param".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Output => Ok(Expression::Identifier(Identifier {
                 name: "output".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Required => Ok(Expression::Identifier(Identifier {
                 name: "required".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Default => Ok(Expression::Identifier(Identifier {
                 name: "default".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Include => Ok(Expression::Identifier(Identifier {
                 name: "include".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Import => Ok(Expression::Identifier(Identifier {
                 name: "import".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Property => Ok(Expression::Identifier(Identifier {
                 name: "property".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Abstract => Ok(Expression::Identifier(Identifier {
                 name: "abstract".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Final => Ok(Expression::Identifier(Identifier {
                 name: "final".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Static => Ok(Expression::Identifier(Identifier {
                 name: "static".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Lock => Ok(Expression::Identifier(Identifier {
                 name: "lock".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Private => Ok(Expression::Identifier(Identifier {
                 name: "private".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Public => Ok(Expression::Identifier(Identifier {
                 name: "public".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Remote => Ok(Expression::Identifier(Identifier {
                 name: "remote".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Package => Ok(Expression::Identifier(Identifier {
                 name: "package".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Extends => Ok(Expression::Identifier(Identifier {
                 name: "extends".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Implements => Ok(Expression::Identifier(Identifier {
                 name: "implements".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             // The BINARY operator words in EXPRESSION position are ordinary
             // identifiers: an operator needs a left operand, and each precedence
@@ -8535,7 +8746,7 @@ impl Parser {
                 };
                 Ok(Expression::Identifier(Identifier {
                     name: self.consumed_keyword_name(canonical),
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }))
             }
             // Error-handling / switch keywords used as ordinary identifiers in
@@ -8547,43 +8758,44 @@ impl Parser {
             // handled by parse_var's permissive name extraction.)
             Token::Catch => Ok(Expression::Identifier(Identifier {
                 name: "catch".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Try => Ok(Expression::Identifier(Identifier {
                 name: "try".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Finally => Ok(Expression::Identifier(Identifier {
                 name: "finally".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Rethrow => Ok(Expression::Identifier(Identifier {
                 name: "rethrow".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Switch => Ok(Expression::Identifier(Identifier {
                 name: "switch".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Case => Ok(Expression::Identifier(Identifier {
                 name: "case".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Do => Ok(Expression::Identifier(Identifier {
                 name: "do".to_string(),
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::This => Ok(Expression::This(This {
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::Super => Ok(Expression::Super(Super {
-                location: self.current_location(),
+                location: self.span_from(start),
             })),
             Token::New => {
                 // After `new`, collect a dotted class name: Ident(.Ident)*
                 // e.g. `new framework.one()`, `new com.myapp.Service()`
                 // Then parse arguments in parens.
                 if let Token::Identifier(_) = self.peek(0) {
+                    let class_start = self.current_location();
                     let mut name_parts = Vec::new();
                     if let Token::Identifier(first) = self.advance().token.clone() {
                         name_parts.push(first);
@@ -8611,7 +8823,7 @@ impl Parser {
                     let class_name = name_parts.join(".");
                     let class = Box::new(Expression::Identifier(Identifier {
                         name: class_name,
-                        location: self.current_location(),
+                        location: self.span_from(class_start),
                     }));
                     let args = if self.match_token(&Token::LParen) {
                         let a = self.parse_arguments()?;
@@ -8623,7 +8835,7 @@ impl Parser {
                     Ok(Expression::New(Box::new(NewExpression {
                         class,
                         arguments: args,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     })))
                 } else if self.check(&Token::LParen) {
                     // `new` is a SOFT keyword (Lucee/ACF/BoxLang): with no
@@ -8634,7 +8846,7 @@ impl Parser {
                     // parens as a normal FunctionCall.
                     Ok(Expression::Identifier(Identifier {
                         name: "new".to_string(),
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }))
                 } else if matches!(
                     self.peek(0),
@@ -8670,7 +8882,7 @@ impl Parser {
                     // FileWrite(new, x)`). Return it as an ordinary identifier.
                     Ok(Expression::Identifier(Identifier {
                         name: "new".to_string(),
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     }))
                 } else {
                     // Fallback for new with a non-Identifier class name — a
@@ -8695,7 +8907,7 @@ impl Parser {
                     Ok(Expression::New(Box::new(NewExpression {
                         class,
                         arguments: args,
-                        location: self.current_location(),
+                        location: self.span_from(start),
                     })))
                 }
             }
@@ -8703,7 +8915,7 @@ impl Parser {
             Token::Function if matches!(self.peek(0), Token::Dot | Token::QuestionDot | Token::Equal) => {
                 Ok(Expression::Identifier(Identifier {
                     name: self.consumed_keyword_name("function"),
-                    location: self.current_location(),
+                    location: self.span_from(start),
                 }))
             }
             Token::Function => self.parse_closure(),
@@ -8756,17 +8968,20 @@ impl Parser {
                         return Ok(Expression::Closure(Box::new(Closure {
                             params,
                             body,
-                            location: self.current_location(),
+                            location: self.span_from(start),
                             metadata: Vec::new(),
                             arrow: true,
                         })));
                     }
 
+                    let body_start = self.span_from(start);
                     let body = self.parse_expression()?;
+                    let body_location = SourceLocation::new(body_start.start, self.previous().location.end);
                     return Ok(Expression::ArrowFunction(Box::new(ArrowFunction {
                         params,
                         body: Box::new(body),
-                        location: self.current_location(),
+                        location: self.span_from(start),
+                        body_location,
                     })));
                 }
 
@@ -8788,6 +9003,7 @@ impl Parser {
     }
 
     fn parse_closure(&mut self) -> Result<Expression, ParseError> {
+        let start = self.previous().location;
         // Optional name for named closures
         let _name = if let Token::Identifier(_) = self.peek(0) {
             Some(self.extract_identifier()?)
@@ -8825,13 +9041,14 @@ impl Parser {
         Ok(Expression::Closure(Box::new(Closure {
             params,
             body,
-            location: self.current_location(),
+            location: self.span_from(start),
             metadata,
             arrow: false,
         })))
     }
 
     fn parse_array_literal(&mut self) -> Result<Expression, ParseError> {
+        let start = self.previous().location;
         let mut elements = Vec::new();
 
         // `[:]` / `[=]` is the empty ordered struct literal (Lucee/BoxLang).
@@ -8843,7 +9060,7 @@ impl Parser {
             return Ok(Expression::Struct(Struct {
                 pairs: Vec::new(),
                 ordered: true,
-                location: self.current_location(),
+                location: self.span_from(start),
             }));
         }
 
@@ -8865,14 +9082,14 @@ impl Parser {
                     // Parsing `a=1` as an expression would build an assignment.
                     let key = self.parse_ternary()?;
                     self.consume(&Token::Equal)?;
-                    return self.parse_bracket_struct_literal(key);
+                    return self.parse_bracket_struct_literal(key, start);
                 } else {
                     let expr = self.parse_expression()?;
                     // `[ key: value, ... ]` is an ordered struct literal (Lucee).
                     // We only learn this once we hit the first colon, so hand off
                     // to the bracket-struct parser carrying the key parsed so far.
                     if elements.is_empty() && self.match_token(&Token::Colon) {
-                        return self.parse_bracket_struct_literal(expr);
+                        return self.parse_bracket_struct_literal(expr, start);
                     }
                     elements.push(expr);
                 }
@@ -8886,7 +9103,7 @@ impl Parser {
 
         Ok(Expression::Array(Array {
             elements,
-            location: self.current_location(),
+            location: self.span_from(start),
         }))
     }
 
@@ -8896,6 +9113,7 @@ impl Parser {
     fn parse_bracket_struct_literal(
         &mut self,
         first_key: Expression,
+        start: SourceLocation,
     ) -> Result<Expression, ParseError> {
         let mut pairs = Vec::new();
         let first_value = self.parse_expression()?;
@@ -8931,11 +9149,12 @@ impl Parser {
         Ok(Expression::Struct(Struct {
             pairs,
             ordered: true,
-            location: self.current_location(),
+            location: self.span_from(start),
         }))
     }
 
     fn parse_struct_literal(&mut self) -> Result<Expression, ParseError> {
+        let start = self.previous().location;
         let mut pairs = Vec::new();
 
         if !self.check(&Token::RBrace) {
@@ -8975,7 +9194,7 @@ impl Parser {
                             let name = self.extract_property_name()?;
                             Expression::Literal(Literal {
                                 value: LiteralValue::String(name),
-                                location: self.current_location(),
+                                location: self.previous().location,
                             })
                         }
                         // In struct literals, `=` is a key-value separator (like
@@ -9019,7 +9238,7 @@ impl Parser {
         Ok(Expression::Struct(Struct {
             pairs,
             ordered: false,
-            location: self.current_location(),
+            location: self.span_from(start),
         }))
     }
 }
@@ -9143,6 +9362,7 @@ fn try_lower_dynamic_param(
             value: default_val.clone(),
             operator: AssignOp::Equal,
             location: loc,
+            target_location: SourceLocation::SYNTHETIC,
         }));
         Some(Statement::If(Box::new(If {
             condition: cond,
@@ -9195,6 +9415,7 @@ fn try_lower_dynamic_param(
             value: default_val.clone(),
             operator: AssignOp::Equal,
             location: loc,
+            target_location: SourceLocation::SYNTHETIC,
         }));
         Some(Statement::If(Box::new(If {
             condition: cond,

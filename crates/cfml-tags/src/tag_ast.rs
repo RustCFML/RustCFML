@@ -123,6 +123,14 @@ pub fn parse_script(source: &str, path: &str) -> Result<Program, Fallback> {
 mod loops;
 mod native;
 
+/// A location the source marks froze at a tag's start (`start == end == tag_start`)
+/// ends where the tag's opening tag does: the text it stands for is in there.
+fn fill_frozen(l: &mut cfml_source::position::SourceLocation, tag_start: u32, opening_tag: cfml_source::position::SourceLocation) {
+    if l.start.offset == tag_start && l.end.offset == tag_start {
+        l.end = opening_tag.end;
+    }
+}
+
 struct Template {
     chars: Vec<char>,
     /// Current `nodes` nesting.
@@ -197,8 +205,12 @@ impl Template {
     }
 
     fn expression(&self, body: &str, tag_start: usize) -> Result<Expression, Fallback> {
-        Parser::parse_expression_source(format!("{}{}", tp::mark_abs('F', tag_start), body))
-            .map_err(|e| parse_failure(&e))
+        let mut e = Parser::parse_expression_source(format!("{}{}", tp::mark_abs('F', tag_start), body))
+            .map_err(|x| parse_failure(&x))?;
+        let open_end = tp::find_tag_end(&self.chars, tag_start + 1, self.len());
+        let frozen = tp::location_of(tag_start, open_end);
+        e.visit_locations_mut(&mut |l| fill_frozen(l, tag_start as u32, frozen));
+        Ok(e)
     }
 
     /// Parse nodes from `*i` until the end, or until a tag named in `stops`
@@ -289,6 +301,7 @@ impl Template {
                     *i = tp::find_tag_end(chars, name_end, len);
                     continue;
                 }
+                let built_from = stmts.len();
                 match name.as_str() {
                     "cfloop" | "cfoutput" if self.take_detail(i, start, &mut stmts) => {}
                     "cfset" | "cfreturn" => {
@@ -365,6 +378,14 @@ impl Template {
                         if !self.native(i, start, name_end, &name, out, &mut stmts)? {
                             self.unbuilt(&name)?
                         }
+                    }
+                }
+                if !matches!(name.as_str(), "cfscript" | "cfcomponent" | "cfinterface") && stmts.len() >= built_from {
+                    // The expressions the lowering parsed from the tag's attributes sit
+                    // at the tag's start: they are somewhere in the opening tag.
+                    let frozen = tp::location_of(start, tp::find_tag_end(chars, name_end, len));
+                    for s in &mut stmts[built_from..] {
+                        s.visit_locations_mut(&mut |l| fill_frozen(l, start as u32, frozen));
                     }
                 }
                 continue;
@@ -691,7 +712,7 @@ impl Template {
                     let condition = self.expression(&src, s)?;
                     *i = te;
                     let (body, next) = self.nodes(i, &["cfelseif", "cfelse", "/cfif"], out)?;
-                    else_if.push(ElseIf { condition, body, location: tp::location_of(s, te) });
+                    else_if.push(ElseIf { condition, body, location: tp::location_of(s, te), if_location: tp::location_of(s, te) });
                     stop = next;
                 }
                 Stop::Open { start: s, name_end: ne, .. } => {

@@ -45,11 +45,19 @@ pub struct ParamSpec {
     pub required: bool,
     pub default: Option<Expression>,
     pub annotations: Vec<(String, String)>,
+    pub location: SourceLocation,
 }
 
 impl ParamSpec {
     pub fn new(name: impl Into<String>) -> Self {
-        ParamSpec { name: name.into(), param_type: None, required: false, default: None, annotations: Vec::new() }
+        ParamSpec {
+            name: name.into(),
+            param_type: None,
+            required: false,
+            default: None,
+            annotations: Vec::new(),
+            location: SourceLocation::SYNTHETIC,
+        }
     }
 
     pub fn build(self) -> Param {
@@ -59,6 +67,7 @@ impl ParamSpec {
             default: self.default,
             required: self.required,
             annotations: self.annotations,
+            location: self.location,
         }
     }
 }

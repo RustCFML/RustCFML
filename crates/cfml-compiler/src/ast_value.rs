@@ -4,15 +4,32 @@
 //! string `type` and `start` / `end` positions of `{ line, column, offset }`),
 //! with these deliberate differences:
 //!
-//! * `column` is 0-based and `line` 1-based, as in Lucee; `offset` counts UTF-16
-//!   code units from the start of the source, as Lucee's does.
+//! * `column` is 0-based and `line` 1-based, as in Lucee; `offset` counts CODE POINTS
+//!   (Unicode scalar values) from the start of the source, the unit of RustCFML's
+//!   own `mid()` and `len()`, so `mid(src, start.offset + 1, end.offset - start.offset)`
+//!   is the node's text. (Lucee counts UTF-16 code units: the two differ only past
+//!   the Basic Multilingual Plane, an emoji say.) A leading BOM is not part of the
+//!   source and is not counted.
+//! * `end` is exclusive and every node is its construct's real extent: an expression
+//!   statement ends before its trailing `;` (as Lucee's expression does), a keyword
+//!   statement (`return`, `throw`, ...) includes it, a block ends at its `}`, and `#...#` delimiters and
+//!   grouping parentheses are not part of the expression inside them. See
+//!   `crate::ast` for the rules.
 //! * Identifier names are upper-cased, as Lucee reports them
 //!   (`dotNotationUpperCase: true`); [`AstValue::keep_case`] turns that off.
 //! * A tag template yields Lucee's `CFMLTag` nodes (see `tag_tree`), built by a
 //!   parse-only pass over the tag stream; `cfscript` bodies and `#expr#` /
 //!   `cfset` expressions are ordinary expression and statement nodes.
+//! * Operators and literals use Lucee's spellings: `&&` / `||` / `xor` / `eqv` / `imp` / `?:` are
+//!   `BinaryExpression` (`AND` `OR` ... `ELVIS`); `NumberLiteral` / `StringLiteral` carry Lucee's
+//!   normalised `raw` (not the source slice: `.5` is `0.5`, `'s'` is `"s"`) and `StringLiteral` a
+//!   `quoteChar`. See known-issues section 124 for what still differs.
 //! * A node's `start` is where its source text begins (an `IfStatement` starts at
 //!   `if`; Lucee's starts at the condition).
+//!
+//! * A node the engine invented around a construct (the `if` a `param` default
+//!   lowers to, the `try` of a `lock`) has `generated: true`: it is not code the
+//!   author wrote, and spans the construct it stands for.
 //!
 //! Only `type`, `start`, `end` and the `Program` fields are meant to be stable
 //! across engines; the other field names are RustCFML's.
@@ -27,26 +44,18 @@ use cfml_common::position::SourceLocation;
 pub struct AstValue {
     /// Upper-case identifier names, as Lucee reports them (`dotNotationUpperCase`).
     upper: bool,
-    /// `utf16[i]` is the UTF-16 offset of char `i`; `None` when the source is all
-    /// in the BMP, where the two coincide.
-    utf16: Option<Vec<u32>>,
+    /// The source, by code point: a name the tree does not locate (the member of
+    /// `a.b`) is found, and checked, in it.
+    chars: Vec<char>,
 }
 
 type Fields = Vec<(&'static str, CfmlValue)>;
 
 impl AstValue {
+    /// `source` is the text the offsets index into. Offsets are code points, as
+    /// the lexer counts them, so nothing needs converting.
     pub fn new(source: &str) -> Self {
-        let utf16 = source.chars().any(|c| c.len_utf16() == 2).then(|| {
-            let mut v = Vec::with_capacity(source.len() + 1);
-            let mut at = 0u32;
-            for c in source.chars() {
-                v.push(at);
-                at += c.len_utf16() as u32;
-            }
-            v.push(at);
-            v
-        });
-        AstValue { utf16, upper: true }
+        AstValue { upper: true, chars: source.chars().collect() }
     }
 
     /// Report identifiers as written instead of upper-cased.
@@ -80,10 +89,6 @@ impl AstValue {
     }
 
     fn pos(&self, line: u32, column: u32, offset: u32) -> CfmlValue {
-        let offset = match &self.utf16 {
-            Some(t) => t.get(offset as usize).copied().unwrap_or(offset),
-            None => offset,
-        };
         let mut m = ValueMap::default();
         m.insert("line".to_string(), CfmlValue::Int(line as i64));
         m.insert("column".to_string(), CfmlValue::Int(column.saturating_sub(1) as i64));
@@ -97,6 +102,47 @@ impl AstValue {
         }
         m.insert("start".to_string(), self.pos(loc.start.line, loc.start.column, loc.start.offset));
         m.insert("end".to_string(), self.pos(loc.end.line, loc.end.column, loc.end.offset));
+    }
+
+    /// The word that ends `outer` (the member of `a.b`): `word`'s length back from
+    /// `outer`'s end, which holds when the member is the construct's last token.
+    /// `SYNTHETIC` when `outer` has no extent or the source there is not `word`
+    /// (a name that was not written in this place).
+    fn last_word(&self, outer: &SourceLocation, word: &str) -> SourceLocation {
+        if outer.is_synthetic() {
+            return SourceLocation::SYNTHETIC;
+        }
+        let n = word.chars().count() as u32;
+        let mut start = outer.end;
+        start.column = start.column.saturating_sub(n);
+        start.offset = start.offset.saturating_sub(n);
+        let found: String = self.chars.get(start.offset as usize..outer.end.offset as usize).map(|c| c.iter().collect()).unwrap_or_default();
+        if found.eq_ignore_ascii_case(word) {
+            SourceLocation::new(start, outer.end)
+        } else {
+            SourceLocation::SYNTHETIC
+        }
+    }
+
+    /// A number literal's `raw`, as Lucee spells it: the source text with `e` lower-cased
+    /// and a missing leading zero supplied (`.5` is `0.5`, `1E3` is `1e3`); `007`, `1.50`
+    /// and `1e+3` keep their digits. Falls back to `fallback` when the source is not at hand.
+    fn number_raw(&self, loc: &SourceLocation, fallback: String) -> String {
+        if loc.is_synthetic() {
+            return fallback;
+        }
+        let text: String = self.chars.get(loc.start.offset as usize..loc.end.offset as usize).map(|c| c.iter().collect()).unwrap_or_default();
+        if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')) {
+            return fallback;
+        }
+        let text = text.to_ascii_lowercase();
+        if text.starts_with('.') { format!("0{text}") } else { text }
+    }
+
+    /// The quote a string literal was written with (`"` when the source is not at hand).
+    fn quote_char(&self, loc: &SourceLocation) -> String {
+        let q = if loc.is_synthetic() { None } else { self.chars.get(loc.start.offset as usize) };
+        if q == Some(&'\'') { "'" } else { "\"" }.to_string()
     }
 
     fn node(&self, ty: &str, loc: &SourceLocation, fields: Fields) -> CfmlValue {
@@ -133,7 +179,7 @@ impl AstValue {
         if let Some(d) = &p.default {
             f.push(("defaultValue", self.expr(d)));
         }
-        self.node("Parameter", &SourceLocation::SYNTHETIC, f)
+        self.node("Parameter", &p.location, f)
     }
 
     fn function(&self, f: &Function) -> CfmlValue {
@@ -152,17 +198,18 @@ impl AstValue {
         match st {
             Statement::Expression(e) => self.node("ExpressionStatement", &e.location, vec![("expression", self.expr(&e.expr))]),
             Statement::Assignment(a) => {
+                let tl = &a.target_location;
                 let left = match &a.target {
-                    AssignTarget::Variable(n) => self.node("Identifier", &SourceLocation::SYNTHETIC, vec![("name", self.id(n))]),
-                    AssignTarget::ArrayAccess(o, i) => self.node("MemberExpression", &SourceLocation::SYNTHETIC, vec![
+                    AssignTarget::Variable(n) => self.node("Identifier", tl, vec![("name", self.id(n))]),
+                    AssignTarget::ArrayAccess(o, i) => self.node("MemberExpression", tl, vec![
                         ("computed", CfmlValue::Bool(true)),
                         ("object", self.expr(o)),
                         ("property", self.expr(i)),
                     ]),
-                    AssignTarget::StructAccess(o, k) => self.node("MemberExpression", &SourceLocation::SYNTHETIC, vec![
+                    AssignTarget::StructAccess(o, k) => self.node("MemberExpression", tl, vec![
                         ("computed", CfmlValue::Bool(false)),
                         ("object", self.expr(o)),
-                        ("property", self.node("Identifier", &SourceLocation::SYNTHETIC, vec![("name", self.id(k))])),
+                        ("property", self.node("Identifier", &self.last_word(tl, k), vec![("name", self.id(k))])),
                     ]),
                 };
                 let op = match a.operator {
@@ -181,17 +228,28 @@ impl AstValue {
                 // `else if` arms nest as the `alternate` of the arm before them.
                 let mut alt = i.else_branch.as_ref().map(|b| self.block(b)).unwrap_or(CfmlValue::Null);
                 for arm in i.else_if.iter().rev() {
-                    alt = self.node("IfStatement", &arm.location, vec![
+                    // An arm is the `alternate` of the one before it, so it spans from its own
+                    // `else if` to the end of the chain (a trailing `else` included).
+                    let chain = SourceLocation::new(arm.location.start, i.location.end);
+                    let mut f: Fields = vec![
                         ("test", self.expr(&arm.condition)),
                         ("consequent", self.block(&arm.body)),
                         ("alternate", alt),
-                    ]);
+                    ];
+                    if i.generated {
+                        f.push(("generated", CfmlValue::Bool(true)));
+                    }
+                    alt = self.node("IfStatement", &chain, f);
                 }
-                self.node("IfStatement", &i.location, vec![
+                let mut f: Fields = vec![
                     ("test", self.expr(&i.condition)),
                     ("consequent", self.block(&i.then_branch)),
                     ("alternate", alt),
-                ])
+                ];
+                if i.generated {
+                    f.push(("generated", CfmlValue::Bool(true)));
+                }
+                self.node("IfStatement", &i.location, f)
             }
             Statement::Switch(sw) => {
                 let mut cases: Vec<CfmlValue> = sw.cases.iter().map(|c| {
@@ -236,6 +294,9 @@ impl AstValue {
                     }))),
                 ];
                 f.push(("finalizer", t.finally_body.as_ref().map(|b| self.block(b)).unwrap_or(CfmlValue::Null)));
+                if t.generated {
+                    f.push(("generated", CfmlValue::Bool(true)));
+                }
                 self.node("TryStatement", &t.location, f)
             }
             Statement::Throw(t) => self.node("ThrowStatement", &t.location, vec![
@@ -283,16 +344,23 @@ impl AstValue {
             Expression::Literal(l) => match &l.value {
                 LiteralValue::Null => self.node("NullLiteral", &l.location, vec![]),
                 LiteralValue::Bool(b) => self.node("BooleanLiteral", &l.location, vec![("value", CfmlValue::Bool(*b))]),
-                LiteralValue::Int(i) => self.node("NumberLiteral", &l.location, vec![("value", CfmlValue::Int(*i))]),
-                LiteralValue::Double(d) => self.node("NumberLiteral", &l.location, vec![("value", CfmlValue::Double(*d))]),
-                LiteralValue::String(t) => self.node("StringLiteral", &l.location, vec![("value", s(t))]),
+                LiteralValue::Int(i) => self.node("NumberLiteral", &l.location, vec![("raw", s(&self.number_raw(&l.location, i.to_string()))), ("value", CfmlValue::Int(*i))]),
+                LiteralValue::Double(d) => self.node("NumberLiteral", &l.location, vec![("raw", s(&self.number_raw(&l.location, d.to_string()))), ("value", CfmlValue::Double(*d))]),
+                LiteralValue::String(t) => self.node("StringLiteral", &l.location, vec![
+                    ("value", s(t)),
+                    ("raw", s(&format!("\"{}\"", t.replace('"', "\"\"")))),
+                    ("quoteChar", s(&self.quote_char(&l.location))),
+                ]),
             },
             Expression::Identifier(i) => self.node("Identifier", &i.location, vec![("name", self.id(&i.name))]),
             Expression::Array(a) => self.node("ArrayExpression", &a.location, vec![("elements", self.exprs(&a.elements))]),
             Expression::Struct(st) => self.node("StructExpression", &st.location, vec![
                 ("ordered", CfmlValue::Bool(st.ordered)),
                 ("properties", arr(st.pairs.iter().map(|(k, v)| {
-                    self.node("Property", &SourceLocation::SYNTHETIC, vec![("key", self.expr(k)), ("value", self.expr(v))])
+                    // A pair spans its key through its value (a shorthand `{x}` is one token).
+                    let (ks, vs) = (k.location(), v.location());
+                    let loc = if ks.is_synthetic() || vs.is_synthetic() { SourceLocation::SYNTHETIC } else { ks.merge(vs) };
+                    self.node("Property", &loc, vec![("key", self.expr(k)), ("value", self.expr(v))])
                 }))),
             ]),
             Expression::FunctionCall(c) => self.node("CallExpression", &c.location, vec![("callee", self.expr(&c.name)), ("arguments", self.exprs(&c.arguments))]),
@@ -311,7 +379,7 @@ impl AstValue {
                 ("computed", CfmlValue::Bool(false)),
                 ("nullSafe", CfmlValue::Bool(m.null_safe)),
                 ("object", self.expr(&m.object)),
-                ("property", self.node("Identifier", &SourceLocation::SYNTHETIC, vec![("name", self.id(&m.member))])),
+                ("property", self.node("Identifier", &self.last_word(&m.location, &m.member), vec![("name", self.id(&m.member))])),
             ]),
             Expression::ArrayAccess(a) => self.node("MemberExpression", &a.location, vec![
                 ("computed", CfmlValue::Bool(true)),
@@ -320,7 +388,7 @@ impl AstValue {
             ]),
             Expression::UnaryOp(u) => self.node("UnaryExpression", &u.location, vec![
                 ("operator", s(match u.operator {
-                    UnaryOpType::Minus => "MINUS",
+                    UnaryOpType::Minus => "NEGATE",
                     UnaryOpType::Not => "NOT",
                     UnaryOpType::PrefixIncrement => "++",
                     UnaryOpType::PrefixDecrement => "--",
@@ -331,7 +399,6 @@ impl AstValue {
             Expression::BinaryOp(b) => {
                 let ty = match b.operator {
                     BinaryOpType::Assign => "AssignmentExpression",
-                    BinaryOpType::And | BinaryOpType::Or | BinaryOpType::Xor => "LogicalExpression",
                     _ => "BinaryExpression",
                 };
                 self.node(ty, &b.location, vec![("operator", s(binary_name(b.operator))), ("left", self.expr(&b.left)), ("right", self.expr(&b.right))])
@@ -358,7 +425,7 @@ impl AstValue {
                 ("argument", self.expr(&p.operand)),
             ]),
             Expression::StringInterpolation(si) => self.node("TemplateLiteral", &si.location, vec![("parts", self.exprs(&si.parts))]),
-            Expression::Elvis(el) => self.node("ElvisExpression", &el.location, vec![("left", self.expr(&el.left)), ("right", self.expr(&el.right))]),
+            Expression::Elvis(el) => self.node("BinaryExpression", &el.location, vec![("operator", s("ELVIS")), ("left", self.expr(&el.left)), ("right", self.expr(&el.right))]),
             Expression::Spread(inner) => self.node("SpreadElement", &SourceLocation::SYNTHETIC, vec![("argument", self.expr(inner))]),
             Expression::NamedArgument(n) => self.node("NamedArgument", &n.location, vec![("name", s(&n.name)), ("value", self.expr(&n.value))]),
             Expression::Empty => self.node("EmptyExpression", &SourceLocation::SYNTHETIC, vec![]),
@@ -369,10 +436,10 @@ impl AstValue {
 fn binary_name(op: BinaryOpType) -> &'static str {
     use BinaryOpType::*;
     match op {
-        Add => "PLUS", Sub => "MINUS", Mul => "MUL", Div => "DIV", Mod => "MOD", Pow => "EXP", IntDiv => "INTDIV",
-        Concat => "CONCAT", Equal => "EQ", NotEqual => "NEQ", StrictEqual => "EEQ", StrictNotEqual => "NEEQ",
+        Add => "PLUS", Sub => "MINUS", Mul => "MULTIPLY", Div => "DIVIDE", Mod => "MODULUS", Pow => "EXPONENT", IntDiv => "INTDIV",
+        Concat => "CONCAT", Equal => "EQ", NotEqual => "NEQ", StrictEqual => "STRICT_EQ", StrictNotEqual => "STRICT_NEQ",
         Greater => "GT", GreaterEqual => "GTE", Less => "LT", LessEqual => "LTE", And => "AND", Or => "OR", Xor => "XOR",
-        Contains => "CT", DoesNotContain => "NCT", Eqv => "EQV", Imp => "IMP", Assign => "ASSIGN",
+        Contains => "CONTAINS", DoesNotContain => "NOT_CONTAINS", Eqv => "EQV", Imp => "IMP", Assign => "ASSIGN",
     }
 }
 
