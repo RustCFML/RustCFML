@@ -55,6 +55,11 @@ pub struct AstValue {
     /// The script-form tags the parse recorded (see `crate::script_tag`), by the extent of
     /// the statement each was lowered to.
     tags: std::cell::RefCell<std::collections::HashMap<(u32, u32), crate::script_tag::ScriptTag>>,
+    /// The tag islands the parse recorded, by where they start (outermost and nested alike).
+    islands: std::cell::RefCell<Vec<crate::script_tag::TagIsland>>,
+    /// The `inner` extents of the tag islands being read, innermost last: a script inside one
+    /// sees only the islands written within it.
+    island_scope: std::cell::RefCell<Vec<(u32, u32)>>,
 }
 
 type Fields = Vec<(&'static str, CfmlValue)>;
@@ -63,13 +68,21 @@ impl AstValue {
     /// `source` is the text the offsets index into. Offsets are code points, as
     /// the lexer counts them, so nothing needs converting.
     pub fn new(source: &str) -> Self {
-        AstValue { upper: true, chars: source.chars().collect(), tags: Default::default() }
+        AstValue { upper: true, chars: source.chars().collect(), tags: Default::default(), islands: Default::default(), island_scope: Default::default() }
     }
 
-    /// The script-form tags the parse of this source recorded: a statement lowered from one
-    /// is reported as the `CFMLTag` it was written as.
-    pub fn add_script_tags(&self, tags: Vec<crate::script_tag::ScriptTag>) {
-        self.tags.borrow_mut().extend(tags.into_iter().map(|t| (t.statement, t)));
+    /// The script-form tags and tag islands the parse of this source recorded: a statement
+    /// lowered from a tag is reported as the `CFMLTag` it was written as, the statements
+    /// of an island as one `TagIsland`.
+    pub fn add_script_tags(&self, rec: crate::script_tag::Recorded) {
+        self.tags.borrow_mut().extend(rec.tags.into_iter().map(|t| (t.statement, t)));
+        let mut islands = self.islands.borrow_mut();
+        for i in rec.islands {
+            if !islands.contains(&i) {
+                islands.push(i);
+            }
+        }
+        islands.sort_by_key(|i| i.inner.0);
     }
 
     /// Report identifiers as written instead of upper-cased.
@@ -93,10 +106,16 @@ impl AstValue {
         let mut m = ValueMap::default();
         self.put_range(&mut m, &p.location);
         m.insert("type".to_string(), s("Program"));
-        m.insert("body".to_string(), arr(p.statements.iter().map(|n| match n {
-            CfmlNode::Statement(st) => self.stmt(st),
-            CfmlNode::Expression(e) => self.expr(e),
-        })));
+        let stmts: Vec<&Statement> = p.statements.iter().filter_map(|n| if let CfmlNode::Statement(st) = n { Some(st) } else { None }).collect();
+        let body = if stmts.len() == p.statements.len() {
+            self.stmt_list(&stmts, (!p.location.is_synthetic()).then_some((p.location.start.offset, p.location.end.offset)))
+        } else {
+            p.statements.iter().map(|n| match n {
+                CfmlNode::Statement(st) => self.stmt(st),
+                CfmlNode::Expression(e) => self.expr(e),
+            }).collect()
+        };
+        m.insert("body".to_string(), arr(body));
         m.insert("sourceType".to_string(), s(source_type));
         m.insert("dotNotationUpperCase".to_string(), CfmlValue::Bool(self.upper));
         CfmlValue::strukt(m)
@@ -200,8 +219,95 @@ impl AstValue {
     fn block(&self, body: &[Statement]) -> CfmlValue {
         let mut m = ValueMap::default();
         m.insert("type".to_string(), s("BlockStatement"));
-        m.insert("body".to_string(), arr(body.iter().map(|x| self.stmt(x))));
+        let refs: Vec<&Statement> = body.iter().collect();
+        m.insert("body".to_string(), arr(self.stmt_list(&refs, None)));
         CfmlValue::strukt(m)
+    }
+
+    /// The statements of one block as values. The statements a tag island spliced in are
+    /// reported as the `TagIsland` the source wrote (built from the island's tag source), as
+    /// Lucee does. An island with no statements of its own (` `````` `) is put between the
+    /// two statements it stood between, or, at `span`'s edges, first or last.
+    pub(crate) fn stmt_list(&self, body: &[&Statement], span: Option<(u32, u32)>) -> Vec<CfmlValue> {
+        self.stmt_list_anchored(body, span, &[])
+    }
+
+    /// The islands the list being read can see: those written inside the island being read, or all of them.
+    fn visible_islands(&self) -> Vec<crate::script_tag::TagIsland> {
+        let scope = self.island_scope.borrow().last().copied();
+        self.islands
+            .borrow()
+            .iter()
+            .filter(|i| scope.is_none_or(|sc| sc.0 <= i.inner.0 && i.inner.1 <= sc.1 && i.inner != sc))
+            .copied()
+            .collect()
+    }
+
+    /// [`stmt_list`](Self::stmt_list), where the islands in `anchors` are placed too although no
+    /// statement of the list is theirs (an island that only declared functions, which are
+    /// reported apart from the body).
+    fn stmt_list_anchored(&self, body: &[&Statement], span: Option<(u32, u32)>, anchors: &[crate::script_tag::TagIsland]) -> Vec<CfmlValue> {
+        let islands = self.visible_islands();
+        if islands.is_empty() {
+            return body.iter().map(|x| self.stmt(x)).collect();
+        }
+        // The outermost island holding `offset` (an island's statements are all this list sees of it).
+        let holding = |at: u32| islands.iter().find(|i| i.inner.0 <= at && at < i.inner.1).copied();
+        let located = |st: &Statement| {
+            let l = st.location();
+            (!l.is_synthetic()).then_some((l.start.offset, l.end.offset))
+        };
+        let mut out = Vec::new();
+        let mut placed: Vec<crate::script_tag::TagIsland> = Vec::new();
+        // Islands without statements that stand in the gap `lo..hi` (not inside either neighbour).
+        let gap = |out: &mut Vec<CfmlValue>, placed: &mut Vec<crate::script_tag::TagIsland>, lo: u32, hi: u32| {
+            let here: Vec<_> = islands.iter().filter(|i| (i.inner.0 == i.inner.1 || anchors.contains(i)) && i.inner.0 >= lo && i.end <= hi && !placed.contains(i)).copied().collect();
+            for i in here {
+                placed.push(i);
+                out.extend(self.tag_island(&i));
+            }
+        };
+        // Anchored islands may stand at either edge of a list that has no extent of its own.
+        let span = span.or(if anchors.is_empty() { None } else { Some((0, u32::MAX)) });
+        let mut prev_end: Option<u32> = span.map(|sp| sp.0);
+        let mut k = 0;
+        while k < body.len() {
+            let loc = located(body[k]);
+            if let Some((start, end)) = loc {
+                gap(&mut out, &mut placed, prev_end.unwrap_or(start), start);
+                prev_end = Some(end);
+                if let Some(isl) = holding(start) {
+                    // Every following statement the same island holds is one of its.
+                    let mut j = k + 1;
+                    while j < body.len() && located(body[j]).is_some_and(|(s, _)| isl.inner.0 <= s && s < isl.inner.1) {
+                        j += 1;
+                    }
+                    if !placed.contains(&isl) {
+                        placed.push(isl);
+                        match self.tag_island(&isl) {
+                            Some(node) => out.push(node),
+                            // Not readable as tag source: the statements it lowered to.
+                            None => out.extend(body[k..j].iter().map(|x| self.stmt(x))),
+                        }
+                    }
+                    prev_end = Some(isl.end);
+                    k = j;
+                    continue;
+                }
+            }
+            out.push(self.stmt(body[k]));
+            k += 1;
+        }
+        if let (Some(from), Some(sp)) = (prev_end, span) {
+            gap(&mut out, &mut placed, from, sp.1);
+        }
+        out
+    }
+
+    /// A tag island as Lucee reports it: the tags and text written in it, read from the tag
+    /// source itself; `None` where that cannot be read.
+    fn tag_island(&self, island: &crate::script_tag::TagIsland) -> Option<CfmlValue> {
+        tag_tree::TagTree::island(self, island)
     }
 
     fn opt_expr(&self, e: &Option<Expression>) -> CfmlValue {
@@ -261,15 +367,19 @@ impl AstValue {
     /// lowering is not the shape the recorded tag says (then the lowered statement is reported).
     fn script_tag(&self, st: &Statement) -> Option<CfmlValue> {
         use crate::script_tag::Lowering;
-        let tags = self.tags.borrow();
-        if tags.is_empty() {
-            return None;
-        }
-        let loc = st.location();
-        if loc.is_synthetic() {
-            return None;
-        }
-        let tag = tags.get(&(loc.start.offset, loc.end.offset))?;
+        // Cloned out: converting the body can read a tag island, which records more tags.
+        let tag = {
+            let tags = self.tags.borrow();
+            if tags.is_empty() {
+                return None;
+            }
+            let loc = st.location();
+            if loc.is_synthetic() {
+                return None;
+            }
+            tags.get(&(loc.start.offset, loc.end.offset))?.clone()
+        };
+        let tag = &tag;
         // The body statements, found where the lowering puts them.
         let body: Option<&[Statement]> = match (tag.lowering, st) {
             (Lowering::Bodyless, _) => None,
@@ -444,6 +554,20 @@ impl AstValue {
             Statement::Var(v) => self.node("VariableDeclaration", &v.location, vec![("name", s(&v.name)), ("init", self.opt_expr(&v.value))]),
             Statement::ComponentDecl(c) => {
                 let c = &c.component;
+                // A function a tag island declares is reported by the island (a `TagIsland` in the body).
+                let islands = self.visible_islands();
+                let hosted = |f: &Function| {
+                    let l = &f.location;
+                    (!l.is_synthetic()).then(|| islands.iter().find(|i| i.inner.0 != i.inner.1 && i.inner.0 <= l.start.offset && l.start.offset < i.inner.1).copied()).flatten()
+                };
+                let anchors: Vec<_> = c.functions.iter().filter_map(|f| hosted(f)).collect();
+                let body_refs: Vec<&Statement> = c.body.iter().collect();
+                let body = {
+                    let mut m = ValueMap::default();
+                    m.insert("type".to_string(), s("BlockStatement"));
+                    m.insert("body".to_string(), arr(self.stmt_list_anchored(&body_refs, None, &anchors)));
+                    CfmlValue::strukt(m)
+                };
                 self.node("ComponentDeclaration", &c.location, vec![
                     ("name", s(&c.name)),
                     ("extends", c.extends.as_deref().map(s).unwrap_or(CfmlValue::Null)),
@@ -456,8 +580,8 @@ impl AstValue {
                         ("default", self.opt_expr(&p.default)),
                         ("attributes", self.source_attributes(&p.source_attributes)),
                     ])))),
-                    ("functions", arr(c.functions.iter().map(|f| self.function(f)))),
-                    ("body", self.block(&c.body)),
+                    ("functions", arr(c.functions.iter().filter(|f| hosted(f).is_none()).map(|f| self.function(f)))),
+                    ("body", body),
                 ])
             }
             Statement::InterfaceDecl(i) => {

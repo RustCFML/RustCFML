@@ -107,11 +107,17 @@ pub fn parse_template(source: &str, path: &str) -> Result<Program, Fallback> {
 /// Parse a script (a script component, or code to evaluate) that may hold tag
 /// islands, positions in `source`.
 pub fn parse_script(source: &str, path: &str) -> Result<Program, Fallback> {
+    parse_script_in_output(source, path, false)
+}
+
+/// [`parse_script`] for a script that stands inside a `<cfoutput>`: `#expr#` in the text of
+/// its tag islands is interpolated there.
+pub fn parse_script_in_output(source: &str, path: &str, output: bool) -> Result<Program, Fallback> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let source = &*tp::neutralize_marks(source);
     tp::frontend_session(source, path, || {
         let tpl = Template::over(source);
-        let statements = tpl.script_range(0, tpl.chars.len(), false)?;
+        let statements = tpl.script_range(0, tpl.chars.len(), output)?;
         let location = tp::location_of(0, tpl.chars.len());
         let mut statements: Vec<CfmlNode> = statements.into_iter().map(CfmlNode::Statement).collect();
         // Which components are template classes depends on the whole file.
@@ -567,6 +573,13 @@ impl Template {
                     tp::mark_abs('R', chars_before(after))
                 ));
                 islands.push((chars_before(i + tp::FENCE.len()), chars_before(e)));
+                if cfml_script::script_tag::recording() {
+                    cfml_script::script_tag::record_island(cfml_script::script_tag::TagIsland {
+                        inner: (chars_before(i + tp::FENCE.len()) as u32, chars_before(e) as u32),
+                        end: chars_before(after) as u32,
+                        output: out,
+                    });
+                }
                 i = after;
                 copied = i;
             } else {

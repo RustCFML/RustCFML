@@ -37,6 +37,33 @@ impl<'a> TagTree<'a> {
         TagTree { av, chars, lines, txn_depth: std::cell::Cell::new(0) }
     }
 
+    /// A tag island of the source: a `TagIsland` whose body is the tags and text written in it
+    /// (read from the source between the fences, positions in the whole source). It starts
+    /// after the opening fence and ends after the closing one, as on Lucee; an island with
+    /// nothing in it has an empty `body`. `None` when the island does not read as tag source.
+    pub(super) fn island(av: &'a AstValue, isl: &crate::script_tag::TagIsland) -> Option<CfmlValue> {
+        let (from, to, end) = (isl.inner.0 as usize, isl.inner.1 as usize, isl.end as usize);
+        if from > to || to > av.chars.len() {
+            return None;
+        }
+        // The text of the island alone, at its own offsets: blanks before it, nothing after.
+        let padded: String = av.chars[..from].iter().map(|&c| if c == '\n' { '\n' } else { ' ' }).chain(av.chars[from..to].iter().copied()).collect();
+        let tree = TagTree::new(av, &padded);
+        let mut i = from;
+        av.island_scope.borrow_mut().push(isl.inner);
+        let body = tree.nodes(&mut i, None, isl.output, 0);
+        av.island_scope.borrow_mut().pop();
+        let body = body.ok()?;
+        if i != to {
+            return None;
+        }
+        let mut m = ValueMap::default();
+        tree.put_range(&mut m, from, end);
+        m.insert("type".to_string(), s("TagIsland"));
+        m.insert("body".to_string(), arr(body));
+        Some(CfmlValue::strukt(m))
+    }
+
     fn pos(&self, at: usize) -> CfmlValue {
         let line = self.lines.partition_point(|&s| s <= at).max(1);
         self.av.pos(line as u32, (at - self.lines[line - 1] + 1) as u32, at as u32)
@@ -271,7 +298,7 @@ impl<'a> TagTree<'a> {
             };
             if let Some(close) = close {
                 let inner = if full == "cfscript" {
-                    self.script_body(tag_end, close)?
+                    self.script_body(tag_end, close, out)?
                 } else {
                     let mut j = tag_end;
                     let in_txn = full == "cftransaction";
@@ -354,20 +381,25 @@ impl<'a> TagTree<'a> {
     }
 
     /// A `<cfscript>` body: script statements positioned in the template.
-    fn script_body(&self, from: usize, to: usize) -> Result<Vec<CfmlValue>, String> {
+    fn script_body(&self, from: usize, to: usize, out: bool) -> Result<Vec<CfmlValue>, String> {
         let pad: String = self.chars[..from].iter().map(|&c| if c == '\n' { '\n' } else { ' ' }).collect();
         let body: String = self.chars[from..to].iter().collect();
         let script = format!("{pad}{body}");
         // A body holding tag islands is the tag front end's to read, as in script mode.
         let (program, tags) = crate::script_tag::collect(|| {
             if script.contains(tp::FENCE) {
-                crate::tag_ast::parse_script(&script, "").map_err(|f| f.0)
+                crate::tag_ast::parse_script_in_output(&script, "", out).map_err(|f| f.0)
             } else {
                 crate::parser::Parser::new(script).parse().map_err(|e| e.message)
             }
         });
         let program = program?;
         self.av.add_script_tags(tags);
+        let stmts: Vec<&Statement> = program.statements.iter().filter_map(|n| if let CfmlNode::Statement(st) = n { Some(st) } else { None }).collect();
+        if stmts.len() == program.statements.len() {
+            // The statements of a tag island in it are one `TagIsland` (`AstValue::stmt_list`).
+            return Ok(self.av.stmt_list(&stmts, Some((from as u32, to as u32))));
+        }
         Ok(program
             .statements
             .iter()

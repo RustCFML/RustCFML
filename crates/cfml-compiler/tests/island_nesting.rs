@@ -183,3 +183,48 @@ fn a_template_five_alternations_deep_keeps_every_offset() {
         assert!(sliced.contains(&want.as_str()), "level {n}: `{want}` not found");
     }
 }
+
+/// What a tag island is in the tree: Lucee's `TagIsland` (see known-issues §134), one per island
+/// written, whose extent runs from just after the opening fence to just after the closing one,
+/// holding the tags as `CFMLTag` nodes, never the runtime calls the island lowers to.
+#[test]
+fn every_island_at_every_depth_is_a_tag_island_holding_tags() {
+    for depth in [1usize, 2, 3, 5, 20] {
+        let src = source(depth);
+        let tree = ast_from_source(&src, "t.cfm", false).unwrap_or_else(|e| panic!("depth {depth}: {e}"));
+        let all = slices(&src, &tree);
+        let islands: Vec<&String> = all.iter().filter(|(t, _)| t == "TagIsland").map(|(_, x)| x).collect();
+        assert_eq!(islands.len(), depth, "depth {depth}: one TagIsland per island written: {islands:?}");
+        for text in &islands {
+            assert!(text.ends_with("```"), "depth {depth}: an island ends after its closing fence: {text:?}");
+            assert!(!text.starts_with("```"), "depth {depth}: an island starts after its opening fence: {text:?}");
+        }
+        assert!(all.iter().any(|(t, x)| t == "CFMLTag" && *x == format!("<cfset leaf = {LEAF}>")), "depth {depth}: the leaf is a CFMLTag");
+        let rendered = format!("{tree:?}");
+        for lowered in ["__WRITETEXT", "__CFTAG_START", "__tag_island", "__writetext"] {
+            assert!(!rendered.contains(lowered), "depth {depth}: `{lowered}` leaks into the tree");
+        }
+    }
+}
+
+#[test]
+fn a_tag_mode_cfscript_island_is_a_tag_island_too() {
+    let src = "<cfset e = \"é\"><cfscript> x = 1; ```<cfset y = \"é2\">``` z = 3; </cfscript>";
+    let all = slices(src, &ast_from_source(src, "t.cfm", true).unwrap());
+    let has = |ty: &str, text: &str| all.iter().any(|(t, s)| t == ty && s == text);
+    assert!(has("TagIsland", "<cfset y = \"é2\">```"), "{all:?}");
+    assert!(has("CFMLTag", "<cfset y = \"é2\">"), "{all:?}");
+    assert!(has("AssignmentExpression", "z = 3"), "{all:?}");
+}
+
+#[test]
+fn an_island_declaring_a_function_in_a_component_is_a_tag_island_in_its_body() {
+    let src = "component { ```<cffunction name=\"f\"><cfreturn 1></cffunction>``` function g() {} }";
+    let tree = ast_from_source(src, "t.cfc", false).unwrap();
+    let all = slices(src, &tree);
+    let count = |ty: &str| all.iter().filter(|(t, _)| t == ty).count();
+    assert_eq!(count("TagIsland"), 1, "{all:?}");
+    // The island's function is the island's CFMLTag, not also a FunctionDeclaration of the component.
+    assert_eq!(count("FunctionDeclaration"), 1, "{all:?}");
+    assert!(all.iter().any(|(t, x)| t == "CFMLTag" && x.starts_with("<cffunction")), "{all:?}");
+}
