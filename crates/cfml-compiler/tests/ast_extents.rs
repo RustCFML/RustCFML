@@ -101,10 +101,62 @@ fn first<'a>(v: &'a [(String, String)], ty: &str) -> &'a str {
     &v.iter().find(|(t, _)| t == ty).unwrap_or_else(|| panic!("no {ty} in {v:?}")).1
 }
 
+/// A script-form tag is the `CFMLTag` Lucee reports (positioned `Attribute` children with their
+/// values, the body as the tag's body), not the `if` / `try` / `__cf*` call it is lowered to.
+#[test]
+fn a_script_form_tag_is_a_cfmltag_with_positioned_attributes() {
+    let types = |v: &[(String, String)]| v.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>();
+    let all_of = |v: &[(String, String)], ty: &str| v.iter().filter(|(t, _)| t == ty).map(|(_, s)| s.clone()).collect::<Vec<_>>();
+    // param (cfernobyl repro 07): extent from the first attribute through `;`, two Attributes, no IfStatement
+    let v = slices("param name=\"url.page\" default=\"1\";\nn = 2;");
+    assert_eq!(all_of(&v, "CFMLTag"), vec!["name=\"url.page\" default=\"1\";"], "{v:?}");
+    assert_eq!(all_of(&v, "Attribute"), vec!["name=\"url.page\"", "default=\"1\""]);
+    assert_eq!(all_of(&v, "StringLiteral"), vec!["\"url.page\"", "\"1\""]);
+    for synthetic in ["IfStatement", "UnaryExpression", "CallExpression", "OutputStatement", "TryStatement"] {
+        assert!(!types(&v).contains(&synthetic.to_string()), "{synthetic} in {v:?}");
+    }
+    // the shorthand and the typed form
+    let v = slices("param x = 1;");
+    assert_eq!((all_of(&v, "CFMLTag"), all_of(&v, "Attribute")), (vec!["x = 1;".to_string()], vec!["x = 1".to_string()]), "{v:?}");
+    let v = slices("param numeric y = 2;");
+    assert_eq!(all_of(&v, "Attribute"), vec!["numeric", "y = 2"], "{v:?}");
+    // lock: from its keyword through its `}`; its body statements stay, positioned, inside it
+    let v = slices("lock name=\"l\" timeout=5 { x = 1; y = 2; }");
+    assert_eq!(all_of(&v, "CFMLTag"), vec!["lock name=\"l\" timeout=5 { x = 1; y = 2; }"], "{v:?}");
+    assert_eq!(all_of(&v, "Attribute"), vec!["name=\"l\"", "timeout=5"]);
+    assert_eq!(all_of(&v, "AssignmentExpression"), vec!["x = 1", "y = 2"]);
+    assert!(!types(&v).iter().any(|t| matches!(t.as_str(), "IfStatement" | "TryStatement" | "OutputStatement" | "CallExpression")), "{v:?}");
+    // the call form starts at its first attribute and ends at the `}` (the `)` stays inside, as Lucee's does)
+    let v = slices("cflock( name=\"l\" ) { x = 1; }");
+    assert_eq!(all_of(&v, "CFMLTag"), vec!["name=\"l\" ) { x = 1; }"], "{v:?}");
+    // setting, header: from the keyword through the `;`; a parenthesised value keeps its parentheses in the attribute
+    let v = slices("setting requesttimeout=(30 + 30) showdebugoutput=false;");
+    assert_eq!(all_of(&v, "CFMLTag"), vec!["setting requesttimeout=(30 + 30) showdebugoutput=false;"], "{v:?}");
+    assert_eq!(all_of(&v, "Attribute"), vec!["requesttimeout=(30 + 30)", "showdebugoutput=false"]);
+    assert_eq!(all_of(&v, "BinaryExpression"), vec!["30 + 30"]);
+    // thread keeps `action=` and its source order; join / terminate have no body
+    let v = slices("thread name=\"t\" action=\"run\" priority=\"high\" { z = 1; }");
+    assert_eq!(all_of(&v, "Attribute"), vec!["name=\"t\"", "action=\"run\"", "priority=\"high\""], "{v:?}");
+    assert_eq!(all_of(&v, "AssignmentExpression"), vec!["z = 1"]);
+    let v = slices("thread action=\"join\" name=\"t\" timeout=5;");
+    assert_eq!(all_of(&v, "Attribute"), vec!["action=\"join\"", "name=\"t\"", "timeout=5"], "{v:?}");
+    assert_eq!(all_of(&v, "CFMLTag"), vec!["thread action=\"join\" name=\"t\" timeout=5;"]);
+    // nested tags
+    let v = slices("lock name=\"a\" { thread name=\"b\" { c = 1; } }");
+    assert_eq!(all_of(&v, "CFMLTag").len(), 2, "{v:?}");
+    // savecontent keeps its body
+    let v = slices("savecontent variable=\"s\" { writeOutput(1); }");
+    assert_eq!(all_of(&v, "CallExpression"), vec!["writeOutput(1)"], "{v:?}");
+    // a tag in a nested block is found too
+    let v = slices("if ( a ) { param name=\"p\" default=1; abort; }");
+    assert_eq!(all_of(&v, "CFMLTag"), vec!["name=\"p\" default=1;", ";"], "{v:?}");
+}
+
 #[test]
 fn an_expression_statement_ends_before_its_semicolon() {
     let v = slices("x = 1 + 2;\n");
-    assert_eq!(first(&v, "ExpressionStatement"), "x = 1 + 2");
+    // a script expression statement is its expression, bare in the body (Lucee lists it so)
+    assert!(!v.iter().any(|(t, _)| t == "ExpressionStatement"), "{v:?}");
     assert_eq!(first(&v, "AssignmentExpression"), "x = 1 + 2");
     assert_eq!(first(&v, "BinaryExpression"), "1 + 2");
     assert_eq!(first(&v, "Program"), "x = 1 + 2;\n");
@@ -117,13 +169,13 @@ fn the_semicolon_rule_is_per_statement_kind() {
     // (source, node type, expected slice)
     let cases: &[(&str, &str, &str)] = &[
         // expression statements: before the `;`
-        ("save( a ); z();", "ExpressionStatement", "save( a )"),
-        ("x = 1; z();", "ExpressionStatement", "x = 1"),
-        ("x++; z();", "ExpressionStatement", "x++"),
-        ("a.b().c(); z();", "ExpressionStatement", "a.b().c()"),
+        ("save( a ); z();", "CallExpression", "save( a )"),
+        ("x = 1; z();", "AssignmentExpression", "x = 1"),
+        ("x++; z();", "UpdateExpression", "x++"),
+        ("a.b().c(); z();", "CallExpression", "a.b().c()"),
         ("x += 2; z();", "AssignmentExpression", "x += 2"),
         ("var x = 1; z();", "VariableDeclaration", "var x = 1"),
-        ("x = 1 /* c */ ; z();", "ExpressionStatement", "x = 1"),
+        ("x = 1 /* c */ ; z();", "AssignmentExpression", "x = 1"),
         // keyword statements: the `;` is part of them
         ("var x; z();", "VariableDeclaration", "var x;"),
         ("return x; z();", "ReturnStatement", "return x;"),
@@ -131,29 +183,72 @@ fn the_semicolon_rule_is_per_statement_kind() {
         ("break; z();", "BreakStatement", "break;"),
         ("continue; z();", "ContinueStatement", "continue;"),
         ("throw \"x\"; z();", "ThrowStatement", "throw \"x\";"),
+        // the call forms are calls, so they end at `)` like every call statement (Lucee: 97 + 54 corpus samples)
+        ("throw( a=1, b=2 ); z();", "CallExpression", "throw( a=1, b=2 )"),
+        ("cfthrow( message=\"m\" ); z();", "CallExpression", "cfthrow( message=\"m\" )"),
         ("include \"f\"; z();", "IncludeStatement", "include \"f\";"),
         ("rethrow; z();", "RethrowStatement", "rethrow;"),
         ("do { a(); } while (x); z();", "DoWhileStatement", "do { a(); } while (x);"),
-        // script-form tags keep it too (Lucee's CFMLTag does)
-        ("abort; z();", "ExpressionStatement", "abort;"),
-        ("exit; z();", "ExpressionStatement", "exit;"),
-        ("location url=\"x\"; z();", "ExpressionStatement", "location url=\"x\";"),
-        ("param name=\"x\" default=1; z();", "IfStatement", "param name=\"x\" default=1;"),
+        // script-form tags are CFMLTag nodes whose extent includes the `;` (as Lucee's does): `abort;` is
+        // the `;` alone (no attribute to start at), `param` starts at its first attribute, `location` at its keyword
+        ("abort; z();", "CFMLTag", ";"),
+        ("exit; z();", "CFMLTag", ";"),
+        ("location url=\"x\"; z();", "CFMLTag", "location url=\"x\";"),
+        ("param name=\"x\" default=1; z();", "CFMLTag", "name=\"x\" default=1;"),
         // blocks end at their `}`; a `;` after one is not theirs
         ("if (a) { b(); }; z();", "IfStatement", "if (a) { b(); }"),
         ("while (a) { b(); }; z();", "WhileStatement", "while (a) { b(); }"),
         ("function f() { return 1; }; z();", "FunctionDeclaration", "function f() { return 1; }"),
         ("try { a(); } catch (any e) { b(); }; z();", "TryStatement", "try { a(); } catch (any e) { b(); }"),
         // no `;` at all (end of line, end of file): nothing to strip
-        ("save( a )\nz();", "ExpressionStatement", "save( a )"),
+        ("save( a )\nz();", "CallExpression", "save( a )"),
         ("return x", "ReturnStatement", "return x"),
-        ("x = 1 // c", "ExpressionStatement", "x = 1"),
+        ("x = 1 // c", "AssignmentExpression", "x = 1"),
     ];
     for (src, ty, want) in cases {
         let v = slices(src);
         let got = v.iter().find(|(t, _)| t == ty).map(|(_, s)| s.as_str());
         assert_eq!(got, Some(*want), "{src:?}: {ty} in {v:?}");
     }
+}
+
+#[test]
+fn a_script_expression_statement_is_the_bare_expression() {
+    // Lucee wraps only output text in an ExpressionStatement; the engine's wrapper is gone for script statements.
+    let v = slices("x = 1; foo(); x++; ++y; !w; z; 7;");
+    // all four increments are an UpdateExpression (ast-update-expression-node): `++y` too
+    assert!(v.contains(&("UpdateExpression".into(), "++y".into())), "{v:?}");
+    assert!(!v.iter().any(|(t, _)| t == "ExpressionStatement"), "{v:?}");
+    let top: Vec<&str> = ["AssignmentExpression", "CallExpression", "UpdateExpression", "UnaryExpression", "Identifier", "NumberLiteral"].to_vec();
+    for ty in top {
+        assert!(v.iter().any(|(t, _)| t == ty), "{ty} in {v:?}");
+    }
+    // a parenthesised statement is narrower than its statement text: the wider extent is kept as statementStart / statementEnd
+    let tree = script("(foo());");
+    let body = st(&tree).and_then(|m| get(&m, "body").cloned()).and_then(|b| b.as_array()).unwrap();
+    let n = node(&body[0]).unwrap();
+    assert_eq!((n.ty.as_str(), n.start, n.end), ("CallExpression", 1, 6));
+    let ss = offset(&body[0], "statementStart").unwrap().0;
+    let se = offset(&body[0], "statementEnd").unwrap().0;
+    assert_eq!((ss, se), (0, 7));
+    // ... and only then: a plain statement carries neither
+    let tree = script("foo();");
+    let body = st(&tree).and_then(|m| get(&m, "body").cloned()).and_then(|b| b.as_array()).unwrap();
+    assert!(offset(&body[0], "statementStart").is_none());
+    // output text and `#..#` in a template keep the ExpressionStatement wrapper: the output-versus-code distinction
+    let tpl = ast_from_source("text <cfoutput>#a#</cfoutput>", "", true).unwrap();
+    let mut out = Vec::new();
+    all(&tpl, &"text <cfoutput>#a#</cfoutput>".chars().collect::<Vec<_>>(), &mut out);
+    assert!(out.iter().any(|(t, s)| t == "ExpressionStatement" && s == "text "), "{out:?}");
+    // the interpolation's statement and its cast span exactly the text between the hashes (Lucee: 1,319 of 1,319)
+    assert!(out.iter().any(|(t, s)| t == "ExpressionStatement" && s == "a"), "{out:?}");
+    assert!(out.iter().any(|(t, s)| t == "CastExpression" && s == "a"), "{out:?}");
+    let src = "<cfoutput>x #arrayLen( items )# y</cfoutput>";
+    let tpl = ast_from_source(src, "", true).unwrap();
+    let mut out = Vec::new();
+    all(&tpl, &src.chars().collect::<Vec<_>>(), &mut out);
+    assert!(out.iter().any(|(t, s)| t == "ExpressionStatement" && s == "arrayLen( items )"), "{out:?}");
+    assert!(out.iter().any(|(t, s)| t == "CastExpression" && s == "arrayLen( items )"), "{out:?}");
 }
 
 #[test]
@@ -178,6 +273,116 @@ fn operators_start_at_their_left_operand_and_parentheses_stay_outside() {
     assert!(v.contains(&("MemberExpression".into(), "f(x).y".into())));
     assert!(v.contains(&("MemberExpression".into(), "f(x).y[1]".into())));
     assert!(v.contains(&("UnaryExpression".into(), "-z".into())));
+}
+
+/// `(text, raw, value)` of every `NumberLiteral` of `src`, in tree order.
+fn numbers(src: &str) -> Vec<(String, String, String)> {
+    fn walk(v: &CfmlValue, chars: &[char], out: &mut Vec<(String, String, String)>) {
+        if let Some(n) = node(v) {
+            if n.ty == "NumberLiteral" && n.start != usize::MAX {
+                let g = |k: &str| get(&n.raw, k).map(|v| v.as_string()).unwrap_or_default();
+                out.push((text(chars, n.start, n.end), g("raw"), g("value")));
+            }
+            for k in &n.kids {
+                walk(k, chars, out);
+            }
+        }
+    }
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = Vec::new();
+    walk(&script(src), &chars, &mut out);
+    out
+}
+
+fn n3(t: &str, r: &str, v: &str) -> (String, String, String) {
+    (t.into(), r.into(), v.into())
+}
+
+#[test]
+fn a_minus_written_against_a_number_is_one_negative_literal() {
+    // cfernobyl repro 05: ONE NumberLiteral over `-3600`, raw "-3600", no UnaryExpression.
+    let src = "var x = -3600; return a / -3600;";
+    assert_eq!(numbers(src), vec![n3("-3600", "-3600", "-3600"), n3("-3600", "-3600", "-3600")]);
+    assert!(!slices(src).iter().any(|(t, _)| t == "UnaryExpression"));
+    assert_eq!(numbers("x = a - -3; y = 2 - -3; z = a[-1]; w = -1.50; v = -.5; u = -1e3;"), vec![
+        n3("-3", "-3", "-3"), n3("2", "2", "2"), n3("-3", "-3", "-3"), n3("-1", "-1", "-1"),
+        n3("-1.50", "-1.50", "-1.5"), n3("-.5", "-0.5", "-0.5"), n3("-1e3", "-1e3", "-1000"),
+    ]);
+    // the literal inside a binary expression: the extent of `a - -3` is untouched
+    assert!(slices("x = a - -3;").contains(&("BinaryExpression".into(), "a - -3".into())));
+}
+
+#[test]
+fn a_minus_that_is_not_against_a_number_stays_a_unary_expression() {
+    for (src, unary) in [
+        ("x = -y;", "-y"),
+        ("x = - 3600;", "- 3600"),
+        ("x = -(3600);", "-(3600)"),
+        ("x = - -3;", "- -3"),
+        ("x = -3 mod 2;", ""),
+        ("x = -2 ^ 2;", ""),
+    ] {
+        let v = slices(src);
+        if unary.is_empty() {
+            // folded, and the operator that follows still has the literal as its left operand
+            assert!(!v.iter().any(|(t, _)| t == "UnaryExpression"), "{src}: {v:?}");
+            continue;
+        }
+        assert!(v.contains(&("UnaryExpression".into(), unary.into())), "{src}: {v:?}");
+    }
+    // `- 3600` and `-(3600)`: the literal keeps its own, positive, extent
+    assert_eq!(numbers("x = - 3600;"), vec![n3("3600", "3600", "3600")]);
+    assert_eq!(numbers("x = -(3600);"), vec![n3("3600", "3600", "3600")]);
+    // `- -3`: the inner is folded, the outer stays a unary minus over it
+    assert_eq!(numbers("x = - -3;"), vec![n3("-3", "-3", "-3")]);
+    // precedence is the tree's own: `-3 mod 2` / `-2 ^ 2` hold the negative literal as the LEFT operand
+    let v = slices("x = -3 mod 2; y = -2 ^ 2;");
+    assert!(v.contains(&("BinaryExpression".into(), "-3 mod 2".into())));
+    assert!(v.contains(&("BinaryExpression".into(), "-2 ^ 2".into())));
+}
+
+#[test]
+fn declaration_attributes_are_positioned_nodes_with_tight_literals() {
+    // cfernobyl repro 04: `accessors=true` has a positioned BooleanLiteral (here without the blank after it).
+    let src = "component accessors=true singleton extends=\"a.B\" hint = \"x y\" {\n  property name=\"p\" default=0 inject;\n  public function f( a ) output=false skip { }\n}\n";
+    let v = slices(src);
+    let of = |ty: &str| v.iter().filter(|(t, _)| t == ty).map(|(_, s)| s.as_str()).collect::<Vec<_>>();
+    assert_eq!(of("Attribute"), vec![
+        "accessors=true", "singleton", "extends=\"a.B\"", "hint = \"x y\"",
+        "name=\"p\"", "default=0", "inject",
+        "output=false", "skip",
+    ]);
+    assert_eq!(of("BooleanLiteral"), vec!["true", "false"]); // `singleton` / `skip` / `inject` have no value text
+    assert_eq!(of("StringLiteral"), vec!["\"a.B\"", "\"x y\"", "\"p\""]);
+    // the whole repro-04 sample: three positioned boolean literals, none with a trailing blank
+    let b = slices("component accessors=true {\n\tfunction f( a ) { foo( true ); return a == true ; }\n}");
+    assert_eq!(b.iter().filter(|(t, s)| t == "BooleanLiteral" && s == "true").count(), 3);
+    // a bare attribute: no value text, so an unpositioned `true` and `bare: true`
+    let tree = script("component singleton { }");
+    let c = &st(&tree).and_then(|m| get(&m, "body").cloned()).and_then(|b| b.as_array()).unwrap()[0];
+    let attr = &node(c).and_then(|n| get(&n.raw, "attributes").cloned()).and_then(|a| a.as_array()).unwrap()[0];
+    let a = node(attr).unwrap();
+    assert_eq!(get(&a.raw, "bare").map(|v| v.as_string()), Some("true".to_string()));
+    let val = node(get(&a.raw, "value").unwrap()).unwrap();
+    assert_eq!((val.ty.as_str(), val.start), ("BooleanLiteral", usize::MAX));
+}
+
+#[test]
+fn a_unary_plus_is_a_node_at_the_plus_holding_its_operand() {
+    // The `+` used to be dropped by the parser: the operand was the only node and the enclosing node started before it.
+    let v = slices("x = +y;");
+    assert!(v.contains(&("UnaryExpression".into(), "+y".into())), "{v:?}");
+    assert!(v.contains(&("Identifier".into(), "y".into())));
+    assert_eq!(first(&v, "AssignmentExpression"), "x = +y");
+    let v = slices("x = 3 + +1; y = +\"7\" + 1; z = + 2;");
+    for u in ["+1", "+\"7\"", "+ 2"] {
+        assert!(v.contains(&("UnaryExpression".into(), u.into())), "{u}: {v:?}");
+    }
+    // the binary expression now starts at its left operand, the `+`
+    assert!(v.contains(&("BinaryExpression".into(), "+\"7\" + 1".into())));
+    assert!(v.contains(&("BinaryExpression".into(), "3 + +1".into())));
+    // the literal under a plus keeps its own extent and sign-free value: `+3` is not folded into a literal
+    assert_eq!(numbers("x = +3600;"), vec![n3("3600", "3600", "3600")]);
 }
 
 #[test]
@@ -344,8 +549,9 @@ fn check(v: &CfmlValue, parent_ty: &str, parent: Option<(usize, usize)>, scaffol
                 }
             }
             // The literal pieces of an interpolated string sit between its quotes and `#`s.
-            // A struct key written as a bare word (`{ package = 1 }`) is a string without quotes.
-            "StringLiteral" if parent_ty != "TemplateLiteral" && parent_ty != "Property" => {
+            // A struct key written as a bare word (`{ package = 1 }`) is a string without quotes,
+            // and so is an attribute value written as one (`property name=colour`, `ondelete=cascade`).
+            "StringLiteral" if parent_ty != "TemplateLiteral" && parent_ty != "Property" && parent_ty != "Attribute" => {
                 let f = s.chars().next().unwrap_or(' ');
                 if !(f == '"' || f == '\'') || last != f {
                     note(out, ty, "quoted", at);
@@ -357,8 +563,9 @@ fn check(v: &CfmlValue, parent_ty: &str, parent: Option<(usize, usize)>, scaffol
                     note(out, ty, "quoted", at);
                 }
             }
-            // A script-form tag (`setting requestTimeout=1;`) lowers to a call whose callee and
-            // arguments are scaffolding with the statement's own extent: not a call as written.
+            // A script-form tag (`setting requestTimeout=1;`, `abort;`) lowers to a call whose callee and
+            // arguments are scaffolding with the statement's own extent: not a call as written. The call
+            // is the bare statement now, and its extent includes the tag's `;` (as the wrapper's did).
             "CallExpression" | "StaticCallExpression"
                 if last != ')' && get(&n.raw, "callee").and_then(node).is_none_or(|c| (c.start, c.end) != (n.start, n.end)) =>
             {
@@ -382,7 +589,7 @@ fn check(v: &CfmlValue, parent_ty: &str, parent: Option<(usize, usize)>, scaffol
             // A keyword statement includes the `;` written after it (as Lucee's do) ...
             "ReturnStatement" | "BreakStatement" | "ContinueStatement" | "ThrowStatement" | "IncludeStatement"
             | "ImportStatement" | "RethrowStatement"
-                if followed_by_semi && last != ';' && parent_ty != "ForStatement" && !s.starts_with(['#', '<']) =>
+                if followed_by_semi && last != ';' && parent_ty != "ForStatement" && !s.starts_with('<') =>
             {
                 note(out, ty, "includes its ;", at);
             }
@@ -392,10 +599,12 @@ fn check(v: &CfmlValue, parent_ty: &str, parent: Option<(usize, usize)>, scaffol
                     && last != ';'
                     && get(&n.raw, "init").is_none_or(|i| matches!(i, CfmlValue::Null))
                     && parent_ty != "ForStatement"
-                    && !s.starts_with(['#', '<']) =>
+                    && !s.starts_with('<') =>
             {
                 note(out, ty, "includes its ;", at);
             }
+            // (Only `var x = 1;` and the template-text / `#..#` `ExpressionStatement` wrappers still reach this arm:
+            // a script expression statement is its expression, bare, and its `;` rule is checked on that node.)
             // An expression statement (`save( a );`, `x = 1;`, `x++;`, `var x = 1;`) ends where the
             // expression it holds ends, BEFORE the `;`, as Lucee's expression does. (A script-form tag,
             // `location url="x";`, lowers to a call spanning the whole statement: also equal.)
@@ -416,6 +625,8 @@ fn check(v: &CfmlValue, parent_ty: &str, parent: Option<(usize, usize)>, scaffol
         let (l, r) = match ty {
             "BinaryExpression" | "AssignmentExpression" => (kid("left"), kid("right")),
             "ConditionalExpression" => (kid("test"), kid("alternate")),
+            // `x++` starts at its operand; `++x` starts at its operator and ends with the operand.
+            "UpdateExpression" if matches!(get(&n.raw, "prefix"), Some(CfmlValue::Bool(true))) => (None, kid("argument")),
             "UpdateExpression" => (kid("argument"), None),
             _ => (None, None),
         };
@@ -448,10 +659,15 @@ fn check(v: &CfmlValue, parent_ty: &str, parent: Option<(usize, usize)>, scaffol
 }
 
 /// Rule failures the front-ends cannot satisfy yet: `(node type, rule)` and why.
-const KNOWN: &[((&str, &str), &str)] = &[(
-    ("BinaryExpression", "starts at its left operand"),
-    "a unary plus (`+\"7\" + 1`) is dropped by the parser and has no node: the enclosing node starts at the `+`",
-)];
+const KNOWN: &[((&str, &str), &str)] = &[
+    (
+        ("AssignmentExpression", "ends with its right operand"),
+        "a hash-wrapped value (`x = #f()#;`): the assignment ends after the closing `#` but the right operand, \
+         which has no node for the hashes, ends before it. Lucee 7.1.2.191 answers the same: `x = ##uCase(\"ok\")##;` \
+         gives ASSIGN [0,17] with RIGHT [5,16]. (tests/tags/test_tag_preprocessor_masa_fixes.cfm was not walked \
+         until astFromPath accepted `<cfset var>`.)",
+    ),
+];
 
 #[test]
 fn every_node_of_the_repository_corpus_has_its_true_extent() {

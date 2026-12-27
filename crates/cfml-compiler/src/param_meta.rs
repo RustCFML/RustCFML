@@ -1,7 +1,7 @@
 //! Reflection metadata derived from AST nodes. Lives in the facade because it
 //! produces a `CfmlValue`, which the AST crate must not depend on.
 
-use crate::ast::{Expression, LiteralValue, Param};
+use crate::ast::{Expression, LiteralValue, Param, UnaryOpType};
 use cfml_common::dynamic::CfmlValue;
 
 /// The value `getMetaData()` reports for this parameter's `default` key, or
@@ -18,6 +18,17 @@ use cfml_common::dynamic::CfmlValue;
 pub fn param_metadata_default(param: &Param) -> Option<CfmlValue> {
     let expr = param.default.as_ref()?;
     Some(match expr {
+        // `+1` / `+1.5` is the literal it always was: a unary plus is the identity.
+        Expression::UnaryOp(u) if matches!(u.operator, UnaryOpType::Plus) && matches!(&*u.operand, Expression::Literal(l) if matches!(l.value, LiteralValue::Int(_) | LiteralValue::Double(_))) => {
+            match &*u.operand {
+                Expression::Literal(l) => match &l.value {
+                    LiteralValue::Int(i) => CfmlValue::Int(*i),
+                    LiteralValue::Double(d) => CfmlValue::Double(*d),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        }
         Expression::Literal(lit) => match &lit.value {
             LiteralValue::Null => CfmlValue::Null,
             LiteralValue::Bool(b) => CfmlValue::Bool(*b),

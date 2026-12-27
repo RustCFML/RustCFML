@@ -23,13 +23,18 @@
 //! * Operators and literals use Lucee's spellings: `&&` / `||` / `xor` / `eqv` / `imp` / `?:` are
 //!   `BinaryExpression` (`AND` `OR` ... `ELVIS`); `NumberLiteral` / `StringLiteral` carry Lucee's
 //!   normalised `raw` (not the source slice: `.5` is `0.5`, `'s'` is `"s"`) and `StringLiteral` a
-//!   `quoteChar`. See known-issues section 124 for what still differs.
+//!   `quoteChar`. See known-issues section 134 for what still differs.
+//! * A `-` written directly against a numeric literal (`-3600`) is one negative `NumberLiteral`
+//!   (`raw` `"-3600"`), as Lucee reports it; see `AstValue::negative_literal`.
 //! * A node's `start` is where its source text begins (an `IfStatement` starts at
 //!   `if`; Lucee's starts at the condition).
 //!
-//! * A node the engine invented around a construct (the `if` a `param` default
-//!   lowers to, the `try` of a `lock`) has `generated: true`: it is not code the
-//!   author wrote, and spans the construct it stands for.
+//! * A script-form tag (`param`, `lock`, `savecontent`, `setting`, `thread`, `abort`, `exit`,
+//!   `location`, `header`, ...) is a `CFMLTag` with positioned `Attribute` children, as Lucee
+//!   reports it (see `crate::script_tag`). A node the engine invented around a construct that is
+//!   still lowered (`transaction`, `mail`, `query`, `http`, `loop` ...) has `generated: true`
+//!   when it is an `if` / `try`: it is not code the author wrote, and spans the construct it
+//!   stands for.
 //!
 //! Only `type`, `start`, `end` and the `Program` fields are meant to be stable
 //! across engines; the other field names are RustCFML's.
@@ -38,7 +43,7 @@ mod tag_tree;
 
 use crate::ast::*;
 use cfml_common::dynamic::{CfmlValue, ValueMap};
-use cfml_common::position::SourceLocation;
+use cfml_common::position::{Position, SourceLocation};
 
 /// Converts a parsed [`Program`] to CFML data.
 pub struct AstValue {
@@ -47,6 +52,9 @@ pub struct AstValue {
     /// The source, by code point: a name the tree does not locate (the member of
     /// `a.b`) is found, and checked, in it.
     chars: Vec<char>,
+    /// The script-form tags the parse recorded (see `crate::script_tag`), by the extent of
+    /// the statement each was lowered to.
+    tags: std::cell::RefCell<std::collections::HashMap<(u32, u32), crate::script_tag::ScriptTag>>,
 }
 
 type Fields = Vec<(&'static str, CfmlValue)>;
@@ -55,7 +63,13 @@ impl AstValue {
     /// `source` is the text the offsets index into. Offsets are code points, as
     /// the lexer counts them, so nothing needs converting.
     pub fn new(source: &str) -> Self {
-        AstValue { upper: true, chars: source.chars().collect() }
+        AstValue { upper: true, chars: source.chars().collect(), tags: Default::default() }
+    }
+
+    /// The script-form tags the parse of this source recorded: a statement lowered from one
+    /// is reported as the `CFMLTag` it was written as.
+    pub fn add_script_tags(&self, tags: Vec<crate::script_tag::ScriptTag>) {
+        self.tags.borrow_mut().extend(tags.into_iter().map(|t| (t.statement, t)));
     }
 
     /// Report identifiers as written instead of upper-cased.
@@ -139,6 +153,34 @@ impl AstValue {
         if text.starts_with('.') { format!("0{text}") } else { text }
     }
 
+    /// A `-` written directly against a numeric literal (`-3600`, `a - -3`, `a[-1]`) as ONE
+    /// `NumberLiteral` over `-3600` with a negative `value` and `raw` `"-3600"`, as Lucee reports
+    /// it. Nothing is lost: the sign is the first character of the extent and of `raw`, and the
+    /// literal's own extent is its tail. NOT folded: `-x`, `- 3600` (a blank between), `-(3600)`,
+    /// `--3` (the outer `-` has a unary operand), and a unary node with no source extent.
+    fn negative_literal(&self, u: &UnaryOp) -> Option<CfmlValue> {
+        let Expression::Literal(l) = &*u.operand else { return None };
+        if !matches!(u.operator, UnaryOpType::Minus) || u.location.is_synthetic() || l.location.is_synthetic() {
+            return None;
+        }
+        let at = u.location.start.offset;
+        if l.location.start.offset != at + 1 || self.chars.get(at as usize) != Some(&'-') {
+            return None;
+        }
+        let raw = self.number_raw(&u.location, String::new());
+        if !raw.starts_with('-') || raw.len() < 2 {
+            return None;
+        }
+        // `-.5` is `-0.5`, as `.5` is `0.5`.
+        let raw = if raw.starts_with("-.") { format!("-0{}", &raw[1..]) } else { raw };
+        let value = match &l.value {
+            LiteralValue::Int(i) => CfmlValue::Int(i.checked_neg()?),
+            LiteralValue::Double(d) => CfmlValue::Double(-d),
+            _ => return None,
+        };
+        Some(self.node("NumberLiteral", &u.location, vec![("raw", s(&raw)), ("value", value)]))
+    }
+
     /// The quote a string literal was written with (`"` when the source is not at hand).
     fn quote_char(&self, loc: &SourceLocation) -> String {
         let q = if loc.is_synthetic() { None } else { self.chars.get(loc.start.offset as usize) };
@@ -182,8 +224,27 @@ impl AstValue {
         self.node("Parameter", &p.location, f)
     }
 
+    /// The attributes a declaration header was written with, as positioned `Attribute` nodes
+    /// (`accessors=true`: from `accessors` through `true`; the `value` literal has its own
+    /// tight extent). A bare attribute (`singleton`) has no value text: its `value` is an
+    /// unpositioned `BooleanLiteral` `true` (what it means) and `bare` is `true`.
+    fn source_attributes(&self, attrs: &[SourceAttribute]) -> CfmlValue {
+        arr(attrs.iter().map(|a| {
+            let (value, separator, bare) = match &a.value {
+                Some(v) => (self.expr(v), "=", false),
+                None => (self.node("BooleanLiteral", &SourceLocation::SYNTHETIC, vec![("value", CfmlValue::Bool(true))]), "", true),
+            };
+            let mut f: Fields = vec![("name", s(&a.name)), ("separator", s(separator)), ("value", value)];
+            if bare {
+                f.push(("bare", CfmlValue::Bool(true)));
+            }
+            self.node("Attribute", &a.location, f)
+        }))
+    }
+
     fn function(&self, f: &Function) -> CfmlValue {
         self.node("FunctionDeclaration", &f.location, vec![
+            ("attributes", self.source_attributes(&f.source_attributes)),
             ("name", s(&f.name)),
             ("access", s(&format!("{:?}", f.access).to_uppercase())),
             ("returnType", f.return_type.as_deref().map(s).unwrap_or(s("any"))),
@@ -194,9 +255,81 @@ impl AstValue {
         ])
     }
 
+    /// A statement lowered from a script-form tag, as the `CFMLTag` the source wrote (Lucee's
+    /// shape): the tag's name, its attributes from the source (each positioned, with its value),
+    /// and its body as the `body` block. `None` when `st` is not such a statement, or the
+    /// lowering is not the shape the recorded tag says (then the lowered statement is reported).
+    fn script_tag(&self, st: &Statement) -> Option<CfmlValue> {
+        use crate::script_tag::Lowering;
+        let tags = self.tags.borrow();
+        if tags.is_empty() {
+            return None;
+        }
+        let loc = st.location();
+        if loc.is_synthetic() {
+            return None;
+        }
+        let tag = tags.get(&(loc.start.offset, loc.end.offset))?;
+        // The body statements, found where the lowering puts them.
+        let body: Option<&[Statement]> = match (tag.lowering, st) {
+            (Lowering::Bodyless, _) => None,
+            (Lowering::ThreadRun, Statement::Expression(e)) => match &e.expr {
+                Expression::FunctionCall(c) => match c.arguments.get(1) {
+                    Some(Expression::Closure(cl)) => Some(&cl.body[..]),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            (Lowering::Lock, Statement::Output(o)) => match o.body.first() {
+                Some(Statement::If(i)) => match i.then_branch.first() {
+                    Some(Statement::Try(t)) => Some(&t.body[..]),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            (Lowering::Savecontent, Statement::Output(o)) if o.body.len() >= 2 => Some(&o.body[1..o.body.len() - 1]),
+            (Lowering::Extension { has_body: true }, Statement::Output(o)) if o.body.len() >= 2 => Some(&o.body[1..o.body.len() - 1]),
+            (Lowering::Extension { has_body: false }, Statement::Output(_)) => None,
+            _ => return None,
+        };
+        let mut f: Fields = vec![("isBuiltIn", CfmlValue::Bool(true)), ("name", s(&tag.name))];
+        f.push(("nameSpace", s("cf")));
+        f.push(("nameSpaceSeparator", s("")));
+        f.push(("fullname", s(&format!("cf{}", tag.name))));
+        if let Some(module) = crate::ext_tags::provider(&tag.name) {
+            f.push(("extension", s(&module)));
+        }
+        f.push(("attributes", self.source_attributes(&tag.attributes)));
+        if let Some(b) = body {
+            f.push(("body", self.block(b)));
+        }
+        Some(self.node("CFMLTag", &tag.extent, f))
+    }
+
     pub fn stmt(&self, st: &Statement) -> CfmlValue {
+        if let Some(tag) = self.script_tag(st) {
+            return tag;
+        }
         match st {
-            Statement::Expression(e) => self.node("ExpressionStatement", &e.location, vec![("expression", self.expr(&e.expr))]),
+            // A script expression statement (`x = 1;`, `foo();`, `x++;`) is its expression, bare in the
+            // body, as Lucee lists it (Lucee wraps only output text and `#..#` in an
+            // `ExpressionStatement`: `tag_tree` builds those). Nothing is lost: the statement and the
+            // expression have the same extent, except when the statement is parenthesised
+            // (`(foo());`); then the statement's wider extent is kept as `statementStart` /
+            // `statementEnd`. (A script-form tag, `abort;`, `location url="x";`, never gets here: it is a `CFMLTag`.)
+            Statement::Expression(e) => {
+                let inner = self.expr(&e.expr);
+                let (stmt, expr) = (&e.location, e.expr.location());
+                let same = |a: &Position, b: &Position| a.offset == b.offset;
+                match inner.as_struct() {
+                    Some(mut m) if !stmt.is_synthetic() && !expr.is_synthetic() && !(same(&stmt.start, &expr.start) && same(&stmt.end, &expr.end)) => {
+                        m.insert("statementStart".to_string(), self.pos(stmt.start.line, stmt.start.column, stmt.start.offset));
+                        m.insert("statementEnd".to_string(), self.pos(stmt.end.line, stmt.end.column, stmt.end.offset));
+                        CfmlValue::strukt(m)
+                    }
+                    _ => inner,
+                }
+            }
             Statement::Assignment(a) => {
                 let tl = &a.target_location;
                 let left = match &a.target {
@@ -316,10 +449,12 @@ impl AstValue {
                     ("extends", c.extends.as_deref().map(s).unwrap_or(CfmlValue::Null)),
                     ("implements", arr(c.implements.iter().map(|i| s(i)))),
                     ("accessors", CfmlValue::Bool(c.accessors)),
+                    ("attributes", self.source_attributes(&c.source_attributes)),
                     ("properties", arr(c.properties.iter().map(|p| self.node("PropertyDeclaration", &p.location, vec![
                         ("name", s(&p.name)),
                         ("propertyType", p.prop_type.as_deref().map(s).unwrap_or(CfmlValue::Null)),
                         ("default", self.opt_expr(&p.default)),
+                        ("attributes", self.source_attributes(&p.source_attributes)),
                     ])))),
                     ("functions", arr(c.functions.iter().map(|f| self.function(f)))),
                     ("body", self.block(&c.body)),
@@ -386,10 +521,24 @@ impl AstValue {
                 ("object", self.expr(&a.array)),
                 ("property", self.expr(&a.index)),
             ]),
+            Expression::UnaryOp(u) if self.negative_literal(u).is_some() => self.negative_literal(u).unwrap(),
+            // `++x` / `--x` are an `UpdateExpression` like `x++` / `x--` (contract word
+            // `ast-update-expression-node`: all four increments are that node; Lucee 7.0 says
+            // `UnaryExpression`, 7.1 / 8.0 `UpdateExpression`). `prefix` tells them apart.
+            Expression::UnaryOp(u) if matches!(u.operator, UnaryOpType::PrefixIncrement | UnaryOpType::PrefixDecrement) => {
+                self.node("UpdateExpression", &u.location, vec![
+                    ("operator", s(if matches!(u.operator, UnaryOpType::PrefixIncrement) { "++" } else { "--" })),
+                    ("prefix", CfmlValue::Bool(true)),
+                    ("argument", self.expr(&u.operand)),
+                ])
+            }
             Expression::UnaryOp(u) => self.node("UnaryExpression", &u.location, vec![
                 ("operator", s(match u.operator {
+                    // Not `PLUS`: that is the binary operator (and Lucee's spelling of `++`).
+                    UnaryOpType::Plus => "UNARY_PLUS",
                     UnaryOpType::Minus => "NEGATE",
                     UnaryOpType::Not => "NOT",
+                    // Handled by the `UpdateExpression` arm above.
                     UnaryOpType::PrefixIncrement => "++",
                     UnaryOpType::PrefixDecrement => "--",
                 })),
@@ -475,10 +624,15 @@ fn ast_from_source_inner(source: &str, tag: bool) -> Result<CfmlValue, String> {
         // Tag mode reports the tag tree (`CFMLTag` nodes), as Lucee does.
         return AstValue::new(source).tag_program(source);
     }
-    let program = if source.contains(crate::tag_parser::FENCE) {
-        crate::tag_ast::parse_script(source, "").map_err(|f| f.0)?
-    } else {
-        crate::parser::Parser::new(source.to_string()).parse().map_err(|e| e.message)?
-    };
-    Ok(AstValue::new(source).program(&program, "script"))
+    let (program, tags) = crate::script_tag::collect(|| -> Result<Program, String> {
+        Ok(if source.contains(crate::tag_parser::FENCE) {
+            crate::tag_ast::parse_script(source, "").map_err(|f| f.0)?
+        } else {
+            crate::parser::Parser::new(source.to_string()).parse().map_err(|e| e.message)?
+        })
+    });
+    let program = program?;
+    let av = AstValue::new(source);
+    av.add_script_tags(tags);
+    Ok(av.program(&program, "script"))
 }

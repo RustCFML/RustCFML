@@ -990,6 +990,11 @@ A failure in the tag's body is not the handler's: the body runs in the caller.
 Every frame also has Lucee's `type` (`cfml`) and, when the template can be read,
 `codePrintPlain` / `codePrintHTML`: the failing line and two either side.
 
+**`astFromString` / `astFromPath`.** In tag mode every `cf` tag reports
+`isBuiltIn: true`, as on Lucee (whose own `cfpdf` is an extension tag too). A tag
+that a loaded extension provides additionally carries `extension`, the name of
+the module that does.
+
 ## Writing files
 
 The engine remembers which paths exist, including which do not, and which
