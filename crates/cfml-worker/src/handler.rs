@@ -10,7 +10,7 @@ use crate::WorkerConfig;
 use cfml_codegen::compiler::CfmlCompiler;
 use cfml_common::dynamic::{CfmlValue, ValueMap};
 use cfml_common::vfs::Vfs;
-use cfml_compiler::{parser::Parser, tag_parser};
+
 use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
 use cfml_vm::web::resolve_file;
 use cfml_vm::{ApplicationStore, CfmlVirtualMachine, MemoryApplicationStore, MemoryStore, ServerState, SessionStore};
@@ -301,15 +301,8 @@ pub(crate) fn run_cfml(
         .read_to_string(file_path)
         .map_err(|e| format!("read {file_path}: {e}"))?;
 
-    let processed = if tag_parser::has_cfml_tags(&source) {
-        tag_parser::tags_to_script(&source)
-    } else {
-        source
-    };
-
-    let ast = Parser::new(processed)
-        .parse()
-        .map_err(|e| format!("parse error [{}:{}] {}", e.line, e.column, e.message))?;
+    let ast = cfml_compiler::tag_ast::program_from_source(&source, file_path)
+        .map_err(|e| format!("parse error {e}"))?;
 
     let program = CfmlCompiler::new().compile(ast);
 

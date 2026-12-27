@@ -147,6 +147,34 @@ impl Parser {
         }
     }
 
+    /// Parse `source` as one expression (the condition of an `<cfif>`, say).
+    /// Anything left over after the expression is an error.
+    pub fn parse_expression_source(source: String) -> Result<Expression, ParseError> {
+        let mut p = Self::new(source);
+        for tok in &p.tokens {
+            if let Token::Error(msg) = &tok.token {
+                return Err(ParseError {
+                    message: msg.clone(),
+                    line: tok.location.start.line as usize,
+                    column: tok.location.start.column as usize,
+                });
+            }
+        }
+        if p.is_at_end() {
+            return Err(ParseError { message: "Expected an expression".to_string(), line: 1, column: 1 });
+        }
+        let expr = p.parse_expression()?;
+        if !p.is_at_end() {
+            let loc = p.current_location();
+            return Err(ParseError {
+                message: format!("Unexpected {:?} after expression", p.peek(0)),
+                line: loc.start.line as usize,
+                column: loc.start.column as usize,
+            });
+        }
+        Ok(expr)
+    }
+
     pub fn parse(&mut self) -> Result<Program, ParseError> {
         // Surface any lexer error token at its own (correct) location before
         // the grammar trips over it and reports a misleading downstream error

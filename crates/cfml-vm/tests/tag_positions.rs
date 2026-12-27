@@ -40,7 +40,23 @@ fn to_script(source: &str, path: &str) -> String {
 fn reported_lines(source: &str, path: &str) -> BTreeMap<String, usize> {
     let script = to_script(source, path);
     let ast = Parser::new(script).parse().expect("parse");
-    let program = CfmlCompiler::new().compile(ast);
+    lines_of(CfmlCompiler::new().compile(ast))
+}
+
+/// Same, through the tag front-end (falling back to the preprocessor for what
+/// it does not take on).
+fn reported_lines_front_end(source: &str, path: &str) -> BTreeMap<String, usize> {
+    // The front-end only sees what the VM would send through the tag path.
+    let tag_path = tag_parser::has_cfml_tags(source) || path.to_lowercase().ends_with(".cfm");
+    match tag_path.then(|| cfml_compiler::tag_ast::parse_template(source, path)) {
+        Some(Ok(ast)) => lines_of(CfmlCompiler::new().compile(ast)),
+        // A fixture the front-end refuses would pass this test on the old path.
+        Some(Err(e)) => panic!("{path}: the front-end did not take it on: {}", e.0),
+        None => reported_lines(source, path),
+    }
+}
+
+fn lines_of(program: cfml_codegen::BytecodeProgram) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     for func in &program.functions {
         let mut line = 0usize;
@@ -132,4 +148,26 @@ fn tag_pipeline_positions_ratchet() {
         fixed.is_empty(),
         "these probes are now exact — remove them from known_drift.txt: {fixed:?}"
     );
+}
+
+/// The tag front-end must put every probe on its own line; there is no ratchet
+/// list for it.
+#[test]
+fn tag_front_end_positions_are_exact() {
+    let dir = fixtures_dir();
+    let mut drift = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let f = e.unwrap().path();
+        if !matches!(f.extension().and_then(|e| e.to_str()), Some("cfm" | "cfc")) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&f).unwrap();
+        let got = reported_lines_front_end(&source, &f.to_string_lossy());
+        for (probe, want) in source_lines(&source) {
+            if got.get(&probe) != Some(&want) {
+                drift.push(format!("{}:{probe} want {want} got {:?}", f.file_name().unwrap().to_string_lossy(), got.get(&probe)));
+            }
+        }
+    }
+    assert!(drift.is_empty(), "front-end position drift: {drift:#?}");
 }

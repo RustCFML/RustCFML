@@ -8,13 +8,15 @@
 pub const MARK_START: char = '\u{FDD0}';
 /// Closes a source mark.
 pub const MARK_END: char = '\u{FDD1}';
+/// Stands in for a template element's body while the lowering builds a wrapper.
+pub const BODY_MARK: char = '\u{FDD2}';
 
 /// `source` with the characters this module uses as in-band markers replaced by
 /// U+FFFD (one char for one char, so offsets are unchanged).
 pub fn neutralize_marks(source: &str) -> std::borrow::Cow<'_, str> {
-    if source.contains([MARK_START, MARK_END]) {
+    if source.contains([MARK_START, MARK_END, BODY_MARK]) {
         std::borrow::Cow::Owned(
-            source.chars().map(|c| if matches!(c, MARK_START | MARK_END) { '\u{FFFD}' } else { c }).collect(),
+            source.chars().map(|c| if matches!(c, MARK_START | MARK_END | BODY_MARK) { '\u{FFFD}' } else { c }).collect(),
         )
     } else {
         std::borrow::Cow::Borrowed(source)
