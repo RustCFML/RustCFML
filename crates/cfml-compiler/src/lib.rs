@@ -8,6 +8,7 @@
 // re-exported at their old paths.
 pub use cfml_ast::{ast, decl, tag_build};
 pub use cfml_script::{lexer, parser, token};
+pub mod ast_value;
 pub mod param_meta;
 pub use cfml_tags::{tag_ast, tag_parser};
 

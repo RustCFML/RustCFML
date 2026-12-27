@@ -183,3 +183,22 @@ fn offsets_count_chars_across_crlf_and_non_bmp_text() {
     assert_eq!(set.start.offset, 1);
     assert_eq!((set.start.line, set.start.column), (1, 2));
 }
+
+#[test]
+fn ast_functions_refuse_taglib_imports_and_huge_sources() {
+    use cfml_compiler::ast_value::{ast_from_source, MAX_AST_SOURCE};
+    let e = ast_from_source("<cfimport taglib=\"/etc\" prefix=\"x\"><cfset a=1>", "s.cfm", true).unwrap_err();
+    assert!(e.contains("cfimport"), "{e}");
+    let big = " ".repeat(MAX_AST_SOURCE + 1);
+    assert!(ast_from_source(&big, "s.cfm", true).is_err());
+    assert!(ast_from_source("<cfset a=1>", "s.cfm", true).is_ok());
+}
+
+#[test]
+fn tag_mode_yields_cfmltag_nodes() {
+    use cfml_compiler::ast_value::ast_from_source;
+    let v = ast_from_source("<cfif a>b<cfelse>c</cfif>", "t.cfm", true).unwrap();
+    let dump = format!("{v:?}");
+    assert!(dump.contains("CFMLTag") && dump.contains("cfelse") && !dump.contains("IfStatement"), "{dump}");
+    assert!(ast_from_source("<cfif a>", "t.cfm", true).is_err(), "an unclosed cfif is an error");
+}
