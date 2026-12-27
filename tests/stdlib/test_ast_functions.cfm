@@ -134,7 +134,8 @@ assert("end: break", astStmtText("break;"), "break;");
 assert("end: continue", astStmtText("continue;"), "continue;");
 assert("end: throw", astStmtText("throw ""x"";"), "throw ""x"";");
 assert("end: throw( ) call ends at the paren", astStmtText("throw( a=1, b=2 );"), "throw( a=1, b=2 )");
-assert("end: cfthrow( ) call ends at the paren", astStmtText("cfthrow( message=""m"" );"), "cfthrow( message=""m"" )");
+// Accepted quirk: Lucee reads cfthrow( ) as a CFMLTag whose extent takes the `;`.
+assert("end: cfthrow( ) call extent", astStmtText("cfthrow( message=""m"" );"), "cfthrow( message=""m"" )" & (isRustCFML() ? "" : ";"));
 assert("end: include", astStmtText("include ""f"";"), "include ""f"";");
 assert("end: abort", astStmtText("abort;"), "abort;");
 assert("end: exit", astStmtText("exit;"), "exit;");
@@ -265,8 +266,12 @@ assert("07: no UnaryExpression (no lowered !isDefined)", arrayLen(astTagNodes(ta
 assert("07: extent from the first attribute through the semicolon", astTagText(tsrc, tparams[1]), "name=""url.page"" default=""1"";");
 tlits = astTagNodes(tparams[1], "StringLiteral");
 assert("07: two StringLiteral values under the tag", arrayLen(tlits), 2);
-assert("07: their extents are the two quoted strings", astTagText(tsrc, tlits[1]) & "," & astTagText(tsrc, tlits[2]), """url.page"",""1""");
-assert("07: Attribute children are positioned", astTagText(tsrc, tparams[1].attributes[2]), "default=""1""");
+// Lucee lists a tag's attributes in its own order, so the order is not asserted.
+assert("07: their extents are the two quoted strings", listSort(astTagText(tsrc, tlits[1]) & "," & astTagText(tsrc, tlits[2]), "text"), """1"",""url.page""");
+// Lucee's Attribute nodes carry no start/end.
+if (isRustCFML()) {
+	assert("07: Attribute children are positioned", astTagText(tsrc, tparams[1].attributes[2]), "default=""1""");
+}
 // script mode: lock keeps its body, thread keeps action=, setting / abort / exit / location are tags
 function astTagOf(src) { return astFromString(src, "script").body[1]; }
 t1 = astTagOf("lock name=""l"" timeout=5 { x = 1; }");
