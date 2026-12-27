@@ -78,6 +78,53 @@ impl<'a> TagTree<'a> {
         Ok(self.av.expr(&e))
     }
 
+    /// The expression of a `<cfset>`. `<cfset var x = 1>` is not an expression
+    /// in the script grammar, so the `var` is read here: Lucee's node is the
+    /// assignment with `declaration: "var"`, its target a `LOCAL.x` member
+    /// expression of `origin: "var"`.
+    fn set_expression(&self, text: &str, at: usize) -> Result<CfmlValue, String> {
+        let is_var = text.len() > 3 && text[..3].eq_ignore_ascii_case("var") && text[3..].starts_with(char::is_whitespace);
+        if !is_var {
+            return self.expression(text, at);
+        }
+        let rest = &text[3..];
+        // `<cfset var = {}>` / `<cfset var.a = 1>`: a variable named `var`.
+        if rest.trim_start().starts_with(['=', '.']) {
+            return self.expression(text, at);
+        }
+        let lead = rest.len() - rest.trim_start().len();
+        let value = self.expression(rest.trim_start(), at + 3 + rest[..lead].chars().count())?;
+        if let Some(st) = value.as_cfml_struct() {
+            if st.get("type").map(|t| t.as_string()).as_deref() == Some("AssignmentExpression") {
+                st.insert("declaration", s("var"));
+                if let Some(left) = st.get("left").filter(|l| l.as_cfml_struct().is_some()) {
+                    let ls = left.as_cfml_struct().unwrap();
+                    if ls.get("type").map(|t| t.as_string()).as_deref() == Some("Identifier") {
+                        // `var x` is the member `LOCAL.x`.
+                        let mut obj = ValueMap::default();
+                        obj.insert("type".to_string(), s("Identifier"));
+                        obj.insert("name".to_string(), s(if self.av.upper { "LOCAL" } else { "local" }));
+                        let mut m = ValueMap::default();
+                        for k in ["start", "end"] {
+                            if let Some(v) = ls.get(k) {
+                                m.insert(k.to_string(), v);
+                            }
+                        }
+                        m.insert("type".to_string(), s("MemberExpression"));
+                        m.insert("origin".to_string(), s("var"));
+                        m.insert("computed".to_string(), CfmlValue::Bool(false));
+                        m.insert("object".to_string(), CfmlValue::strukt(obj));
+                        m.insert("property".to_string(), left.clone());
+                        st.insert("left", CfmlValue::strukt(m));
+                    } else {
+                        ls.insert("origin", s("var"));
+                    }
+                }
+            }
+        }
+        Ok(value)
+    }
+
     fn nodes(&self, i: &mut usize, stop: Option<&str>, out: bool, depth: usize) -> Result<Vec<CfmlValue>, String> {
         if depth > MAX_DEPTH {
             return Err("tag nesting too deep".to_string());
@@ -178,7 +225,8 @@ impl<'a> TagTree<'a> {
             }
             let text: String = chars[name_end..body_end].iter().collect();
             let lead = text.len() - text.trim_start().len();
-            let value = self.expression(text.trim(), name_end + text[..lead].chars().count())?;
+            let at = name_end + text[..lead].chars().count();
+            let value = if full == "cfset" { self.set_expression(text.trim(), at)? } else { self.expression(text.trim(), at)? };
             let attr_name = if matches!(full, "cfif" | "cfelseif") { "condition" } else { "noname" };
             attributes.push(self.attribute(attr_name, value));
         } else {
