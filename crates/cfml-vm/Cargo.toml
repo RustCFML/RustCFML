@@ -87,6 +87,8 @@ uuid = { version = "1", features = ["v4", "js"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 
 [dev-dependencies]
+# The whole-file text conversion some tests assert on (see cfml-compiler's feature).
+cfml-compiler = { workspace = true }
 cfml-stdlib = { workspace = true, default-features = false }
 # Exercises the extension ABI from the module side, in-process: everything a
 # real `.rcx` does except the dlopen itself.

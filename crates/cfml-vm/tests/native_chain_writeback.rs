@@ -5,7 +5,6 @@ use cfml_codegen::{compiler::CfmlCompiler, BytecodeProgram};
 use cfml_common::dynamic::{CfmlNative, CfmlValue};
 use cfml_common::vfs::{EmbeddedFs, Vfs};
 use cfml_common::vm::{CfmlError, CfmlResult};
-use cfml_compiler::{parser::Parser, tag_parser};
 use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
 use cfml_vm::CfmlVirtualMachine;
 use std::collections::HashMap;
@@ -64,12 +63,7 @@ fn browser_new(_args: Vec<CfmlValue>) -> CfmlResult {
 
 fn compile_page(vfs: &Arc<dyn Vfs>, path: &str) -> BytecodeProgram {
     let source = vfs.read_to_string(path).unwrap();
-    let processed = if tag_parser::has_cfml_tags(&source) {
-        tag_parser::tags_to_script(&source)
-    } else {
-        source
-    };
-    let ast = Parser::new(processed).parse().unwrap();
+    let ast = cfml_compiler::tag_ast::program_from_source(&source, "index.cfm").unwrap();
     CfmlCompiler::new().compile(ast)
 }
 

@@ -24,6 +24,25 @@ pub fn char_len_at(source: &str, i: usize) -> usize {
     source[i..].chars().next().map_or(1, char::len_utf8)
 }
 
+/// Byte offset of the first tag island (a ``` fence) in `source` that is not
+/// inside a string or a comment, or `None`. Cheap for source with no fence at all.
+pub fn find_tag_island(source: &str) -> Option<usize> {
+    if !source.contains(FENCE) {
+        return None;
+    }
+    let mut i = 0;
+    while i < source.len() {
+        if let Some(end) = skip_script_literal(source, i) {
+            i = end;
+        } else if source[i..].starts_with(FENCE) {
+            return Some(i);
+        } else {
+            i += char_len_at(source, i);
+        }
+    }
+    None
+}
+
 /// Skip a CFScript string/comment without interpreting delimiters inside it.
 pub fn skip_script_literal(source: &str, start: usize) -> Option<usize> {
     let b = source.as_bytes();

@@ -23,7 +23,6 @@ use std::time::SystemTime;
 use cfml_codegen::{compiler::CfmlCompiler, BytecodeProgram};
 use cfml_common::dynamic::{CfmlValue, ValueMap};
 use cfml_common::vfs::{FileCursorOpts, RealFs, Vfs, VfsDirEntry, VfsFileChunks};
-use cfml_compiler::{parser::Parser, tag_parser};
 use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
 use cfml_vm::{CfmlMapping, CfmlVirtualMachine};
 
@@ -126,12 +125,7 @@ impl Vfs for CaseSensitiveFs {
 }
 
 fn compile_page(source: &str) -> BytecodeProgram {
-    let processed = if tag_parser::has_cfml_tags(source) {
-        tag_parser::tags_to_script(source)
-    } else {
-        source.to_string()
-    };
-    let ast = Parser::new(processed).parse().expect("parse");
+    let ast = cfml_compiler::tag_ast::program_from_source(source, "index.cfm").expect("parse");
     CfmlCompiler::new().compile(ast)
 }
 

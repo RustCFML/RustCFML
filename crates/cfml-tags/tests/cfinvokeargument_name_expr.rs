@@ -4,96 +4,84 @@
 //! key `"n"`, `x#n#` became `"xn"`, and nested double quotes inside `#...#`
 //! produced unparseable script (`"listFirst( key, "=" )"`).
 //!
-//! Keys are emitted as `("" & <expr>)` so a bare identifier from `#n#` is a
-//! computed key, not a literal struct-key name.
+//! Keys are built as `("" & <expr>)` so a bare identifier from `#n#` is a
+//! computed key, not a literal struct-key name. The front-end builds the call
+//! into the tree directly, so the tests read the tree, rendered back to a
+//! compact expression text.
 
-use cfml_tags::tag_parser::tags_to_script;
+use cfml_ast::ast::*;
+use cfml_tags::tag_ast::parse_template;
+
+fn render(e: &Expression) -> String {
+    match e {
+        Expression::Literal(l) => match &l.value {
+            LiteralValue::String(s) => format!("\"{s}\""),
+            other => format!("{other:?}"),
+        },
+        Expression::Identifier(i) => i.name.clone(),
+        Expression::BinaryOp(b) if matches!(b.operator, BinaryOpType::Concat) => {
+            format!("({} & {})", render(&b.left), render(&b.right))
+        }
+        Expression::FunctionCall(c) => {
+            format!("{}({})", render(&c.name), c.arguments.iter().map(render).collect::<Vec<_>>().join(", "))
+        }
+        other => format!("?{other:?}"),
+    }
+}
+
+/// The (key, value) pairs of the argument struct `<cfinvoke>` is called with.
+fn arguments(src: &str) -> Vec<(String, String)> {
+    let program = parse_template(src, "t.cfm").expect("front-end handles it");
+    let Some(CfmlNode::Statement(Statement::Expression(stmt))) = program.statements.into_iter().next() else {
+        panic!("no statement");
+    };
+    let Expression::BinaryOp(assign) = stmt.expr else { panic!("not an assignment") };
+    let Expression::FunctionCall(call) = *assign.right else { panic!("not a call") };
+    let Some(Expression::Struct(s)) = call.arguments.get(2) else { panic!("no argument struct") };
+    s.pairs.iter().map(|(k, v)| (render(k), render(v))).collect()
+}
+
+fn one(name: &str, value: &str) -> (String, String) {
+    let src = format!(r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="{name}" value="{value}"></cfinvoke>"##);
+    let mut pairs = arguments(&src);
+    assert_eq!(pairs.len(), 1, "{src}");
+    pairs.remove(0)
+}
 
 #[test]
 fn static_name_still_string_key() {
-    let s = tags_to_script(
-        r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="a" value="1"></cfinvoke>"##,
-    );
-    assert!(
-        s.contains(r#"("" & "a"): "1""#),
-        "static name must stay a string-key expression: {s}"
-    );
+    assert_eq!(one("a", "1"), (r#"("" & "a")"#.into(), r#""1""#.into()));
 }
 
 #[test]
 fn dollar_name_still_string_key() {
-    let s = tags_to_script(
-        r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="$" value="#scope#"></cfinvoke>"##,
-    );
-    assert!(
-        s.contains(r#"("" & "$"): scope"#),
-        "literal $ name must remain a string key with value as expression: {s}"
-    );
+    assert_eq!(one("$", "#scope#"), (r#"("" & "$")"#.into(), "scope".into()));
 }
 
 #[test]
 fn name_hash_variable_evaluates() {
-    let s = tags_to_script(
-        r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="#n#" value="1"></cfinvoke>"##,
-    );
-    assert!(
-        s.contains(r#"("" & n): "1""#),
-        "name=\"#n#\" must evaluate n, not use literal key \"n\": {s}"
-    );
-    assert!(
-        !s.contains("\"n\":"),
-        "must not emit a quoted literal key \"n\": {s}"
-    );
+    // The key is the variable `n`, not the literal key "n".
+    assert_eq!(one("#n#", "1"), (r#"("" & n)"#.into(), r#""1""#.into()));
 }
 
 #[test]
 fn name_prefix_plus_interpolation_evaluates() {
-    let s = tags_to_script(
-        r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="x#n#" value="1"></cfinvoke>"##,
-    );
-    assert!(
-        s.contains(r#"("" & "x" & (n)): "1""#),
-        "name=\"x#n#\" must concatenate literal x with evaluated n: {s}"
-    );
-    assert!(
-        !s.contains("\"xn\""),
-        "must not collapse x#n# into literal key xn: {s}"
-    );
+    // `x#n#` concatenates the literal x with the evaluated n, not the key "xn".
+    assert_eq!(one("x#n#", "1"), (r#"(("" & "x") & n)"#.into(), r#""1""#.into()));
 }
 
 #[test]
 fn name_listfirst_single_quoted_delimiter_evaluates() {
-    let s = tags_to_script(
-        r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="#listFirst( key, '=' )#" value="1"></cfinvoke>"##,
-    );
-    assert!(
-        s.contains(r#"("" & listFirst( key, '=' )): "1""#),
-        "name expression must evaluate listFirst: {s}"
-    );
-    assert!(
-        !s.contains("\"listFirst"),
-        "expression must not be a quoted literal key: {s}"
-    );
+    assert_eq!(one("#listFirst( key, '=' )#", "1").0, r#"("" & listFirst(key, "="))"#);
 }
 
 #[test]
 fn name_listfirst_double_quoted_delimiter_evaluates() {
-    let s = tags_to_script(
-        r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="#listFirst( key, "=" )#" value="1"></cfinvoke>"##,
-    );
-    assert!(
-        s.contains(r#"("" & listFirst( key, "=" )): "1""#),
-        "nested double quotes inside #...# must survive as expression text: {s}"
-    );
+    // Nested double quotes inside `#...#` survive as expression text.
+    assert_eq!(one(r#"#listFirst( key, "=" )#"#, "1").0, r#"("" & listFirst(key, "="))"#);
 }
 
 #[test]
 fn value_with_nested_double_quotes_still_evaluates() {
-    let s = tags_to_script(
-        r##"<cfinvoke method="f" returnvariable="r"><cfinvokeargument name="b" value="#listLast( key, "=" )#"></cfinvoke>"##,
-    );
-    assert!(
-        s.contains(r#"("" & "b"): listLast( key, "=" )"#),
-        "value interpolation with nested quotes must keep working: {s}"
-    );
+    assert_eq!(one("b", r#"#listLast( key, "=" )#"#), (r#"("" & "b")"#.into(), r#"listLast(key, "=")"#.into()));
 }

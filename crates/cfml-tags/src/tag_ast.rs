@@ -1,25 +1,41 @@
 //! Tag front-end: builds the syntax tree of a template straight from its tags,
-//! with no round trip through generated CFScript (PR 5 of the tag-front-end /
-//! coverage train).
+//! with no round trip through generated CFScript for the file as a whole.
 //!
-//! This is a scaffold. It handles itself:
-//!   * template text            -> `__writeText("…")`
-//!   * `<!--- comments --->`    -> dropped
-//!   * `<cfset>`, `<cfreturn>`  -> the expression, parsed by the script parser
-//!   * `<cfif>`/`<cfelseif>`/`<cfelse>` -> a nested `If`, arms with their own locations
-//! Every other tag is *delegated*: its element (the open tag through the
-//! matching close tag, when there is one) is lowered by the existing tag
-//! lowering and parsed, and the statements are spliced in. Tags move from
-//! delegated to handled here one family at a time; the differential test in
-//! `cfml-vm/tests/tag_ast_diff.rs` holds the two paths to the same bytecode.
+//! `nodes` walks the tag stream and builds, itself: template text
+//! (`__writeText`), `<cfset>` / `<cfreturn>` / `<cfif>` / `<cftry>` / `<cfswitch>` /
+//! `<cfwhile>`, `<cfscript>` bodies (with their ```` ``` ```` tag islands),
+//! `<cfsavecontent>` / `<cfsilent>` / `<cflock>` / `<cfthread>` /
+//! `<cftransaction>`, plain `<cfoutput>`, the declarations (`<cffunction>` with its
+//! `<cfargument>`s, `<cfcomponent>`, `<cfproperty>`, `<cfinterface>`, `<cfstatic>`),
+//! custom tags, imported taglibs and extension tags, and every simple tag
+//! (`native.rs`). Positions are the template's own: every statement carries the
+//! location of the source it came from.
 //!
-//! Anything this front-end does not take on (a component, a taglib import, an
-//! unbalanced tag, a parse error) is a [`Fallback`]: the caller runs the old
-//! path, which then produces the same result or error it always did.
+//! A declaration is not written as text and re-parsed. The attributes of its tags
+//! are read into the specs of `decl.rs` — the same plain data the script parser
+//! gathers from `function`/`component`/`property` syntax — and built by the same
+//! builders, so what a declaration means (access and return-type precedence,
+//! metadata order, `extends`/`implements`, accessors, property attributes) is
+//! decided once. `tag_build.rs` holds the constructors for scaffolding: the one a
+//! transaction block shares with the script parser, and the loop shapes.
 //!
-//! Switched on with `RUSTCFML_TAG_AST=1`.
+//! The iterating shells are built the same way. `<cfloop>` in its forms and
+//! `<cfoutput query=...>` (grouped or not) are a protocol written as statements (a
+//! counted loop that picks its direction from the sign of a step evaluated once,
+//! a cursor walk with the query on the VM's query scope stack, a control break over
+//! collected row numbers, temporaries named after the tag's source offset). The
+//! constructors for each shape are in `tag_build.rs`; `tag_ast/loops.rs` reads the
+//! tag's attributes into the expressions they take, walks the body and places it.
+//! Every handler is total: an element the front-end cannot take (a value that does
+//! not parse, a result that is not a variable, a body tag with no closer) is a
+//! [`Fallback`], a compile error naming the template, the tag and its position
+//! (`tests/tag_errors.rs`).
+//!
+//! `cfml-vm/tests/tag_ast_golden.rs` pins the bytecode of every template of the
+//! test corpus; `tag_positions.rs` pins the source lines.
 
 use cfml_ast::ast::*;
+use cfml_ast::decl::*;
 use cfml_script::parser::Parser;
 use crate::tag_parser as tp;
 use cfml_source::position::SourceLocation;
@@ -46,16 +62,11 @@ fn fb<T>(why: impl Into<String>) -> Result<T, Fallback> {
     Err(Fallback(why.into()))
 }
 
-thread_local! {
-    static DELEGATED: std::cell::RefCell<std::collections::BTreeMap<String, usize>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+/// A body tag with no `</name>`: Lucee's wording.
+fn missing_end<T>(name: &str) -> Result<T, Fallback> {
+    fb(format!("No matching end tag found for tag [{name}]"))
 }
 
-/// How often each tag was delegated to the old lowering since the last call,
-/// by tag name. This is the to-do list for porting tags to the front-end.
-pub fn take_delegation_stats() -> std::collections::BTreeMap<String, usize> {
-    DELEGATED.with(|d| std::mem::take(&mut *d.borrow_mut()))
-}
 
 /// Parse CFML source of any kind into a program, positions in `source`: a tag
 /// template through the tag front-end (the preprocessor reports a malformed one),
@@ -63,6 +74,9 @@ pub fn take_delegation_stats() -> std::collections::BTreeMap<String, usize> {
 /// (the wasm and worker hosts).
 pub fn program_from_source(source: &str, path: &str) -> Result<Program, String> {
     if !tp::has_cfml_tags(source) {
+        if source.contains(tp::FENCE) {
+            return parse_script(source, path).map_err(|f| f.compile_message(path));
+        }
         return Parser::new(source.to_string())
             .parse()
             .map_err(|e| format!("Parse error in '{path}' [line {}, col {}]: {}", e.line, e.column, e.message));
@@ -76,24 +90,57 @@ pub fn parse_template(source: &str, path: &str) -> Result<Program, Fallback> {
     // Source must not carry the characters the lowering uses as in-band markers.
     let source = &*tp::neutralize_marks(source);
     tp::frontend_session(source, path, || {
-        let tpl = Template { chars: source.chars().collect(), depth: std::cell::Cell::new(0) };
+        let tpl = Template::over(source);
         let mut i = 0;
         let (statements, stop) = tpl.nodes(&mut i, &[], false)?;
         if !matches!(stop, Stop::Eof) {
             return fb("unexpected stop at top level");
         }
-        if let Some(msg) = tp::take_preprocess_error() {
-            return fb(msg);
-        }
         let location = tp::location_of(0, tpl.chars.len());
-        Ok(Program { statements: statements.into_iter().map(CfmlNode::Statement).collect(), location })
+        let mut statements: Vec<CfmlNode> = statements.into_iter().map(CfmlNode::Statement).collect();
+        // Which components are template classes depends on the whole file.
+        Parser::resolve_template_classes(&mut statements).map_err(|e| parse_failure(&e))?;
+        Ok(Program { statements, location })
     })
 }
+
+/// Parse a script (a script component, or code to evaluate) that may hold tag
+/// islands, positions in `source`.
+pub fn parse_script(source: &str, path: &str) -> Result<Program, Fallback> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let source = &*tp::neutralize_marks(source);
+    tp::frontend_session(source, path, || {
+        let tpl = Template::over(source);
+        let statements = tpl.script_range(0, tpl.chars.len(), false)?;
+        let location = tp::location_of(0, tpl.chars.len());
+        let mut statements: Vec<CfmlNode> = statements.into_iter().map(CfmlNode::Statement).collect();
+        // Which components are template classes depends on the whole file.
+        Parser::resolve_template_classes(&mut statements).map_err(|e| parse_failure(&e))?;
+        Ok(Program { statements, location })
+    })
+}
+
+mod loops;
+mod native;
 
 struct Template {
     chars: Vec<char>,
     /// Current `nodes` nesting.
     depth: std::cell::Cell<usize>,
+    /// True while the members of a `<cfcomponent>` are being read, where a
+    /// `<cffunction>` / `<cfproperty>` is a member of the component.
+    in_component: std::cell::Cell<bool>,
+    /// Where the part of the source being read ends, while a range inside a
+    /// tag's body is (`usize::MAX` for the whole template).
+    limit: std::cell::Cell<usize>,
+    /// The `<cfproperty>` members read so far for the component being built.
+    properties: std::cell::RefCell<Vec<Property>>,
+    /// The statements of the `<cfstatic>` blocks read so far for it.
+    static_body: std::cell::RefCell<Vec<Statement>>,
+    /// Statements already built for a nested `<cfloop>`/`<cfoutput>` of a grouped
+    /// tag, by the offset of its open tag, with where its closer ends: the walk of
+    /// the grouped body puts them where that tag stands (see `group_level`).
+    detail_slots: std::cell::RefCell<std::collections::HashMap<usize, (Vec<Statement>, usize)>>,
 }
 
 /// Why `nodes` stopped.
@@ -110,8 +157,20 @@ fn is_tag_name_char(c: char) -> bool {
 }
 
 impl Template {
+    fn over(source: &str) -> Self {
+        Template {
+            chars: source.chars().collect(),
+            depth: std::cell::Cell::new(0),
+            in_component: std::cell::Cell::new(false),
+            limit: std::cell::Cell::new(usize::MAX),
+            properties: Default::default(),
+            static_body: Default::default(),
+            detail_slots: Default::default(),
+        }
+    }
+
     fn len(&self) -> usize {
-        self.chars.len()
+        self.chars.len().min(self.limit.get())
     }
 
     fn comment_open_at(&self, i: usize) -> bool {
@@ -141,7 +200,7 @@ impl Template {
     }
 
     fn parse_script(&self, script: String) -> Result<Vec<Statement>, Fallback> {
-        let program = Parser::new(script).parse().map_err(|e| parse_failure(&e))?;
+        let program = Parser::new(script).parse_unresolved().map_err(|e| parse_failure(&e))?;
         Ok(program
             .statements
             .into_iter()
@@ -214,16 +273,11 @@ impl Template {
                     p += 1;
                 }
                 let full: String = chars[start + if closing { 2 } else { 1 }..p].iter().collect();
-                let open_end = tp::find_tag_end(chars, p, len);
-                let end = if closing {
-                    open_end
-                } else {
-                    match tp::find_closing_tag(chars, open_end, len, &full) {
-                        Some(close) => tp::find_tag_end(chars, close, len),
-                        None => open_end,
-                    }
-                };
-                self.delegate_range(i, start, end, &full, out, &mut stmts)?;
+                let key = if closing { format!("/{}", full.to_lowercase()) } else { full.to_lowercase() };
+                if stops.contains(&key.as_str()) {
+                    return Ok((stmts, if closing { Stop::Close { name_end: p } } else { Stop::Open { name: full.to_lowercase(), start, name_end: p } }));
+                }
+                self.imported_tag(i, start, p, &full, closing, out, &mut stmts)?;
                 continue;
             }
             if chars[*i] == '<' && tp::is_cf_tag_start(chars, *i, len) {
@@ -248,6 +302,7 @@ impl Template {
                     continue;
                 }
                 match name.as_str() {
+                    "cfloop" | "cfoutput" if self.take_detail(i, start, &mut stmts) => {}
                     "cfset" | "cfreturn" => {
                         let (body, tag_end) = tp::expr_tag_body(chars, name_end, len);
                         let mark = tp::mark_abs('F', start);
@@ -260,6 +315,7 @@ impl Template {
                         *i = tag_end;
                     }
                     "cfif" => stmts.push(self.if_statement(i, start, name_end, out)?),
+                    "cfwhile" => stmts.push(self.while_statement(i, start, name_end, out)?),
                     "cfelseif" | "cfelse" => return fb(format!("stray <{name}>")),
                     "cftry" => {
                         let (try_stmt, trailing) = self.try_statement(i, start, name_end, out)?;
@@ -287,32 +343,41 @@ impl Template {
                         *i = tp::find_tag_end(chars, ne, len);
                         stmts.extend(body);
                     }
-                    "cfsavecontent" | "cfsilent" | "cflock" | "cfloop" | "cfthread"
-                        if self.has_close(name_end, &name) && !self.is_grouped(name_end) =>
-                    {
-                        match self.wrapper(i, start, name_end, &name, out)? {
-                            Some(shell) => stmts.extend(shell),
-                            None => self.delegate(i, start, name_end, &name, out, &mut stmts)?,
-                        }
+                    "cfsavecontent" | "cfsilent" | "cflock" if self.has_close(name_end, &name) => {
+                        stmts.extend(self.capture_block(i, start, name_end, &name, out)?)
                     }
-                    "cfcomponent" | "cfinterface" if stops.is_empty() => {
-                        // Lucee ignores everything outside the top-level component
-                        // element: what came before is dropped, and so is what follows.
+                    "cfthread" if self.has_close(name_end, &name) => stmts.extend(self.thread_block(i, start, name_end)?),
+                    "cfloop" if self.has_close(name_end, &name) => stmts.extend(self.cfloop_block(i, start, name_end, out)?),
+                    "cfoutput" if self.has_close(name_end, &name) => stmts.extend(self.cfoutput_block(i, start, name_end)?),
+                    "cfcomponent" | "cfinterface" => {
                         if !self.has_close(name_end, &name) {
                             return fb(format!("No matching end tag found for tag [{name}]"));
                         }
-                        stmts.clear();
-                        self.delegate(i, start, name_end, &name, out, &mut stmts)?;
-                        *i = len;
+                        let decl = if name == "cfcomponent" { self.component(start, name_end)? } else { self.interface(start, name_end)? };
+                        if stops.is_empty() {
+                            // Lucee ignores everything outside the top-level
+                            // component element: what came before is dropped, and
+                            // so is what follows.
+                            stmts.clear();
+                            stmts.push(decl);
+                            *i = len;
+                        } else {
+                            stmts.push(decl);
+                            *i = self.element_end(name_end, &name);
+                        }
                     }
-                    "cfscript" if self.plain_cfscript(start, name_end).is_some() => {
-                        let (body_start, body_end, close_end) = self.plain_cfscript(start, name_end).unwrap();
-                        let body: String = chars[body_start..body_end].iter().collect();
-                        // The body is original source: positions count on from its start.
-                        stmts.extend(self.parse_script(format!("{}{body}", tp::mark_abs('R', body_start)))?);
+                    "cfscript" => {
+                        let (body_start, body_end, close_end) = self.cfscript_extent(name_end)?;
+                        // The body is original source: positions count on from its
+                        // start, and a tag island in it is read by the front-end.
+                        stmts.extend(self.script_range(body_start, body_end, out)?);
                         *i = close_end;
                     }
-                    _ => self.delegate(i, start, name_end, &name, out, &mut stmts)?,
+                    _ => {
+                        if !self.native(i, start, name_end, &name, out, &mut stmts)? {
+                            self.unbuilt(&name)?
+                        }
+                    }
                 }
                 continue;
             }
@@ -340,85 +405,55 @@ impl Template {
         Ok((stmts, Stop::Eof))
     }
 
-    /// Hand one tag element to the old lowering and splice its statements in.
-    fn delegate(
-        &self,
-        i: &mut usize,
-        start: usize,
-        name_end: usize,
-        name: &str,
-        out: bool,
-        stmts: &mut Vec<Statement>,
-    ) -> Result<(), Fallback> {
-        let end = self.element_end(name_end, name);
-        self.delegate_range(i, start, end, name, out, stmts)
-    }
-
-    /// [`delegate`] for the element `start..end`.
-    fn delegate_range(
-        &self,
-        i: &mut usize,
-        start: usize,
-        end: usize,
-        name: &str,
-        out: bool,
-        stmts: &mut Vec<Statement>,
-    ) -> Result<(), Fallback> {
-        DELEGATED.with(|d| *d.borrow_mut().entry(name.to_string()).or_default() += 1);
-        let fragment: String = self.chars[start..end].iter().collect();
-        let script = tp::lower_fragment(&fragment, start, out);
-        if let Some(msg) = tp::take_preprocess_error() {
-            return fb(msg);
+    /// A tag no builder took: a body tag whose closer is missing (Lucee refuses
+    /// to compile it), or a tag with no form here.
+    fn unbuilt(&self, name: &str) -> Result<(), Fallback> {
+        if matches!(
+            name,
+            "cfsavecontent" | "cfsilent" | "cflock" | "cfloop" | "cfswitch" | "cfstatic" | "cfmail" | "cfmarkdown" | "cfoutput" | "cftransaction"
+                | "cfwhile" | "cfthread"
+        ) {
+            return missing_end(name);
         }
-        stmts.extend(self.parse_script(script)?);
-        *i = end;
-        Ok(())
+        fb(format!("internal error: <{name}> has no builder"))
     }
 
-    /// A tag that wraps its body in generated code. The old lowering builds the
-    /// wrapper around a marker; the body is parsed natively and spliced in where
-    /// the marker sits. `None` when the wrapper does not hold the body exactly
-    /// once in a place we can splice (the caller then delegates the element).
-    fn wrapper(
-        &self,
-        i: &mut usize,
-        start: usize,
-        name_end: usize,
-        name: &str,
-        out: bool,
-    ) -> Result<Option<Vec<Statement>>, Fallback> {
+    /// `<cfwhile condition="…">…</cfwhile>`.
+    fn while_statement(&self, i: &mut usize, start: usize, name_end: usize, out: bool) -> Result<Statement, Fallback> {
         let (chars, len) = (&self.chars, self.len());
-        let open_end = tp::find_tag_end(chars, name_end, len);
-        let close = tp::find_closing_tag(chars, open_end, len, name).unwrap();
-        let close_end = tp::find_tag_end(chars, close, len);
-        let open: String = chars[start..open_end].iter().collect();
-        let fragment = format!("{open}{BODY_MARKER}</{name}>");
-        let script = tp::lower_fragment(&fragment, start, out);
-        if tp::take_preprocess_error().is_some() {
-            return Ok(None);
+        let (attrs, _, tag_end) = tp::parse_tag_attributes(chars, name_end, len);
+        if !self.has_close(name_end, "cfwhile") {
+            return missing_end("cfwhile");
         }
-        let mut shell = self.parse_script(script)?;
-        if count_markers(&shell) != 1 {
-            return Ok(None);
-        }
-        let body_out = if matches!(name, "cfsavecontent" | "cfloop") { out } else { false };
-        let mut j = open_end;
-        let (body, stop) = self.nodes(&mut j, &[&format!("/{name}")], body_out)?;
-        if !matches!(stop, Stop::Close { .. }) || j != close {
-            return fb(format!("<{name}> body did not end at its close tag"));
-        }
-        let mut body = Some(body);
-        if !splice_body(&mut shell, &mut body) || body.is_some() {
-            return Ok(None);
-        }
-        *i = close_end;
-        Ok(Some(shell))
+        let condition = tp::strip_hashes(&attrs.get("condition").cloned().unwrap_or_else(|| "true".to_string()));
+        let condition = self.expression(&condition, start)?;
+        let mut j = tag_end;
+        let (body, stop) = self.nodes(&mut j, &["/cfwhile"], out)?;
+        let Stop::Close { name_end: ce } = stop else { return missing_end("cfwhile") };
+        *i = tp::find_tag_end(chars, ce, len);
+        Ok(Statement::While(While { condition, body, location: tp::location_of(start, tag_end) }))
     }
 
-    /// `group=` loops lower their body together with the nested detail loop.
-    fn is_grouped(&self, name_end: usize) -> bool {
-        let (attrs, _, _) = tp::parse_tag_attributes(&self.chars, name_end, self.len());
-        attrs.keys().any(|k| k.eq_ignore_ascii_case("group"))
+    /// The elements of `from..to`, as statements.
+    fn range_nodes(&self, from: usize, to: usize, out: bool) -> Result<Vec<Statement>, Fallback> {
+        let was = self.limit.replace(to);
+        let mut j = from;
+        let walked = self.nodes(&mut j, &["/__range"], out);
+        self.limit.set(was);
+        let (body, stop) = walked?;
+        if !matches!(stop, Stop::Eof) {
+            return fb("range body stopped early");
+        }
+        Ok(body)
+    }
+
+    /// The statements built beforehand for the nested block of a grouped tag, if
+    /// the tag at `start` is that block: they stand for it, closer included.
+    fn take_detail(&self, i: &mut usize, start: usize, stmts: &mut Vec<Statement>) -> bool {
+        let Some((built, close_end)) = self.detail_slots.borrow_mut().remove(&start) else { return false };
+        stmts.extend(built);
+        *i = close_end;
+        true
     }
 
     fn has_close(&self, name_end: usize, name: &str) -> bool {
@@ -433,17 +468,91 @@ impl Template {
         attrs.keys().all(|k| k.eq_ignore_ascii_case("encodefor"))
     }
 
-    /// For a `<cfscript>` whose body the old lowering copies verbatim (no tag
-    /// island, and the closing tag is not hidden in a string or comment):
-    /// (body start, body end, end of the closing tag).
-    fn plain_cfscript(&self, _start: usize, name_end: usize) -> Option<(usize, usize, usize)> {
+    /// (body start, body end, end of the closing tag) of the `<cfscript>` whose
+    /// name ends at `name_end`. The end is the `</cfscript>` `script_end` finds,
+    /// which steps over strings, comments and tag islands (any may hold a literal
+    /// `</cfscript>`). Running it over the rest of the file copies the rest of the
+    /// file once per block, so the first `</cfscript>` is tried first and
+    /// accepted when the block has no fence and `script_end` agrees.
+    fn cfscript_extent(&self, name_end: usize) -> Result<(usize, usize, usize), Fallback> {
         let (chars, len) = (&self.chars, self.len());
         let tag_end = tp::find_tag_end(chars, name_end, len);
-        let end = tp::find_closing_tag(chars, tag_end, len, "cfscript")?;
-        let body: String = chars[tag_end..end].iter().collect();
-        let probe = format!("{body}</cfscript>");
-        (!body.contains(tp::FENCE) && tp::script_end(&probe, 0, 0) == Some(body.len()))
-            .then(|| (tag_end, end, tp::find_tag_end(chars, end, len)))
+        if let Some(end) = tp::find_closing_tag(chars, tag_end, len, "cfscript") {
+            let body: String = chars[tag_end..end].iter().collect();
+            let probe = format!("{body}</cfscript>");
+            if !body.contains(tp::FENCE) && tp::script_end(&probe, 0, 0) == Some(body.len()) {
+                return Ok((tag_end, end, tp::find_tag_end(chars, end, len)));
+            }
+        }
+        let remaining: String = chars[tag_end..len].iter().collect();
+        match tp::script_end(&remaining, 0, 0) {
+            Some(end_byte) => {
+                let end = tag_end + remaining[..end_byte].chars().count();
+                Ok((tag_end, end, tp::find_tag_end(chars, end, len)))
+            }
+            // Lucee/ACF reject this at compile time.
+            None => fb("Unclosed <cfscript> tag: missing </cfscript>"),
+        }
+    }
+
+    /// Script source `start..end` of the template, which may hold tag islands
+    /// (```` ```<cfset …>``` ````). Each island is read by the tag front-end and
+    /// put where it stands: the script is parsed with a placeholder statement
+    /// for it, and the placeholder replaced by the island's own statements.
+    fn script_range(&self, start: usize, end: usize, out: bool) -> Result<Vec<Statement>, Fallback> {
+        let text: String = self.chars[start..end].iter().collect();
+        let mut script = tp::mark_abs('R', start);
+        if !text.contains(tp::FENCE) {
+            script.push_str(&text);
+            return self.parse_script(script);
+        }
+        let chars_before = |byte: usize| start + text[..byte].chars().count();
+        let mut islands: Vec<(usize, usize)> = Vec::new();
+        let (mut i, mut copied) = (0, 0);
+        while i < text.len() {
+            if let Some(e) = tp::skip_script_literal(&text, i) {
+                i = e;
+                continue;
+            }
+            if text[i..].starts_with(tp::FENCE) {
+                script.push_str(&text[copied..i]);
+                let Some(e) = tp::tag_island_end(&text, i + tp::FENCE.len(), 0) else {
+                    let line = self.chars[..chars_before(i)].iter().filter(|c| **c == '\n').count() + 1;
+                    return fb(format!(
+                        "Unclosed tag island at line {line}: missing closing ``` (or nesting too deep)"
+                    ));
+                };
+                let after = e + tp::FENCE.len();
+                script.push_str(&format!(
+                    "__tag_island(\"{}\");{}",
+                    island_marker(islands.len()),
+                    tp::mark_abs('R', chars_before(after))
+                ));
+                islands.push((chars_before(i + tp::FENCE.len()), chars_before(e)));
+                i = after;
+                copied = i;
+            } else {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        script.push_str(&text[copied..]);
+        let mut stmts = self.parse_script(script)?;
+        for (k, (from, to)) in islands.iter().enumerate() {
+            let saved = self.limit.replace(*to);
+            let mut j = *from;
+            let walked = self.nodes(&mut j, &[], out);
+            self.limit.set(saved);
+            let (body, stop) = walked?;
+            if !matches!(stop, Stop::Eof) {
+                return fb("unexpected stop inside a tag island");
+            }
+            let mut body = Some(body);
+            if !splice_marker(&mut stmts, &island_marker(k), &mut body) {
+                return fb("a tag island stands where its statements cannot be placed");
+            }
+        }
+        hoist_component_members(&mut stmts);
+        Ok(stmts)
     }
 
     /// Where the element of the tag whose name ends at `name_end` ends: through
@@ -595,17 +704,94 @@ fn write_call(function: &str, text: String, location: SourceLocation) -> Stateme
 }
 
 
-/// Text no template contains; stands in for a wrapper tag's body while the old
-/// lowering builds the wrapper around it.
-const BODY_MARKER: &str = "\u{FDD2}BODY\u{FDD2}";
+/// Text the placeholder of tag island `k` carries.
+fn island_marker(k: usize) -> String {
+    format!("\u{FDD2}I{k}\u{FDD2}")
+}
 
-fn is_body_marker(stmt: &Statement) -> bool {
+/// A tag island may hold `<cffunction>` / `<cfproperty>` where the script is a
+/// component's body: they are members of the component, not statements of it.
+fn hoist_component_members(stmts: &mut [Statement]) {
+    for st in stmts.iter_mut() {
+        if let Statement::ComponentDecl(c) = st {
+            let comp = &mut c.component;
+            let body = std::mem::take(&mut comp.body);
+            for m in body {
+                match m {
+                    Statement::FunctionDecl(f) => comp.functions.push(f.func),
+                    other => comp.body.push(other),
+                }
+            }
+        }
+    }
+}
+
+fn is_marker_stmt(stmt: &Statement, marker: &str) -> bool {
     let Statement::Expression(e) = stmt else { return false };
     let Expression::FunctionCall(call) = &e.expr else { return false };
-    matches!(call.arguments.first(), Some(Expression::Literal(l)) if matches!(&l.value, LiteralValue::String(s) if s == BODY_MARKER))
+    matches!(call.arguments.first(), Some(Expression::Literal(l)) if matches!(&l.value, LiteralValue::String(s) if s == marker))
+}
+
+/// Replace the statement that writes `marker`, wherever the shell nests it, with `body`.
+fn splice_marker(stmts: &mut Vec<Statement>, marker: &str, body: &mut Option<Vec<Statement>>) -> bool {
+    if let Some(pos) = stmts.iter().position(|s| is_marker_stmt(s, marker)) {
+        let Some(b) = body.take() else { return false };
+        stmts.splice(pos..=pos, b);
+        return true;
+    }
+    for st in stmts.iter_mut() {
+        for b in child_bodies(st) {
+            if splice_marker(b, marker, body) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Mark every `if` and `try` in `stmts` as lowering scaffolding (not measured as
+/// a decision of the user's source). Used on what the old lowering produces for a
+/// tag that is not a decision of its own: a `cfparam` default test, a lock's
+/// acquire test.
+fn mark_generated(stmts: &mut Vec<Statement>) {
+    for st in stmts.iter_mut() {
+        match st {
+            Statement::If(f) => f.generated = true,
+            Statement::Try(t) => t.generated = true,
+            _ => {}
+        }
+        for b in child_bodies(st) {
+            mark_generated(b);
+        }
+    }
 }
 
 /// The statement lists nested directly inside `st`.
+/// The bodies of the closures an expression statement passes as call arguments
+/// (`__cfthread_run(name, function() { ... })`), or assigns.
+fn closure_bodies<'a>(e: &'a mut Expression, out: &mut Vec<&'a mut Vec<Statement>>) {
+    match e {
+        Expression::Closure(c) => out.push(&mut c.body),
+        Expression::FunctionCall(call) => {
+            for a in call.arguments.iter_mut() {
+                closure_bodies(a, out);
+            }
+        }
+        Expression::BinaryOp(b) => closure_bodies(&mut b.right, out),
+        Expression::Struct(st) => {
+            for (_, v) in st.pairs.iter_mut() {
+                closure_bodies(v, out);
+            }
+        }
+        Expression::Array(a) => {
+            for v in a.elements.iter_mut() {
+                closure_bodies(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn child_bodies(st: &mut Statement) -> Vec<&mut Vec<Statement>> {
     match st {
         Statement::If(f) => {
@@ -639,39 +825,39 @@ fn child_bodies(st: &mut Statement) -> Vec<&mut Vec<Statement>> {
             }
             v
         }
+        Statement::FunctionDecl(f) => vec![&mut f.func.body],
+        Statement::ComponentDecl(c) => {
+            let comp = &mut c.component;
+            let mut v: Vec<&mut Vec<Statement>> = comp.functions.iter_mut().map(|f| &mut f.body).collect();
+            v.push(&mut comp.body);
+            v.push(&mut comp.static_body);
+            v
+        }
+        Statement::InterfaceDecl(c) => c.interface.functions.iter_mut().map(|f| &mut f.body).collect(),
+        Statement::Expression(e) => {
+            let mut v = Vec::new();
+            closure_bodies(&mut e.expr, &mut v);
+            v
+        }
+        Statement::Assignment(a) => {
+            let mut v = Vec::new();
+            closure_bodies(&mut a.value, &mut v);
+            v
+        }
+        Statement::Return(r) => {
+            let mut v = Vec::new();
+            if let Some(e) = r.value.as_mut() {
+                closure_bodies(e, &mut v);
+            }
+            v
+        }
+        Statement::Var(d) => {
+            let mut v = Vec::new();
+            if let Some(e) = d.value.as_mut() {
+                closure_bodies(e, &mut v);
+            }
+            v
+        }
         _ => Vec::new(),
     }
-}
-
-fn count_markers(stmts: &[Statement]) -> usize {
-    // child_bodies needs `&mut`; count on a clone-free walk via a scratch copy.
-    let mut copy: Vec<Statement> = stmts.to_vec();
-    fn walk(v: &mut Vec<Statement>) -> usize {
-        let mut n = v.iter().filter(|s| is_body_marker(s)).count();
-        for st in v.iter_mut() {
-            for b in child_bodies(st) {
-                n += walk(b);
-            }
-        }
-        n
-    }
-    walk(&mut copy)
-}
-
-/// Replace the marker statement, wherever the wrapper nests it, with `body`.
-/// True when the marker was found.
-fn splice_body(stmts: &mut Vec<Statement>, body: &mut Option<Vec<Statement>>) -> bool {
-    if let Some(pos) = stmts.iter().position(is_body_marker) {
-        let Some(b) = body.take() else { return false };
-        stmts.splice(pos..=pos, b);
-        return true;
-    }
-    for st in stmts.iter_mut() {
-        for b in child_bodies(st) {
-            if splice_body(b, body) {
-                return true;
-            }
-        }
-    }
-    false
 }

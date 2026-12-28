@@ -22,7 +22,6 @@
 use cfml_codegen::compiler::CfmlCompiler;
 use cfml_common::dynamic::{CfmlValue, ValueMap};
 use cfml_common::vfs::{EmbeddedFs, Vfs};
-use cfml_compiler::{parser::Parser, tag_parser};
 use cfml_stdlib::builtins::{get_builtin_functions, get_builtins};
 use cfml_vm::{CfmlVirtualMachine, MemoryStore, ServerState, SessionStore};
 use std::collections::HashMap;
@@ -59,12 +58,7 @@ fn serve(page: &str) -> Served {
 
     let page_path = format!("{}/index.cfm", VROOT);
     let source = vfs.read_to_string(&page_path).unwrap();
-    let processed = if tag_parser::has_cfml_tags(&source) {
-        tag_parser::tags_to_script(&source)
-    } else {
-        source
-    };
-    let ast = Parser::new(processed).parse().unwrap();
+    let ast = cfml_compiler::tag_ast::program_from_source(&source, "index.cfm").unwrap();
     let program = CfmlCompiler::new().compile(ast);
 
     let mut server_state = ServerState::with_production(false);
