@@ -128,7 +128,7 @@ enum TagPair {
     /// `keep` is set (to the start call's location) for a capture whose text is
     /// page output held back only to be rewritten, not captured for a variable:
     /// `<cfprocessingdirective suppresswhitespace>`, opened by
-    /// `__cfsavecontent_start(true)`. A jump out of it writes what the body has
+    /// `__cfsavecontent_start("cfprocessingdirective", true)`. A jump out of it writes what the body has
     /// produced so far (collapsed), where a plain capture drops it.
     Capture { finally_depth: usize, try_depth: usize, keep: Option<SourceLocation> },
 }
@@ -6342,8 +6342,16 @@ impl CfmlCompiler {
                 Some(true) => self.tag_pair_stack.push(TagPair::Capture {
                     finally_depth: self.finally_stack.len(),
                     try_depth: self.open_tries.len(),
-                    // `__cfsavecontent_start(true)`: see `TagPair::Capture::keep`.
-                    keep: (!call.arguments.is_empty()).then_some(call.location),
+                    // A literal `true` argument (the second, after the tag key that
+                    // getBaseTagList reads) marks a kept capture: see
+                    // `TagPair::Capture::keep`.
+                    keep: call
+                        .arguments
+                        .iter()
+                        .any(|a| {
+                            matches!(a, Expression::Literal(Literal { value: LiteralValue::Bool(true), .. }))
+                        })
+                        .then_some(call.location),
                 }),
                 Some(false) => {
                     if matches!(self.tag_pair_stack.last(), Some(TagPair::Capture { .. })) {

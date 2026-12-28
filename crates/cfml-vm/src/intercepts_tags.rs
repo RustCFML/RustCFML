@@ -207,8 +207,9 @@ impl CfmlVirtualMachine {
         tag_vars.insert("thistag".to_string(), CfmlValue::strukt(this_tag));
         let tag_vars = CfmlStruct::new(tag_vars);
         self.base_tag_stack.push(BaseTagEntry {
-            name: format!("CF{}", tag.name.to_uppercase()),
-            tag_vars: tag_vars.clone(),
+            name: std::borrow::Cow::Owned(format!("CF{}", tag.name.to_uppercase())),
+            tag_vars: Some(tag_vars.clone()),
+            capture_depth: 0,
             stem: format!("cf{}", tag.name.to_lowercase()),
         });
         self.custom_tag_stack.push(CustomTagState {
@@ -367,5 +368,72 @@ impl CfmlVirtualMachine {
             self.pending_result_writeback.get_or_insert_with(Vec::new).extend(writes);
         }
         Ok(CfmlValue::Null)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tags in getBaseTagList()
+// ---------------------------------------------------------------------------
+//
+// Lucee lists a built-in tag while its body runs when the tag is a runtime
+// object (`<cfsavecontent>`, `<cfsilent>`, `<cflock>`, `<cftransaction>`,
+// `<cfprocessingdirective>`, and the body of `<cfquery>`, `<cfmail>` and
+// `<cfmailpart>`). Tags compiled inline (`<cfoutput>`, every `<cfloop>`,
+// `<cfif>`, `<cfswitch>`, `<cftry>`, `<cfscript>`, a function body, `<cfthread>`)
+// are never listed. They carry no data: `getBaseTagData()` skips them. See
+// docs/extension-tags-gaps.md for the probes.
+impl CfmlVirtualMachine {
+    /// The name Lucee lists for the built-in tag whose key a lowering passed to
+    /// `__cfsavecontent_start`, or `None` for an unlisted tag.
+    pub(crate) fn builtin_base_tag_name(key: &CfmlValue) -> Option<&'static str> {
+        let CfmlValue::String(k) = key else { return None };
+        Some(match k.as_str() {
+            "cfsavecontent" => "CFSAVECONTENT",
+            "cfsilent" => "CFSILENT",
+            "cfquery" => "CFQUERY",
+            "cfmail" => "CFMAIL",
+            "cfmailpart" => "CFMAILPART",
+            "cfprocessingdirective" => "CFPROCESSINGDIRECTIVE",
+            _ => return None,
+        })
+    }
+
+    /// How many open tags own an `attributes` scope: custom, `cfmodule` and
+    /// extension tags. A built-in entry (`<cflock>`, …) never does, so it must not
+    /// count when the engine decides whether `attributes` names a tag's scope or a
+    /// cfthread's.
+    pub(crate) fn data_base_tag_count(&self) -> usize {
+        self.base_tag_stack.iter().filter(|e| e.tag_vars.is_some()).count()
+    }
+
+    pub(crate) fn push_builtin_base_tag(&mut self, name: &'static str, capture_depth: usize) {
+        self.base_tag_stack.push(BaseTagEntry {
+            name: std::borrow::Cow::Borrowed(name),
+            tag_vars: None,
+            capture_depth,
+            stem: String::new(),
+        });
+    }
+
+    /// Remove the innermost built-in entry named `name` and anything left above
+    /// it (an inner tag a `break`/`continue` abandoned).
+    pub(crate) fn end_builtin_base_tag(&mut self, name: &str) {
+        if let Some(pos) = self
+            .base_tag_stack
+            .iter()
+            .rposition(|e| e.tag_vars.is_none() && e.capture_depth == 0 && e.name == name)
+        {
+            self.base_tag_stack.truncate(pos);
+        }
+    }
+
+    /// The capture whose buffer sat at `depth` ended: drop its entry, if it had one.
+    pub(crate) fn end_capture_base_tag(&mut self, depth: usize) {
+        if depth == 0 || self.base_tag_stack.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.base_tag_stack.iter().rposition(|e| e.capture_depth == depth) {
+            self.base_tag_stack.truncate(pos);
+        }
     }
 }

@@ -674,6 +674,62 @@ fn i6_no_ancestor_is_left_behind_by_a_throw_or_a_missing_tag() {
     assert!(r.contains("can't find base tag with name [cfdocument]"), "{r}");
 }
 
+#[test]
+fn i8_built_in_and_extension_tags_share_one_ancestry() {
+    // Lucee puts every runtime tag object on one stack: an extension tag inside
+    // <cflock> inside <cfsavecontent> lists all three, innermost first. The
+    // inline-compiled tags (cfoutput, cfloop, cfif) add nothing.
+    assert_eq!(
+        out(r##"<cfsavecontent variable="s"><cflock name="i8" timeout="5"><cfoutput><cfloop from="1" to="1" index="i"><cfif true><cfdocument name="d"><cfset seen=getBaseTagList()></cfdocument></cfif></cfloop></cfoutput></cflock></cfsavecontent><cfoutput>#seen#|#getBaseTagList()#</cfoutput>"##),
+        "CFDOCUMENT,CFLOCK,CFSAVECONTENT|"
+    );
+}
+
+#[test]
+fn i9_a_built_in_tag_is_listed_but_getbasetagdata_does_not_find_it() {
+    // getBaseTagData() only finds tags that carry data (custom and extension
+    // tags), as on Lucee: asking for an enclosing <cflock> throws.
+    let r = out(
+        r##"<cfscript>
+        lock name="i9" timeout="5" {
+            writeOutput("[" & getBaseTagList() & "]");
+            try { getBaseTagData("cflock"); } catch(any e) { writeOutput(e.message); }
+        }
+        </cfscript>"##,
+    );
+    assert_eq!(r, "[CFLOCK]can't find base tag with name [cflock]");
+}
+
+#[test]
+fn i10_a_return_out_of_a_built_in_tag_leaves_nothing_listed() {
+    assert_eq!(
+        out(r##"<cfscript>
+        function f() { lock name="i10" timeout="5" { savecontent variable="x" { return getBaseTagList(); } } }
+        writeOutput(f() & "|[" & getBaseTagList() & "]");
+        </cfscript>"##),
+        "CFSAVECONTENT,CFLOCK|[]"
+    );
+}
+
+#[test]
+fn i11_break_and_continue_out_of_a_lock_or_transaction_leave_nothing_listed() {
+    // Lucee leaks `CFTRANSACTION` onto the list for the rest of the request after
+    // a `cfbreak` out of a transaction; here the block's `finally` ends it. The
+    // tag form of <cflock> used to skip its end on break/continue/return (it
+    // ended the lock at the foot of the body and in a catch), so each `continue`
+    // left another CFLOCK behind; it is a try/finally now, like the script form.
+    let cases = [
+        r##"<cfloop from="1" to="3" index="j"><cflock name="i11a" timeout="5"><cfbreak></cflock></cfloop>"##,
+        r##"<cfloop from="1" to="3" index="j"><cflock name="i11b" timeout="5"><cfcontinue></cflock></cfloop>"##,
+        r##"<cfloop from="1" to="3" index="j"><cftransaction><cfbreak></cftransaction></cfloop>"##,
+        r##"<cfscript>for (i = 1; i <= 3; i++) { lock name="i11d" timeout="5" { continue; } }</cfscript>"##,
+        r##"<cfscript>for (i = 1; i <= 3; i++) { transaction { break; } }</cfscript>"##,
+    ];
+    for src in cases {
+        assert_eq!(out(&format!("{src}<cfoutput>[#getBaseTagList()#]</cfoutput>")), "[]", "{src}");
+    }
+}
+
 // ===========================================================================
 // 8. Policy, coverage, cache
 // ===========================================================================
