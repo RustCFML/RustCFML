@@ -43,6 +43,18 @@ pub struct SourceLocation {
 }
 
 impl SourceLocation {
+    /// The location of code that has no source text: scaffolding a front-end
+    /// generates around the program's own statements. Lines are 1-based, so
+    /// line 0 cannot be a real position; coverage and line tracking skip it.
+    pub const SYNTHETIC: Self = Self {
+        start: Position { line: 0, column: 0, offset: 0 },
+        end: Position { line: 0, column: 0, offset: 0 },
+    };
+
+    pub fn is_synthetic(&self) -> bool {
+        self.start.line == 0
+    }
+
     pub fn new(start: Position, end: Position) -> Self {
         Self { start, end }
     }
