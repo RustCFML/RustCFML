@@ -5,7 +5,7 @@
 //!
 //! ```bash
 //! RUSTCFML_MYSQL_TEST_URL='mysql://root:freeze@127.0.0.1:3306/preside_test' \
-//!   cargo test -p cfml-stdlib --features all-databases --test mysql_column_types
+//!   cargo test -p cfml-stdlib --features all-databases --test integration mysql_column_types
 //! ```
 
 #![cfg(feature = "mysql_db")]

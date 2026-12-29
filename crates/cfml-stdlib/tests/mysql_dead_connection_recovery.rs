@@ -12,7 +12,7 @@
 //!
 //! ```bash
 //! RUSTCFML_MYSQL_TEST_URL='mysql://root:pw@127.0.0.1:3306/db' \
-//!   cargo test -p cfml-stdlib --features all-databases --test mysql_dead_connection_recovery -- --test-threads=1
+//!   cargo test -p cfml-stdlib --features all-databases --test integration mysql_dead_connection_recovery -- --test-threads=1
 //! ```
 
 #![cfg(feature = "mysql_db")]

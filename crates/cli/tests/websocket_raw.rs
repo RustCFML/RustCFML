@@ -451,7 +451,7 @@ async fn whisper_relays_to_peers_without_running_cfml() {
 // this by `cfml-vm`'s `two_node_cluster_fan_out_and_presence` /
 // `broker_msg_round_trips_through_json` unit tests; this exercises the *real
 // transport + cli wiring*. Run it explicitly:
-//   cargo test -p rustcfml-cli --features cluster --test websocket_raw -- --ignored
+//   cargo test -p rustcfml-cli --features cluster --test integration websocket_raw -- --ignored
 #[cfg(feature = "cluster")]
 fn start_cluster_node(
     gossip: common::PortReservation,

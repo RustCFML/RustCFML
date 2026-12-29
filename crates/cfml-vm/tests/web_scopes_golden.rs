@@ -7,7 +7,7 @@
 //! changed nothing a CFML page can observe (the order of `cgi` keys is visible
 //! through `structKeyList` / `writeDump`; header casing is kept in the headers
 //! struct). Regenerate deliberately with `UPDATE_GOLDEN=1 cargo test -p cfml-vm
-//! --test web_scopes_golden`.
+//! --test integration web_scopes_golden`.
 
 use cfml_common::dynamic::{CfmlValue, ValueMap};
 use cfml_vm::web::{build_web_scopes, RequestBody};

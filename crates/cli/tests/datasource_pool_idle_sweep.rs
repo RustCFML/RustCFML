@@ -18,7 +18,7 @@
 //! Live test, gated on RUSTCFML_TEST_PG_URL like the CFML PostgreSQL suites:
 //!   docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:16
 //!   RUSTCFML_TEST_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres \
-//!     cargo test -p rustcfml-cli --test datasource_pool_idle_sweep
+//!     cargo test -p rustcfml-cli --test integration datasource_pool_idle_sweep
 
 use std::fs::File;
 use std::io::{Read, Write};

@@ -15,7 +15,7 @@
 //!
 //! ```bash
 //! RUSTCFML_MYSQL_TEST_URL='mysql://root:freeze@127.0.0.1:3306/masa' \
-//!   cargo test -p cfml-stdlib --features all-databases --test mysql_session_var_persistence
+//!   cargo test -p cfml-stdlib --features all-databases --test integration mysql_session_var_persistence
 //! ```
 
 #![cfg(feature = "mysql_db")]
