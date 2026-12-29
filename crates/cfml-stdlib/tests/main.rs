@@ -25,3 +25,35 @@ mod mysql_load_data_infile;
 mod mysql_query_timeout;
 mod mysql_session_var_persistence;
 mod mysql_tls;
+
+/// A file under `tests/` runs only if it is a module above or its own
+/// `[[test]]` target in Cargo.toml (`autotests = false`). This fails when one
+/// is neither, so a new test file cannot be silently left out.
+#[test]
+fn every_test_file_is_listed() {
+    let main = include_str!("main.rs");
+    let manifest = include_str!("../Cargo.toml");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut unlisted = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("tests directory").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("rs") {
+            continue;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        if stem == "main" {
+            continue;
+        }
+        let is_module = main.lines().any(|l| l.trim() == format!("mod {stem};"));
+        let is_target = manifest.contains(&format!("\"tests/{stem}.rs\""));
+        if !is_module && !is_target {
+            unlisted.push(stem);
+        }
+    }
+    unlisted.sort();
+    assert!(
+        unlisted.is_empty(),
+        "tests/*.rs not run by any target: {unlisted:?}. Add `mod <name>;` to tests/main.rs, \
+         or a [[test]] entry in Cargo.toml if the file needs its own process."
+    );
+}
