@@ -29,6 +29,9 @@
 //! re-record after a deliberate engine change (below) and commit the result.
 //! Rows are refreshed by `BLESS_ONLY`/`BLESS` (which also rewrite the source hash).
 //!
+//! Only files git tracks are in the corpus, so untracked local files under
+//! those directories are neither compared nor recorded.
+//!
 //! `<cfinclude>` is a runtime call, so an included file never changes another
 //! template's bytecode. The one input read at compile time besides the template is
 //! the `.tld` of a `<cfimport taglib=...>` directory (it maps a tag name to a
@@ -72,7 +75,8 @@
 //! attribute helpers), so two compilations of the SAME source differ. Such a
 //! template is recorded with a `J` (found by compiling it repeatedly when
 //! recording) and is held to its order-independent hash, the hash of the sorted
-//! instruction lines; every other row is held to the ordered one.
+//! instruction lines (its ordered column is recorded as `-`); every other row is
+//! held to the ordered one.
 
 use cfml_codegen::{compiler::CfmlCompiler, BytecodeOp, BytecodeProgram};
 use cfml_compiler::{parser::Parser, tag_parser};
@@ -222,6 +226,12 @@ fn current(detect_jitter: bool) -> (Vec<Row>, usize) {
     for dir in ["tests", "examples", "bench"] {
         collect(&repo.join(dir), &mut files);
     }
+    // Only files git tracks: a developer's untracked experiments under these
+    // directories are not part of the corpus and must not be recorded. Outside a
+    // git checkout (a source archive) every file found is used.
+    if let Some(tracked) = tracked_files(&repo) {
+        files.retain(|f| f.canonicalize().is_ok_and(|c| tracked.contains(&c)));
+    }
     files.sort();
     assert!(files.len() > 100, "corpus not found under {repo:?}");
     let mut rows = Vec::new();
@@ -264,8 +274,33 @@ fn current(detect_jitter: bool) -> (Vec<Row>, usize) {
     (rows, built)
 }
 
+/// Canonical paths of the corpus files git tracks, or `None` when git cannot
+/// say (no git, not a checkout).
+fn tracked_files(repo: &Path) -> Option<std::collections::HashSet<PathBuf>> {
+    let root = repo.canonicalize().ok()?;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["ls-files", "-z", "--", "tests", "examples", "bench"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let set: std::collections::HashSet<PathBuf> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| root.join(p).canonicalize().ok())
+        .collect();
+    (!set.is_empty()).then_some(set)
+}
+
 fn row_line(r: &Row) -> String {
-    format!("{}\t{}\t{}\t{}{}\n", r.0, r.1, r.2, r.3, if r.4 { "\tJ" } else { "" })
+    // A `J` row is held to its order-independent hash; its ordered hash differs
+    // on every compilation, so recording it would rewrite the row on each
+    // re-record with nothing changed.
+    let ordered = if r.4 { "-" } else { r.2.as_str() };
+    format!("{}\t{}\t{}\t{}{}\n", r.0, r.1, ordered, r.3, if r.4 { "\tJ" } else { "" })
 }
 
 const HEADER: &str = "# path<TAB>source hash<TAB>ordered hash<TAB>order-independent hash<TAB>jitter (J)\n";
@@ -316,8 +351,9 @@ fn tag_templates_match_the_golden_bytecode() {
                 let ok = if g.jitter { *b == g.unordered } else { *a == g.ordered };
                 if !ok {
                     bad.push(format!(
-                        "{p}: bytecode changed (golden {}, now {a}); GOLDEN_DUMP={p} shows it, BLESS_ONLY={p} accepts it",
-                        g.ordered
+                        "{p}: bytecode changed (golden {}, now {}); GOLDEN_DUMP={p} shows it, BLESS_ONLY={p} accepts it",
+                        if g.jitter { &g.unordered } else { &g.ordered },
+                        if g.jitter { b } else { a }
                     ));
                 }
             }
