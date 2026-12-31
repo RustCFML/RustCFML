@@ -7736,7 +7736,8 @@ impl Parser {
             }
         }
         fn hoist_any(read: &mut Expression, write: &mut Expression, prefix: &str, temps: &mut usize) {
-            let location = SourceLocation::default();
+            // Nothing in the source is this temporary.
+            let location = SourceLocation::SYNTHETIC;
             let temp = Expression::Identifier(Identifier { name: format!("{prefix}_{temps}"), location });
             *temps += 1;
             let value = std::mem::replace(read, temp.clone());
@@ -8775,7 +8776,7 @@ impl Parser {
                                         // `#n += 1#` reads as a statement above; its
                                         // value is wanted here.
                                         CfmlNode::Statement(Statement::Assignment(a)) if !matches!(a.operator, AssignOp::Equal) => {
-                                            Parser::new(expr_str.clone()).parse_expression().ok()
+                                            Parser::new(format!("{mark}{}", expr_str)).parse_expression().ok()
                                         }
                                         _ => None,
                                     }
