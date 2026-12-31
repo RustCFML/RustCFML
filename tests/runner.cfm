@@ -33,6 +33,7 @@ if ( !isRustCFML() ) {
 
 <!--- --- Core Language --- --->
 <cf_runtest file="core/test_variables.cfm" />
+<cf_runtest file="core/test_compound_assignment_targets.cfm" />
 <cf_runtest file="core/test_recursion_and_depth_limits.cfm" />
 <cf_runtest file="core/test_finally_return_break_continue.cfm" />
 <cf_runtest file="core/test_tag_islands.cfm" />

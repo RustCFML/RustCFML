@@ -2995,6 +2995,105 @@ impl CfmlCompiler {
     /// Used by `+=`, `-=`, `*=`, `/=`, `%=`, `&=` so the existing value can be
     /// combined with the RHS regardless of whether the target is a plain
     /// variable, a struct member, or an array element.
+    /// For a compound assignment whose target holds a call, `i++` or other
+    /// code: emit that code into temporaries and return the assignment over
+    /// them. `None` when the target is safe to evaluate twice.
+    fn compound_target_once(&mut self, assign: &Assignment, instructions: &mut Vec<BytecodeOp>) -> Option<Assignment> {
+        if matches!(assign.operator, AssignOp::Equal) {
+            return None;
+        }
+        // A plain name as an index is read before the value on Lucee, so it
+        // needs a temporary too when the value can change it (`a[i] += i++`).
+        let value_runs_code = Self::may_run_code(&assign.value);
+        let mut target = assign.target.clone();
+        let mut temps = Vec::new();
+        let prefix = format!("__compound_s_{}_{}", assign.location.start.line, assign.location.start.column);
+        match &mut target {
+            AssignTarget::Variable(_) => {}
+            AssignTarget::StructAccess(obj, _) => {
+                Self::hoist_base(obj, value_runs_code, &prefix, &mut temps);
+            }
+            AssignTarget::ArrayAccess(arr, idx) => {
+                Self::hoist_base(arr, value_runs_code, &prefix, &mut temps);
+                Self::hoist_index(idx, value_runs_code, &prefix, &mut temps);
+            }
+        }
+        if temps.is_empty() {
+            return None;
+        }
+        self.store_temps(temps, instructions);
+        Some(Assignment { target, ..assign.clone() })
+    }
+
+    /// The same for `++` / `--` on an element or member: `a[i++]++` reads and
+    /// writes one element. `None` when the operand is safe to evaluate twice.
+    fn inc_dec_target_once(&mut self, operand: &Expression, at: &SourceLocation, instructions: &mut Vec<BytecodeOp>) -> Option<Expression> {
+        let mut target = operand.clone();
+        let mut temps = Vec::new();
+        let prefix = format!("__compound_u_{}_{}", at.start.line, at.start.column);
+        Self::hoist_base(&mut target, false, &prefix, &mut temps);
+        if temps.is_empty() {
+            return None;
+        }
+        self.store_temps(temps, instructions);
+        Some(target)
+    }
+
+    fn store_temps(&mut self, temps: Vec<(String, Expression)>, instructions: &mut Vec<BytecodeOp>) {
+        for (name, expr) in temps {
+            self.compile_expression(&expr, instructions);
+            instructions.push(BytecodeOp::DeclareLocal(Name::from(&name)));
+            instructions.push(BytecodeOp::StoreLocal(Name::from(&name)));
+        }
+    }
+
+    fn may_run_code(expr: &Expression) -> bool {
+        match expr {
+            Expression::Literal(_) | Expression::Identifier(_) | Expression::This(_) => false,
+            // `"total#suffix#"` only reads, unless a part does more.
+            Expression::StringInterpolation(s) => s.parts.iter().any(Self::may_run_code),
+            Expression::MemberAccess(a) => Self::may_run_code(&a.object),
+            Expression::ArrayAccess(a) => Self::may_run_code(&a.array) || Self::may_run_code(&a.index),
+            Expression::BinaryOp(b) => {
+                b.operator == BinaryOpType::Assign || Self::may_run_code(&b.left) || Self::may_run_code(&b.right)
+            }
+            Expression::UnaryOp(u) => {
+                matches!(u.operator, UnaryOpType::PrefixIncrement | UnaryOpType::PrefixDecrement)
+                    || Self::may_run_code(&u.operand)
+            }
+            _ => true,
+        }
+    }
+
+    /// Walk the container part of a compound target, outermost first.
+    fn hoist_base(expr: &mut Expression, value_runs_code: bool, prefix: &str, temps: &mut Vec<(String, Expression)>) {
+        match expr {
+            Expression::Identifier(_) | Expression::This(_) => {}
+            Expression::MemberAccess(a) => Self::hoist_base(&mut a.object, value_runs_code, prefix, temps),
+            Expression::ArrayAccess(a) => {
+                Self::hoist_base(&mut a.array, value_runs_code, prefix, temps);
+                Self::hoist_index(&mut a.index, value_runs_code, prefix, temps);
+            }
+            other => {
+                if Self::may_run_code(other) {
+                    Self::hoist(other, prefix, temps);
+                }
+            }
+        }
+    }
+
+    fn hoist_index(index: &mut Expression, value_runs_code: bool, prefix: &str, temps: &mut Vec<(String, Expression)>) {
+        if Self::may_run_code(index) || (value_runs_code && !matches!(index, Expression::Literal(_))) {
+            Self::hoist(index, prefix, temps);
+        }
+    }
+
+    fn hoist(expr: &mut Expression, prefix: &str, temps: &mut Vec<(String, Expression)>) {
+        let name = format!("{prefix}_{}", temps.len());
+        let load = Expression::Identifier(Identifier { name: name.clone(), location: SourceLocation::default() });
+        temps.push((name, std::mem::replace(expr, load)));
+    }
+
     fn emit_load_current_target(&mut self, target: &AssignTarget, instructions: &mut Vec<BytecodeOp>) {
         match target {
             AssignTarget::Variable(name) => {
@@ -3510,6 +3609,11 @@ impl CfmlCompiler {
                 }
             }
             Statement::Assignment(assign) => {
+                // `a[f()] += v` reads and writes the same target. Anything in
+                // it that could answer differently the second time (`f()`,
+                // `i++`) is evaluated once, before `v`, as on Lucee.
+                let once = self.compound_target_once(assign, instructions);
+                let assign = once.as_ref().unwrap_or(assign);
                 // Hot-path: x += <int>, x -= <int>, x *= <int> compile to a single
                 // load-compute-store op inside locals. No stack traffic, no trailing
                 // StoreLocal.
@@ -4341,11 +4445,13 @@ impl CfmlCompiler {
                     }
                 }
                 if is_assignable_path(&postfix.operand) {
+                    let once = self.inc_dec_target_once(&postfix.operand, &postfix.location, instructions);
+                    let operand = once.as_ref().unwrap_or(&postfix.operand);
                     let delta = match postfix.operator {
                         PostfixOpType::Increment => 1,
                         PostfixOpType::Decrement => -1,
                     };
-                    emit_assignable_step(self, &postfix.operand, delta, instructions);
+                    emit_assignable_step(self, operand, delta, instructions);
                     return true;
                 }
             }
@@ -4369,7 +4475,9 @@ impl CfmlCompiler {
                         UnaryOpType::PrefixDecrement => -1,
                         _ => return false,
                     };
-                    emit_assignable_step(self, &unary.operand, delta, instructions);
+                    let once = self.inc_dec_target_once(&unary.operand, &unary.location, instructions);
+                    let operand = once.as_ref().unwrap_or(&unary.operand);
+                    emit_assignable_step(self, operand, delta, instructions);
                     return true;
                 }
             }
@@ -6557,11 +6665,13 @@ impl CfmlCompiler {
                             // leave the NEW value (the old fallback computed the value
                             // but never persisted the increment, and never handled
                             // index targets at all).
-                            self.compile_expression(&unary.operand, instructions); // [old]
+                            let once = self.inc_dec_target_once(&unary.operand, &unary.location, instructions);
+                            let operand = once.as_ref().unwrap_or(&unary.operand);
+                            self.compile_expression(operand, instructions); // [old]
                             instructions.push(BytecodeOp::Integer(delta));
                             instructions.push(BytecodeOp::Add); // [new]
                             instructions.push(BytecodeOp::Dup); // new value is the result
-                            self.emit_nested_writeback(&unary.operand, instructions);
+                            self.emit_nested_writeback(operand, instructions);
                             // New value remains on the stack as the expression result.
                         } else {
                             // Fallback: evaluate operand, add/subtract 1
@@ -6615,11 +6725,13 @@ impl CfmlCompiler {
                         PostfixOpType::Increment => 1,
                         PostfixOpType::Decrement => -1,
                     };
-                    self.compile_expression(&postfix.operand, instructions); // [old]
+                    let once = self.inc_dec_target_once(&postfix.operand, &postfix.location, instructions);
+                    let operand = once.as_ref().unwrap_or(&postfix.operand);
+                    self.compile_expression(operand, instructions); // [old]
                     instructions.push(BytecodeOp::Dup); // keep old value as result
                     instructions.push(BytecodeOp::Integer(delta));
                     instructions.push(BytecodeOp::Add); // [old, new]
-                    self.emit_nested_writeback(&postfix.operand, instructions);
+                    self.emit_nested_writeback(operand, instructions);
                     // The original value remains on the stack as the expression result.
                 }
             }
