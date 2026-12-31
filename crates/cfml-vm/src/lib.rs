@@ -10426,8 +10426,8 @@ impl CfmlVirtualMachine {
         let _cp_wrap = std::time::Instant::now();
         // Never grow past where we started: a complete call must leave the
         // call/try stacks exactly as it found them. truncate() only shrinks, so a
-        // balanced clean exit (len == before) and __main__'s unconditional pop
-        // (len < before) are both untouched; only a leaked frame is reclaimed.
+        // balanced clean exit (len == before) is untouched; only a leaked frame
+        // is reclaimed.
         self.call_stack.truncate(call_depth_before);
         self.frame_ctx.truncate(frame_ctx_before);
         self.frame_has_local_scope = frame_has_local_scope_before;
@@ -12090,7 +12090,8 @@ impl CfmlVirtualMachine {
             .unwrap_or_else(|| func.name_arc());
 
         // Push call frame for stack trace tracking (skip __main__ — it's the root)
-        if func.name != "__main__" {
+        let pushed_frame = func.name != "__main__";
+        if pushed_frame {
             self.call_stack.push(CallFrame {
                 function_name: func.name_arc(),
                 called_name,
@@ -15595,7 +15596,12 @@ impl CfmlVirtualMachine {
                         _cp_ret = _n;
                     }
                     // Pop call frame before early return (matches push at function entry)
-                    self.call_stack.pop();
+                    // A template body (`__main__`) pushed no frame: popping here took its
+                    // caller's, so each cfinclude/custom tag dropped a frame from
+                    // callStackGet() and tagContext.
+                    if pushed_frame {
+                        self.call_stack.pop();
+                    }
                     // Discard any try-handlers this frame leaked by returning from
                     // inside an open try block (see entry_try_depth comment).
                     self.try_stack.truncate(entry_try_depth);
@@ -18800,7 +18806,12 @@ impl CfmlVirtualMachine {
             _cp_t = _n;
         }
         // Pop call frame on function exit
-        self.call_stack.pop();
+        // A template body (`__main__`) pushed no frame: popping here took its
+        // caller's, so each cfinclude/custom tag dropped a frame from
+        // callStackGet() and tagContext.
+        if pushed_frame {
+            self.call_stack.pop();
+        }
         // Discard any try-handlers this frame leaked by returning from inside an
         // open try block, or via cfexit/running off the end (see entry_try_depth).
         self.try_stack.truncate(entry_try_depth);
