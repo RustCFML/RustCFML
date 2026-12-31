@@ -5516,6 +5516,36 @@ impl Parser {
             if !head_is_keyish {
                 break;
             }
+            // A key may have several parts joined by `:` or `-` (`rest:uri`,
+            // `data-x`, `one:two:three`), as `<cffunction>` allows and Lucee keeps
+            // whole in the function metadata. Only before `=`, so nothing else in a
+            // header can be mistaken for one.
+            let mut key_parts = 0usize;
+            while matches!(self.peek(1 + 2 * key_parts), Token::Colon | Token::Minus)
+                && (matches!(self.peek(2 + 2 * key_parts), Token::Identifier(_))
+                    || self.token_as_string(&self.peek(2 + 2 * key_parts).clone()).is_some())
+            {
+                key_parts += 1;
+            }
+            if key_parts > 0 && matches!(self.peek(1 + 2 * key_parts), Token::Equal) {
+                let mut key = String::new();
+                for i in 0..=2 * key_parts {
+                    match self.peek(0).clone() {
+                        Token::Colon if i % 2 == 1 => key.push(':'),
+                        Token::Minus if i % 2 == 1 => key.push('-'),
+                        Token::Identifier(s) => key.push_str(&s),
+                        ref t => key.push_str(&self.token_as_string(t).unwrap_or_default()),
+                    }
+                    self.advance();
+                }
+                self.consume(&Token::Equal)?;
+                let val = match self.parse_decl_attr_value() {
+                    Some(v) => v,
+                    None => break,
+                };
+                metadata.push((key, val));
+                continue;
+            }
             let is_attr_key = matches!(self.peek(1), Token::Equal);
             // Bare boolean attribute: `function foo() skip { … }` — an attribute
             // with no `="value"`, equivalent to `skip="true"`. Recognised when the

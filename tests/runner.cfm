@@ -1479,4 +1479,7 @@ if ( !isRustCFML() ) {
 <!--- Compound assignment is an expression; an assignment leaves its value in every value position. --->
 <cf_runtest file="core/test_compound_assign_value.cfm" />
 
+<!--- A cffunction attribute named ns:key or data-x keeps its whole name. --->
+<cf_runtest file="oop/test_function_namespaced_attributes.cfm" />
+
 <cfscript> printSummary(); </cfscript>

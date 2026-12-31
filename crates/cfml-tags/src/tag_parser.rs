@@ -1210,12 +1210,16 @@ fn parse_cf_tag(chars: &[char], start: usize, len: usize, imports: &mut std::col
             // `inject`. They were dropped here, so tag-syntax CFCs reported no
             // `hint` in getMetaData().functions (Lucee does). Emitted in source
             // order as literal script attributes (`"` and `#` doubled), and only
-            // for identifier-shaped names the script parser accepts.
+            // for names the script parser accepts: identifier-shaped words, joined
+            // by `:` or `-` (`rest:uri`, `data-x`), which Lucee keeps as written.
             for key in &attr_order {
                 let k = key.as_str();
+                let word_ok = |w: &str| {
+                    w.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                };
                 if ["name", "access", "returntype", "output"].iter().any(|x| k.eq_ignore_ascii_case(x))
-                    || !k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || !k.split([':', '-']).all(word_ok)
                 {
                     continue;
                 }
