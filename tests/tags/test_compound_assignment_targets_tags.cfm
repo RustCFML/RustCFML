@@ -73,4 +73,22 @@ suiteBegin( "tags: a compound assignment or ++/-- evaluates its target once" );
 </cfloop>
 <cfset assert("cfloop: a[i++] += i", arrayToList(a) & " i=" & i, "2,3,4 i=4")>
 
+<!--- nested: a call, an i++ and a member inside the index --->
+<cffunction name="tagRows" output="false">
+	<cfset request.tagRowCalls++>
+	<cfreturn [ {index: 1}, {index: 2} ]>
+</cffunction>
+<cfset request.tagRowCalls = 0>
+<cfset i = 1>
+<cfset a = [10, 20]>
+<cfset a[tagRows()[i++].index]-->
+<cfset assert("cfset: a[f()[i++].index]--", arrayToList(a) & " i=" & i & " calls=" & request.tagRowCalls, "9,20 i=2 calls=1")>
+
+<cfset request.tagRowCalls = 0>
+<cfset i = 1>
+<cfset j = 1>
+<cfset grid = [ [1, 2], [3, 4] ]>
+<cfset grid[tagRows()[i++].index][j++] += i * 10>
+<cfset assert("cfset: two indexes that change variables", serializeJSON(grid) & " i=" & i & " j=" & j, "[[21,2],[3,4]] i=2 j=2")>
+
 <cfset suiteEnd()>

@@ -81,6 +81,18 @@ assert( "x = ++a[i++]", x & " " & arrayToList( a ) & " i=" & i, "11 11,20,30 i=2
 calls = 0; a = [ 1 ]; --a[ nextIndex() ];
 assert( "--a[f()]", a[ 1 ] & " calls=" & calls, "0 calls=1" );
 
+// nested: a call, an i++ and a member inside the index
+function rows() { request.rowCalls++; return [ { index: 1 }, { index: 2 }, { index: 3 } ]; }
+
+request.rowCalls = 0; i = 1; a = [ 10, 20, 30 ]; a[ rows()[ i++ ].index ]--;
+assert( "a[f()[i++].index]--", arrayToList( a ) & " i=" & i & " calls=" & request.rowCalls, "9,20,30 i=2 calls=1" );
+request.rowCalls = 0; i = 1; a = [ 10, 20, 30 ]; x = --a[ rows()[ ++i ].index ];
+assert( "x = --a[f()[++i].index]", x & " " & arrayToList( a ) & " i=" & i & " calls=" & request.rowCalls, "19 10,19,30 i=2 calls=1" );
+request.rowCalls = 0; i = 1; a = [ 10, 20, 30 ]; a[ rows()[ i++ ].index ] -= a[ rows()[ i++ ].index ];
+assert( "the same shape on both sides", arrayToList( a ) & " i=" & i & " calls=" & request.rowCalls, "-10,20,30 i=3 calls=2" );
+request.rowCalls = 0; i = 1; j = 1; grid = [ [ 1, 2 ], [ 3, 4 ] ]; grid[ rows()[ i++ ].index ][ j++ ] += i * 10;
+assert( "two indexes that change variables", serializeJSON( grid ) & " i=" & i & " j=" & j & " calls=" & request.rowCalls, "[[21,2],[3,4]] i=2 j=2 calls=1" );
+
 assert( "the temporary stays out of variables", structKeyList( variables ) contains "__compound", false );
 </cfscript>
 
