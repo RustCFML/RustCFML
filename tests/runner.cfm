@@ -1473,4 +1473,7 @@ if ( !isRustCFML() ) {
 <!--- pagePoolClear(): drop every compiled-page cache. --->
 <cf_runtest file="stdlib/test_pagepoolclear.cfm" />
 
+<!--- A property attribute named key:ns keeps its whole name and its value. --->
+<cf_runtest file="oop/test_property_namespaced_keys.cfm" />
+
 <cfscript> printSummary(); </cfscript>

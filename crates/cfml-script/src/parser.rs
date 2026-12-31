@@ -6210,7 +6210,10 @@ impl Parser {
                 self.peek(2),
                 Token::String(_) | Token::Identifier(_) | Token::True | Token::False
             );
-            has_ident && matches!(self.peek(1), Token::Equal) && value_after_eq
+            // `property api:flag name="x"` / `property api:key="v" name="x"`: a
+            // namespaced attribute can only open the key-value form.
+            (has_ident && matches!(self.peek(1), Token::Equal) && value_after_eq)
+                || (has_ident && matches!(self.peek(1), Token::Colon))
         };
 
         if is_kv {
@@ -6264,14 +6267,25 @@ impl Parser {
         let mut attributes = Vec::new();
 
         loop {
-            let next_is_eq = matches!(self.peek(1), Token::Equal);
+            // A namespaced key (`dataApiRenderer:myapi`, `one:two:three`) lexes
+            // as names joined by `:`. Lucee keeps the whole spelling as the
+            // attribute name, with or without a value.
+            let mut key_tokens = 1usize;
+            while matches!(self.peek(key_tokens), Token::Colon)
+                && (matches!(self.peek(key_tokens + 1), Token::Identifier(_))
+                    || self.token_as_string(&self.peek(key_tokens + 1).clone()).is_some())
+            {
+                key_tokens += 2;
+            }
+            let next_is_eq = matches!(self.peek(key_tokens), Token::Equal);
 
             // The attribute key: an identifier in any position; a keyword-as-string
-            // only in the key=value form (e.g. `type="x"`). A token that is not a
-            // valid attribute name (`;`, `}`, EOF, …) ends the attribute list.
-            let key = if let Token::Identifier(ref s) = self.peek(0) {
+            // only in the key=value form (e.g. `type="x"`) or as the head of a
+            // namespaced key. A token that is not a valid attribute name (`;`,
+            // `}`, EOF, …) ends the attribute list.
+            let mut key = if let Token::Identifier(ref s) = self.peek(0) {
                 s.clone()
-            } else if next_is_eq {
+            } else if next_is_eq || key_tokens > 1 {
                 match self.token_as_string(&self.peek(0).clone()) {
                     Some(s) => s,
                     None => break,
@@ -6279,6 +6293,18 @@ impl Parser {
             } else {
                 break;
             };
+            for part in (2..key_tokens).step_by(2) {
+                let piece = match self.peek(part) {
+                    Token::Identifier(s) => s.clone(),
+                    other => self.token_as_string(&other.clone()).unwrap_or_default(),
+                };
+                key.push(':');
+                key.push_str(&piece);
+            }
+            // Leave the key's last token current: both arms below consume one.
+            for _ in 1..key_tokens {
+                self.advance();
+            }
 
             if next_is_eq {
                 self.advance(); // consume key
