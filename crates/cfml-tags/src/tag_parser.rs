@@ -254,7 +254,7 @@ pub fn has_cfml_tags(source: &str) -> bool {
         // Line comment // ... to end of line
         if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
             i += 2;
-            while i < n && b[i] != b'\n' {
+            while i < n && !matches!(b[i], b'\n' | b'\r') {
                 i += 1;
             }
             continue;
@@ -1257,7 +1257,7 @@ fn skip_cfscript_body(chars: &[char], i: usize, len: usize) -> Option<usize> {
         if c == '"' || c == '\'' {
             j = skip_cfml_string(chars, j, len);
         } else if c == '/' && chars.get(j + 1) == Some(&'/') {
-            while j < len && chars[j] != '\n' {
+            while j < len && !matches!(chars[j], '\n' | '\r') {
                 j += 1;
             }
         } else if c == '/' && chars.get(j + 1) == Some(&'*') {
