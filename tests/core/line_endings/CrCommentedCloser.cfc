@@ -1,0 +1,1 @@
+<cfcomponent><cffunction name="f"><cfscript>// </cffunction>x = 1;</cfscript><cfreturn x></cffunction><cffunction name="g"><cfreturn 2></cffunction></cfcomponent>

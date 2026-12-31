@@ -38,6 +38,8 @@ if ( !isRustCFML() ) {
 <cf_runtest file="core/test_recursion_and_depth_limits.cfm" />
 <cf_runtest file="core/test_finally_return_break_continue.cfm" />
 <cf_runtest file="core/test_tag_islands.cfm" />
+<cf_runtest file="core/test_private_use_chars.cfm" />
+<cf_runtest file="core/test_cr_line_endings.cfm" />
 <cf_runtest file="core/test_script_tag_statement_refusals.cfm" rustcfmlOnly="true" />
 <cf_runtest file="core/test_script_tag_body_forms.cfm" />
 <cf_runtest file="core/test_script_ext_tag_body_forms.cfm" rustcfmlOnly="true" why="Lucee without its PDF extension refuses documentsection at compile time" />
