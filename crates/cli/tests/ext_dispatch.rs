@@ -49,6 +49,7 @@ struct Gateway {
     port: u16,
     dir: PathBuf,
     stderr: Arc<Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Gateway {
@@ -72,14 +73,14 @@ fn start_with(app: &Path, name: &str, env: &[(&str, &str)]) -> Gateway {
     });
     let stderr = Arc::new(Mutex::new(String::new()));
     let (sink, pipe) = (stderr.clone(), server.child.stderr.take().expect("stderr"));
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         for line in BufReader::new(pipe).lines().map_while(|l| l.ok()) {
             sink.lock().unwrap().push_str(&(line + "\n"));
         }
     });
     // Written by on_start, which the server runs before its banner.
     let port = std::fs::read_to_string(dir.join("port")).ok().and_then(|p| p.parse().ok()).unwrap_or(0);
-    Gateway { server, port, dir, stderr }
+    Gateway { server, port, dir, stderr, reader: Some(reader) }
 }
 
 fn start(name: &str) -> Gateway {
@@ -213,7 +214,12 @@ fn terminate_and_wait(g: &mut Gateway) -> Duration {
     assert!(Command::new("kill").arg("-TERM").arg(pid).status().unwrap().success());
     while t0.elapsed() < Duration::from_secs(30) {
         if g.server.child.try_wait().unwrap().is_some() {
-            return t0.elapsed();
+            let took = t0.elapsed();
+            // The last lines may still be on their way out of the pipe.
+            if let Some(reader) = g.reader.take() {
+                reader.join().expect("stderr reader");
+            }
+            return took;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
