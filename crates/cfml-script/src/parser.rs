@@ -7108,7 +7108,9 @@ impl Parser {
         let mut write = target;
         let mut temps = 0;
         let prefix = format!("__compound_{}_{}", location.start.line, location.start.column);
-        Self::evaluate_once(&mut read, &mut write, &prefix, &mut temps);
+        // `a[i] += i++` reads `i` as an index before the value changes it.
+        let keep_names = Self::may_run_code(&value);
+        Self::evaluate_once(&mut read, &mut write, keep_names, &prefix, &mut temps);
         let binary = |left, operator, right| {
             Expression::BinaryOp(Box::new(BinaryOp { left: Box::new(left), operator, right: Box::new(right), location }))
         };
@@ -7116,14 +7118,30 @@ impl Parser {
         Ok(binary(write, BinaryOpType::Assign, combined))
     }
 
+    /// Whether evaluating `expr` can change a variable.
+    fn may_run_code(expr: &Expression) -> bool {
+        match expr {
+            Expression::Literal(_) | Expression::Identifier(_) | Expression::This(_) => false,
+            Expression::MemberAccess(a) => Self::may_run_code(&a.object),
+            Expression::ArrayAccess(a) => Self::may_run_code(&a.array) || Self::may_run_code(&a.index),
+            Expression::BinaryOp(b) => {
+                b.operator == BinaryOpType::Assign || Self::may_run_code(&b.left) || Self::may_run_code(&b.right)
+            }
+            Expression::StringInterpolation(s) => s.parts.iter().any(Self::may_run_code),
+            _ => true,
+        }
+    }
+
     /// Walk the two copies of a compound target together. Where evaluating a part
     /// twice could differ, `read` (compiled first) keeps the expression and
     /// stores its result in a temporary, and `write` loads the temporary.
-    fn evaluate_once(read: &mut Expression, write: &mut Expression, prefix: &str, temps: &mut usize) {
+    fn evaluate_once(read: &mut Expression, write: &mut Expression, keep_names: bool, prefix: &str, temps: &mut usize) {
         fn hoist(read: &mut Expression, write: &mut Expression, prefix: &str, temps: &mut usize) {
-            if matches!(read, Expression::Identifier(_) | Expression::Literal(_)) {
-                return;
+            if !matches!(read, Expression::Identifier(_) | Expression::Literal(_)) {
+                hoist_any(read, write, prefix, temps);
             }
+        }
+        fn hoist_any(read: &mut Expression, write: &mut Expression, prefix: &str, temps: &mut usize) {
             let location = SourceLocation::default();
             let temp = Expression::Identifier(Identifier { name: format!("{prefix}_{temps}"), location });
             *temps += 1;
@@ -7138,11 +7156,15 @@ impl Parser {
         }
         match (read, write) {
             (Expression::MemberAccess(r), Expression::MemberAccess(w)) => {
-                Self::evaluate_once(&mut r.object, &mut w.object, prefix, temps);
+                Self::evaluate_once(&mut r.object, &mut w.object, keep_names, prefix, temps);
             }
             (Expression::ArrayAccess(r), Expression::ArrayAccess(w)) => {
-                Self::evaluate_once(&mut r.array, &mut w.array, prefix, temps);
-                hoist(&mut r.index, &mut w.index, prefix, temps);
+                Self::evaluate_once(&mut r.array, &mut w.array, keep_names, prefix, temps);
+                if keep_names && matches!(r.index.as_ref(), Expression::Identifier(_)) {
+                    hoist_any(&mut r.index, &mut w.index, prefix, temps);
+                } else {
+                    hoist(&mut r.index, &mut w.index, prefix, temps);
+                }
             }
             (Expression::Identifier(_), _) => {}
             (r, w) => hoist(r, w, prefix, temps),

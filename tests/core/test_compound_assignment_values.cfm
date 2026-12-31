@@ -66,6 +66,16 @@ n = 1;
 x = identity( v = n += 1 );
 assert( "after a named argument's =", x & n, "22" );
 assert( "= in an argument is still a name", identity( v = "abc" ), "abc" );
+
+// the index is read before the value can change it
+i = 1; a = [ 10, 20 ]; x = ( a[ i ] += i++ );
+assert( "a variable index and i++ in the value", x & " " & arrayToList( a ) & " i=" & i, "11 11,20 i=2" );
+i = 1; a = [ 10, 20 ]; x = ( a[ i ] += ++i );
+assert( "a variable index and ++i in the value", x & " " & arrayToList( a ) & " i=" & i, "12 12,20 i=2" );
+i = 1; a = [ 10, 20, 30 ]; x = ( a[ i++ ] += i++ );
+assert( "i++ on both sides", x & " " & arrayToList( a ) & " i=" & i, "12 12,20,30 i=3" );
+i = 1; a = [ 10, 20, 30 ]; x = ( a[ ++i ] += ++i );
+assert( "++i on both sides", x & " " & arrayToList( a ) & " i=" & i, "23 10,23,30 i=3" );
 </cfscript>
 
 <cfset n = 1>
@@ -80,4 +90,8 @@ assert( "= in an argument is still a name", identity( v = "abc" ), "abc" );
 <cfset hit = false>
 <cfif (n += 1) eq 1><cfset hit = true></cfif>
 <cfset assert( "tag: cfif", hit, true )>
+<cfset i = 1>
+<cfset a = [10, 20]>
+<cfset x = (a[i] += i++)>
+<cfset assert( "tag: a variable index and i++ in the value", x & " " & arrayToList(a) & " i=" & i, "11 11,20 i=2" )>
 <cfset suiteEnd()>
