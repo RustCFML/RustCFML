@@ -853,15 +853,18 @@ impl Template {
         spec.declared(access, false, return_type);
         // `output` is carried through as function metadata: `output="false"`
         // suppresses the body's output at run time. Then every other
-        // identifier-shaped attribute (`hint`, `description`, `roles`,
-        // WireBox's `provider` / `inject`, …) in source order.
+        // attribute (`hint`, `description`, `roles`, WireBox's `provider` /
+        // `inject`, …) in source order. A name is words joined by `:` or `-`
+        // (`rest:uri`, `data-x`), which Lucee keeps as written.
         if let Some(output) = attrs.get("output") {
             spec.metadata.push(("output".to_string(), output.clone()));
         }
         for k in &order {
             if matches!(k.as_str(), "name" | "access" | "returntype" | "output")
-                || !k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || !k.split([':', '-']).all(|word| {
+                    word.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
             {
                 continue;
             }
