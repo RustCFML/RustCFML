@@ -2298,8 +2298,10 @@ impl Parser {
             })));
         }
 
-        // Expression statement (may be assignment)
-        let expr = self.parse_expression()?;
+        // Expression statement (may be assignment). The head is parsed without
+        // the expression-level compound assignment, so `lhs OP= rhs;` reaches
+        // the `Statement::Assignment` path below.
+        let expr = self.parse_statement_head_expression()?;
 
         // Check for compound assignment on expressions
         if let Some(assign_op) = self.check_assignment_op() {
@@ -7080,13 +7082,37 @@ impl Parser {
         // Bound expression recursion so deeply nested input (e.g. `((((...))))`)
         // returns a parse error instead of overflowing the stack.
         self.enter_expr_depth()?;
-        let result = self.parse_assignment_expr();
+        let result = self.parse_assignment_expr(true);
         self.expr_depth -= 1;
         result
     }
 
-    fn parse_assignment_expr(&mut self) -> Result<Expression, ParseError> {
+    /// [`Self::parse_expression`] for the head of an expression statement: a
+    /// compound operator after it belongs to the statement (`x += 1;`), which
+    /// compiles through `Statement::Assignment`, so it is left unconsumed.
+    fn parse_statement_head_expression(&mut self) -> Result<Expression, ParseError> {
+        self.enter_expr_depth()?;
+        let result = self.parse_assignment_expr(false);
+        self.expr_depth -= 1;
+        result
+    }
+
+    /// `compound`: also accept `lhs OP= rhs` as an expression. A compound
+    /// assignment is a value on Lucee wherever an expression is
+    /// (`return name &= ".docx"`, `m = ( n += 4 )`, `cond ? n += 2 : 0`).
+    fn parse_assignment_expr(&mut self, compound: bool) -> Result<Expression, ParseError> {
         let expr = self.parse_ternary()?;
+
+        if compound {
+            if let Some(bin_op) = self.compound_assign_binop() {
+                if matches!(
+                    expr,
+                    Expression::Identifier(_) | Expression::MemberAccess(_) | Expression::ArrayAccess(_)
+                ) {
+                    return self.parse_compound_assign_value(expr, bin_op);
+                }
+            }
+        }
 
         if self.check(&Token::Equal) {
             if let Expression::Identifier(ref ident) = expr {
@@ -7162,24 +7188,34 @@ impl Parser {
                     | Expression::MemberAccess(_)
                     | Expression::ArrayAccess(_)
             ) {
-                self.advance(); // consume the compound operator
-                let value = self.parse_assignment_rhs()?;
-                let combined = Expression::BinaryOp(Box::new(BinaryOp {
-                    left: Box::new(expr.clone()),
-                    operator: bin_op,
-                    right: Box::new(value),
-                    location: self.current_location(),
-                }));
-                return Ok(Expression::BinaryOp(Box::new(BinaryOp {
-                    left: Box::new(expr),
-                    operator: BinaryOpType::Assign,
-                    right: Box::new(combined),
-                    location: self.current_location(),
-                })));
+                return self.parse_compound_assign_value(expr, bin_op);
             }
         }
 
         Ok(expr)
+    }
+
+    /// `target OP= rhs` in value position, with the operator as the current
+    /// token: `target = (target OP rhs)`, whose value is the assigned one.
+    fn parse_compound_assign_value(
+        &mut self,
+        target: Expression,
+        bin_op: BinaryOpType,
+    ) -> Result<Expression, ParseError> {
+        self.advance(); // consume the compound operator
+        let value = self.parse_assignment_rhs()?;
+        let combined = Expression::BinaryOp(Box::new(BinaryOp {
+            left: Box::new(target.clone()),
+            operator: bin_op,
+            right: Box::new(value),
+            location: self.current_location(),
+        }));
+        Ok(Expression::BinaryOp(Box::new(BinaryOp {
+            left: Box::new(target),
+            operator: BinaryOpType::Assign,
+            right: Box::new(combined),
+            location: self.current_location(),
+        })))
     }
 
     fn parse_ternary(&mut self) -> Result<Expression, ParseError> {

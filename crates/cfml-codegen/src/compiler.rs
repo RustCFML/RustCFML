@@ -231,6 +231,12 @@ pub struct CfmlCompiler {
     /// NO extra `Dup`, so a statement-level store does no stack traffic it then
     /// has to pop.
     need_assign_value: bool,
+    /// Set by a statement-level caller immediately before it compiles an
+    /// assignment expression whose value it throws away (`x = 1;`, a `for`
+    /// increment). An assignment anywhere else is in value position and leaves
+    /// the assigned value on the stack, as on Lucee (`cond ? (n = 3) : 0`,
+    /// `len(n &= "23")`, `a += b += 3`).
+    discard_assign_value: bool,
     /// Source file path this program is being compiled from, stamped onto every
     /// `BytecodeFunction` so app-scope functions carry a stable, serializable
     /// identity. `None` for in-memory/CLI direct compiles.
@@ -2137,6 +2143,7 @@ impl CfmlCompiler {
             in_component_body: false,
             instr_scratch: Vec::new(),
             need_assign_value: false,
+            discard_assign_value: false,
             source_file: None,
         }
     }
@@ -2991,6 +2998,10 @@ impl CfmlCompiler {
         }
     }
 
+    fn is_assign_expr(expr: &Expression) -> bool {
+        matches!(expr, Expression::BinaryOp(b) if b.operator == BinaryOpType::Assign)
+    }
+
     /// Push the current value of a compound-assignment target onto the stack.
     /// Used by `+=`, `-=`, `*=`, `/=`, `%=`, `&=` so the existing value can be
     /// combined with the RHS regardless of whether the target is a plain
@@ -3547,6 +3558,7 @@ impl CfmlCompiler {
                         instructions.push(BytecodeOp::Pop);
                     }
                 } else {
+                    self.discard_assign_value = Self::is_assign_expr(&expr_stmt.expr);
                     self.compile_expression(&expr_stmt.expr, instructions);
                     instructions.push(BytecodeOp::Pop);
                 }
@@ -4547,6 +4559,7 @@ impl CfmlCompiler {
 
             if let Some(increment) = &for_stmt.increment {
                 if !self.try_emit_inc_dec_statement(increment, instructions) {
+                    self.discard_assign_value = Self::is_assign_expr(increment);
                     self.compile_expression(increment, instructions);
                     instructions.push(BytecodeOp::Pop);
                 }
@@ -6306,7 +6319,8 @@ impl CfmlCompiler {
                     // True only when it is in value position (the RHS of an
                     // enclosing assignment). Captured-and-reset here so the
                     // recursive RHS compile below starts from a clean slate.
-                    let want_value = self.need_assign_value;
+                    let discarded = std::mem::take(&mut self.discard_assign_value);
+                    let want_value = self.need_assign_value || !discarded;
                     self.need_assign_value = false;
 
                     // Dynamic/quoted-string LHS: `"variables.x" = v` (literal) or

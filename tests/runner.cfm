@@ -1476,4 +1476,7 @@ if ( !isRustCFML() ) {
 <!--- A property attribute named key:ns keeps its whole name and its value. --->
 <cf_runtest file="oop/test_property_namespaced_keys.cfm" />
 
+<!--- Compound assignment is an expression; an assignment leaves its value in every value position. --->
+<cf_runtest file="core/test_compound_assign_value.cfm" />
+
 <cfscript> printSummary(); </cfscript>
