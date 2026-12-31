@@ -208,6 +208,8 @@ pub struct SwitchCase {
 
 #[derive(Debug, Clone)]
 pub struct For {
+    /// `name: for (…)`: what `break name` and `continue name` refer to.
+    pub label: Option<String>,
     pub init: Option<Box<Statement>>,
     pub condition: Option<Expression>,
     pub increment: Option<Box<Expression>>,
@@ -217,6 +219,8 @@ pub struct For {
 
 #[derive(Debug, Clone)]
 pub struct ForIn {
+    /// `name: for (…)`: what `break name` and `continue name` refer to.
+    pub label: Option<String>,
     pub variable: String,
     /// `for (var x in …)`: the loop variable is declared function-local.
     /// Without it the variable is an ordinary unscoped write (routed like
@@ -229,6 +233,8 @@ pub struct ForIn {
 
 #[derive(Debug, Clone)]
 pub struct While {
+    /// `name: for (…)`: what `break name` and `continue name` refer to.
+    pub label: Option<String>,
     pub condition: Expression,
     pub body: Vec<Statement>,
     pub location: SourceLocation,
@@ -236,6 +242,8 @@ pub struct While {
 
 #[derive(Debug, Clone)]
 pub struct Do {
+    /// `name: for (…)`: what `break name` and `continue name` refer to.
+    pub label: Option<String>,
     pub body: Vec<Statement>,
     pub condition: Expression,
     pub location: SourceLocation,

@@ -127,12 +127,12 @@ fn guard(condition: Expression, then: Vec<Statement>, loc: SourceLocation) -> St
 }
 
 fn counted(init: Statement, condition: Expression, increment: Expression, body: Vec<Statement>, loc: SourceLocation) -> Statement {
-    Statement::For(Box::new(For { init: Some(Box::new(init)), condition: Some(condition), increment: Some(Box::new(increment)), body, location: loc }))
+    Statement::For(Box::new(For { label: None, init: Some(Box::new(init)), condition: Some(condition), increment: Some(Box::new(increment)), body, location: loc }))
 }
 
 /// `for (var variable in iterable) { body }`
 pub fn for_in(variable: &str, iterable: Expression, body: Vec<Statement>, loc: SourceLocation) -> Statement {
-    Statement::ForIn(Box::new(ForIn { variable: variable.to_string(), var_declared: true, iterable, body, location: loc }))
+    Statement::ForIn(Box::new(ForIn { label: None, variable: variable.to_string(), var_declared: true, iterable, body, location: loc }))
 }
 
 /// What a counted loop writes its counter to: a plain name is declared
@@ -318,7 +318,7 @@ pub fn finish_group(n: &QueryNames, q: &str, column: Expression, compare: &str, 
         int(0, loc),
         loc,
     );
-    vec![Statement::While(While {
+    vec![Statement::While(While { label: None,
         condition: bin(live, BinaryOpType::And, same, loc),
         body: vec![Statement::Expression(ExpressionStatement { expr: bump(&n.er, loc), location: g })],
         location: g,
@@ -428,7 +428,7 @@ impl ControlBreak<'_> {
             int(0, loc),
             loc,
         );
-        let skip = Statement::While(While {
+        let skip = Statement::While(While { label: None,
             condition: bin(within.clone(), BinaryOpType::And, same, loc),
             body: vec![assign(id(&i), bin(id(&i), BinaryOpType::Add, int(1, loc), loc), loc)],
             location: loc,
@@ -443,7 +443,7 @@ impl ControlBreak<'_> {
         body.extend(pre);
         body.extend(detail);
         body.extend(post);
-        vec![var(&i, int(1, loc), loc), Statement::While(While { condition: within, body, location: loc })]
+        vec![var(&i, int(1, loc), loc), Statement::While(While { label: None, condition: within, body, location: loc })]
     }
 
     /// The innermost detail block: every row of the current group, the cursor on each.
@@ -455,7 +455,7 @@ impl ControlBreak<'_> {
         inner.push(Statement::Expression(ExpressionStatement { expr: bump(&ri, loc), location: loc }));
         vec![
             var(&ri, int(1, loc), loc),
-            Statement::While(While {
+            Statement::While(While { label: None,
                 condition: bin(ident(&ri, loc), BinaryOpType::LessEqual, call("arrayLen", vec![ident(&sub, loc)], loc), loc),
                 body: inner,
                 location: loc,

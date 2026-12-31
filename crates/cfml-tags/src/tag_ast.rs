@@ -427,7 +427,7 @@ impl Template {
         let (body, stop) = self.nodes(&mut j, &["/cfwhile"], out)?;
         let Stop::Close { name_end: ce } = stop else { return missing_end("cfwhile") };
         *i = tp::find_tag_end(chars, ce, len);
-        Ok(Statement::While(While { condition, body, location: tp::location_of(start, tag_end) }))
+        Ok(Statement::While(While { label: None, condition, body, location: tp::location_of(start, tag_end) }))
     }
 
     /// The elements of `from..to`, as statements.

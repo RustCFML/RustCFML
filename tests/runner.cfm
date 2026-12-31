@@ -41,6 +41,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="core/test_callstack_after_include.cfm" />
 <cf_runtest file="core/test_recursion_and_depth_limits.cfm" />
 <cf_runtest file="core/test_finally_return_break_continue.cfm" />
+<cf_runtest file="core/test_loop_labels.cfm" />
 <cf_runtest file="core/test_tag_islands.cfm" />
 <cf_runtest file="core/test_private_use_chars.cfm" />
 <cf_runtest file="core/test_cr_line_endings.cfm" />

@@ -149,7 +149,7 @@ impl Shell<'_> {
         }
         if let Some(condition) = self.get("condition") {
             let condition = self.expr(condition)?;
-            return Ok(vec![Statement::While(While { condition, body: body()?, location: loc })]);
+            return Ok(vec![Statement::While(While { label: None, condition, body: body()?, location: loc })]);
         }
         if let Some(array) = self.get("array") {
             let array = self.expr(array)?;

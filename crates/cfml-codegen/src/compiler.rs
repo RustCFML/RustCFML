@@ -150,7 +150,7 @@ pub struct CfmlCompiler {
     /// `transaction { }` / `lock { }` / `try/finally` the jump escapes) before
     /// jumping, exactly as a `return` does. Skipping them left a transaction
     /// neither committed nor rolled back (GH #308).
-    loop_stack: Vec<(Vec<usize>, Vec<usize>, bool, usize, usize, usize)>,
+    loop_stack: Vec<(Vec<usize>, Vec<usize>, bool, usize, usize, usize, Option<String>)>,
     /// Bodies currently open in the statement stream, innermost last: custom
     /// tags (the instruction index of the pair's body, pushed by a lowered
     /// `__cfcustomtag_start(...)` statement and popped by its matching
@@ -3929,8 +3929,16 @@ impl CfmlCompiler {
             Statement::Switch(switch_stmt) => {
                 self.compile_switch(switch_stmt, instructions);
             }
-            Statement::Break(_) => {
-                if let Some((entry_depth, finally_depth, try_depth)) = self.loop_stack.last().map(|c| (c.3, c.4, c.5)) {
+            Statement::Break(brk) => {
+                let target = match &brk.label {
+                    Some(label) => self.labelled_loop(label),
+                    None => self.loop_stack.len().checked_sub(1),
+                };
+                if brk.label.is_some() && target.is_none() {
+                    self.emit_unknown_label(brk.label.as_deref().unwrap_or_default(), instructions);
+                    return;
+                }
+                if let Some((entry_depth, finally_depth, try_depth)) = target.map(|i| &self.loop_stack[i]).map(|c| (c.3, c.4, c.5)) {
                     // Jumping out of any custom-tag or capture bodies opened
                     // inside this loop: their end call will never run, so
                     // abandon them here or their captured output buffers leak
@@ -3938,7 +3946,7 @@ impl CfmlCompiler {
                     // the jump escapes (GH #308).
                     self.emit_unwind(entry_depth, finally_depth, try_depth, instructions);
                 }
-                if let Some(loop_ctx) = self.loop_stack.last_mut() {
+                if let Some(loop_ctx) = target.map(|i| &mut self.loop_stack[i]) {
                     // Push a placeholder jump that will be patched to the loop exit.
                     let idx = instructions.len();
                     instructions.push(BytecodeOp::Jump(0)); // placeholder
@@ -3953,15 +3961,21 @@ impl CfmlCompiler {
                     self.emit_break_out_of_closure(instructions);
                 }
             }
-            Statement::Continue(_) => {
+            Statement::Continue(cont) => {
                 // `continue` targets the enclosing LOOP, not a `switch` it sits
                 // inside (a switch has no loop semantics). Skip switch frames.
-                if let Some((entry_depth, finally_depth, try_depth)) =
-                    self.loop_stack.iter().rev().find(|c| c.2).map(|c| (c.3, c.4, c.5))
-                {
+                let target = match &cont.label {
+                    Some(label) => self.labelled_loop(label),
+                    None => self.loop_stack.iter().rposition(|c| c.2),
+                };
+                if cont.label.is_some() && target.is_none() {
+                    self.emit_unknown_label(cont.label.as_deref().unwrap_or_default(), instructions);
+                    return;
+                }
+                if let Some((entry_depth, finally_depth, try_depth)) = target.map(|i| &self.loop_stack[i]).map(|c| (c.3, c.4, c.5)) {
                     self.emit_unwind(entry_depth, finally_depth, try_depth, instructions);
                 }
-                if let Some(loop_ctx) = self.loop_stack.iter_mut().rev().find(|c| c.2) {
+                if let Some(loop_ctx) = target.map(|i| &mut self.loop_stack[i]) {
                     let idx = instructions.len();
                     instructions.push(BytecodeOp::Jump(0)); // placeholder
                     loop_ctx.1.push(idx); // continue indices
@@ -4517,6 +4531,15 @@ impl CfmlCompiler {
         false
     }
 
+    fn labelled_loop(&self, label: &str) -> Option<usize> {
+        self.loop_stack.iter().rposition(|c| c.6.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(label)))
+    }
+
+    fn emit_unknown_label(&mut self, label: &str, instructions: &mut Vec<BytecodeOp>) {
+        instructions.push(BytecodeOp::str(format!("there is no loop with the label [{label}] here")));
+        instructions.push(BytecodeOp::Throw);
+    }
+
     fn compile_for(&mut self, for_stmt: &For, instructions: &mut Vec<BytecodeOp>) {
         // Init
         if let Some(init) = &for_stmt.init {
@@ -4536,7 +4559,7 @@ impl CfmlCompiler {
                 if let Some((inc_name, step)) = Self::match_inc_dec_identifier(increment) {
                     if cond_name == inc_name {
                         self.compile_for_counted(
-                            &cond_name, c, cmp, step, &for_stmt.body, instructions,
+                            &cond_name, c, cmp, step, &for_stmt.body, &for_stmt.label, instructions,
                         );
                         return;
                     }
@@ -4568,6 +4591,7 @@ impl CfmlCompiler {
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
             self.open_tries.len(),
+            for_stmt.label.clone(),
         ));
 
             for s in &for_stmt.body {
@@ -4593,7 +4617,7 @@ impl CfmlCompiler {
                 _ => unreachable!("compile_for exit jump slot has unexpected op"),
             }
 
-            let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
+            let (break_indices, continue_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
             for idx in break_indices {
                 instructions[idx] = BytecodeOp::Jump(loop_end);
             }
@@ -4612,6 +4636,7 @@ impl CfmlCompiler {
         cmp: CmpOp,
         step: i64,
         body: &[Statement],
+        label: &Option<String>,
         instructions: &mut Vec<BytecodeOp>,
     ) {
         // Initial check: if the condition is already false at entry, skip
@@ -4629,6 +4654,7 @@ impl CfmlCompiler {
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
             self.open_tries.len(),
+            label.clone(),
         ));
 
         for s in body {
@@ -4649,7 +4675,7 @@ impl CfmlCompiler {
             *off = loop_end as u32;
         }
 
-        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -4798,7 +4824,7 @@ impl CfmlCompiler {
         ];
         while_body.extend(for_in.body.iter().cloned());
 
-        let loop_stmt = Statement::While(While {
+        let loop_stmt = Statement::While(While { label: for_in.label.clone(),
             condition: Expression::Literal(Literal {
                 value: LiteralValue::Bool(true),
                 location: loc,
@@ -5032,6 +5058,7 @@ impl CfmlCompiler {
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
             self.open_tries.len(),
+            for_in.label.clone(),
         ));
 
         for s in &for_in.body {
@@ -5051,7 +5078,7 @@ impl CfmlCompiler {
             instructions[j] = BytecodeOp::JumpIfFalse(loop_end);
         }
 
-        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -5082,7 +5109,7 @@ impl CfmlCompiler {
                         let body_without_stride =
                             &while_stmt.body[..while_stmt.body.len() - 1];
                         self.compile_for_counted(
-                            &cond_name, c, cmp, step, body_without_stride, instructions,
+                            &cond_name, c, cmp, step, body_without_stride, &while_stmt.label, instructions,
                         );
                         return;
                     }
@@ -5101,6 +5128,7 @@ impl CfmlCompiler {
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
             self.open_tries.len(),
+            while_stmt.label.clone(),
         ));
 
         for s in &while_stmt.body {
@@ -5112,7 +5140,7 @@ impl CfmlCompiler {
         let loop_end = instructions.len();
         Self::patch_cond_jump_target(instructions, jump_false_idx, loop_end);
 
-        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -5132,7 +5160,7 @@ impl CfmlCompiler {
                     {
                         let body_without_stride = &do_stmt.body[..do_stmt.body.len() - 1];
                         self.compile_do_counted(
-                            &cond_name, c, cmp, step, body_without_stride, instructions,
+                            &cond_name, c, cmp, step, body_without_stride, &do_stmt.label, instructions,
                         );
                         return;
                     }
@@ -5149,6 +5177,7 @@ impl CfmlCompiler {
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
             self.open_tries.len(),
+            do_stmt.label.clone(),
         ));
 
         for s in &do_stmt.body {
@@ -5162,7 +5191,7 @@ impl CfmlCompiler {
 
         let loop_end = instructions.len();
 
-        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -5180,6 +5209,7 @@ impl CfmlCompiler {
         cmp: CmpOp,
         step: i64,
         body: &[Statement],
+        label: &Option<String>,
         instructions: &mut Vec<BytecodeOp>,
     ) {
         let body_start = instructions.len();
@@ -5191,6 +5221,7 @@ impl CfmlCompiler {
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
             self.open_tries.len(),
+            label.clone(),
         ));
 
         for s in body {
@@ -5203,7 +5234,7 @@ impl CfmlCompiler {
 
         let loop_end = instructions.len();
 
-        let (break_indices, continue_indices, _, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, continue_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(loop_end);
         }
@@ -5231,6 +5262,7 @@ impl CfmlCompiler {
             self.tag_pair_stack.len(),
             self.finally_stack.len(),
             self.open_tries.len(),
+            None,
         )); // break support (not a loop)
 
         // CFML/Lucee `switch` is C-style: matching a case transfers control to
@@ -5291,7 +5323,7 @@ impl CfmlCompiler {
         let end_pos = instructions.len();
 
         // Patch break statements
-        let (break_indices, _, _, _, _, _) = self.loop_stack.pop().unwrap();
+        let (break_indices, _, _, _, _, _, _) = self.loop_stack.pop().unwrap();
         for idx in break_indices {
             instructions[idx] = BytecodeOp::Jump(end_pos);
         }

@@ -388,8 +388,27 @@ impl Parser {
             self.stmt_depth -= 1;
             return Err(self.parse_error("statement nesting too deep"));
         }
-        let result = self.parse_statement_body();
+        // `name: for (…)`, `name: while (…)`, `name: do { … }`. The label is
+        // read before the statement starts, so the loop's extent is its own.
+        let mut label = None;
+        if matches!(self.peek(0), Token::Identifier(_))
+            && matches!(self.peek(1), Token::Colon)
+            && matches!(self.peek(2), Token::For | Token::While | Token::Do)
+        {
+            label = self.extract_identifier().ok();
+            self.advance(); // the colon
+        }
+        let mut result = self.parse_statement_body();
         self.stmt_depth -= 1;
+        if let (Some(label), Ok(node)) = (label, &mut result) {
+            match node {
+                CfmlNode::Statement(Statement::For(s)) => s.label = Some(label),
+                CfmlNode::Statement(Statement::ForIn(s)) => s.label = Some(label),
+                CfmlNode::Statement(Statement::While(s)) => s.label = Some(label),
+                CfmlNode::Statement(Statement::Do(s)) => s.label = Some(label),
+                _ => result = Err(self.parse_error(&format!("Only a loop can carry the label `{label}`"))),
+            }
+        }
         result
     }
 
@@ -544,17 +563,19 @@ impl Parser {
         }
 
         if self.match_token(&Token::Break) {
+            let label = self.parse_jump_label(stmt_loc)?;
             self.match_token(&Token::Semicolon);
             return Ok(CfmlNode::Statement(Statement::Break(Break {
-                label: None,
+                label,
                 location: stmt_loc,
             })));
         }
 
         if self.match_token(&Token::Continue) {
+            let label = self.parse_jump_label(stmt_loc)?;
             self.match_token(&Token::Semicolon);
             return Ok(CfmlNode::Statement(Statement::Continue(Continue {
-                label: None,
+                label,
                 location: stmt_loc,
             })));
         }
@@ -2754,7 +2775,7 @@ impl Parser {
                     let iterable = self.parse_expression()?;
                     self.consume(&Token::RParen)?;
                     let body = self.parse_block_or_statement()?;
-                    return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+                    return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
                         var_declared: has_var,
                         variable: name,
                         iterable,
@@ -2793,7 +2814,7 @@ impl Parser {
                     location: loc,
                 }),
             );
-            return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+            return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
                 var_declared: true,
                 variable: tmp,
                 iterable,
@@ -2894,7 +2915,7 @@ impl Parser {
             }
         };
 
-        Ok(CfmlNode::Statement(Statement::For(Box::new(For {
+        Ok(CfmlNode::Statement(Statement::For(Box::new(For { label: None,
             init,
             condition,
             increment,
@@ -3068,7 +3089,7 @@ impl Parser {
             }));
             let init = Statement::Var(Var { name: idx.clone(), value: Some(from), location: loc });
             let increment = bin(ident(&idx), BinaryOpType::Add, step);
-            return Ok(CfmlNode::Statement(Statement::For(Box::new(For {
+            return Ok(CfmlNode::Statement(Statement::For(Box::new(For { label: None,
                 init: Some(Box::new(init)),
                 condition: Some(cond),
                 increment: Some(Box::new(bin(ident(&idx), BinaryOpType::Assign, increment))),
@@ -3083,7 +3104,7 @@ impl Parser {
             let init = Statement::Var(Var { name: counter.clone(), value: Some(int(1)), location: loc });
             let cond = bin(ident(&counter), BinaryOpType::LessEqual, times);
             let increment = bin(ident(&counter), BinaryOpType::Assign, bin(ident(&counter), BinaryOpType::Add, int(1)));
-            return Ok(CfmlNode::Statement(Statement::For(Box::new(For {
+            return Ok(CfmlNode::Statement(Statement::For(Box::new(For { label: None,
                 init: Some(Box::new(init)),
                 condition: Some(cond),
                 increment: Some(Box::new(increment)),
@@ -3103,7 +3124,7 @@ impl Parser {
                 }
                 _ => cond,
             };
-            return Ok(CfmlNode::Statement(Statement::While(While {
+            return Ok(CfmlNode::Statement(Statement::While(While { label: None,
                 condition,
                 body,
                 location: loc,
@@ -3139,7 +3160,7 @@ impl Parser {
                         var_tmp(arr_tmp.clone(), array),
                         var_tmp(cap_tmp.clone(), call("arrayLen", vec![ident(&arr_tmp)])),
                     ],
-                    Statement::For(Box::new(For {
+                    Statement::For(Box::new(For { label: None,
                         init: Some(Box::new(init)),
                         condition: Some(cond),
                         increment: Some(Box::new(increment)),
@@ -3152,7 +3173,7 @@ impl Parser {
             // item (or index) alone names the element binding.
             if let Some(binding) = item.clone().or(index.clone()) {
                 let name = var_name(&binding).unwrap_or_else(|| "item".to_string());
-                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
                     var_declared: false,
                     variable: name,
                     // Codegen marker: cfloop-array bound is min(entry, live) on Lucee.
@@ -3188,7 +3209,7 @@ impl Parser {
                 // Hoist the split list into a temp so it is built once.
                 return Ok(self.wrap_with_preamble(
                     vec![var_tmp(list_tmp.clone(), call("listToArray", vec![list, delims_expr()]))],
-                    Statement::For(Box::new(For {
+                    Statement::For(Box::new(For { label: None,
                         init: Some(Box::new(init)),
                         condition: Some(cond),
                         increment: Some(Box::new(increment)),
@@ -3200,7 +3221,7 @@ impl Parser {
             }
             if let Some(binding) = index.clone().or(item.clone()) {
                 let name = var_name(&binding).unwrap_or_else(|| "item".to_string());
-                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
                     var_declared: false,
                     variable: name,
                     iterable: call("listToArray", vec![list, delims_expr()]),
@@ -3226,7 +3247,7 @@ impl Parser {
                 for_body.extend(body);
                 return Ok(self.wrap_with_preamble(
                     vec![var_tmp(coll_tmp.clone(), collection.clone())],
-                    Statement::ForIn(Box::new(ForIn {
+                    Statement::ForIn(Box::new(ForIn { label: None,
                         var_declared: false,
                         variable: key_n,
                         iterable: call("structKeyArray", vec![ident(&coll_tmp)]),
@@ -3236,7 +3257,7 @@ impl Parser {
                     loc,
                 ));
             }
-            return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+            return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
                 var_declared: false,
                 variable: item_n,
                 iterable: collection,
@@ -3263,7 +3284,7 @@ impl Parser {
             };
             if let Some(binding) = index.clone().or(item.clone()) {
                 let name = var_name(&binding).unwrap_or_else(|| "row".to_string());
-                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
                     var_declared: false,
                     variable: name,
                     iterable: query,
@@ -3302,7 +3323,7 @@ impl Parser {
             };
             let mut for_body = vec![set_row(ident(&i_tmp))];
             for_body.extend(body);
-            let for_loop = Statement::For(Box::new(For {
+            let for_loop = Statement::For(Box::new(For { label: None,
                 init: Some(Box::new(Statement::Var(Var {
                     name: i_tmp.clone(),
                     value: Some(int(1)),
@@ -3343,7 +3364,7 @@ impl Parser {
             let init = Statement::Var(Var { name: once.clone(), value: Some(int(0)), location: loc });
             let cond = bin(ident(&once), BinaryOpType::Less, int(1));
             let inc = bin(ident(&once), BinaryOpType::Assign, bin(ident(&once), BinaryOpType::Add, int(1)));
-            return Ok(CfmlNode::Statement(Statement::For(Box::new(For {
+            return Ok(CfmlNode::Statement(Statement::For(Box::new(For { label: None,
                 init: Some(Box::new(init)),
                 condition: Some(cond),
                 increment: Some(Box::new(inc)),
@@ -3374,7 +3395,7 @@ impl Parser {
                 let end = get("endline").or(to.clone()).unwrap_or_else(null_lit);
                 let characters = get("characters").unwrap_or_else(null_lit);
                 let charset = get("charset").unwrap_or_else(null_lit);
-                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn {
+                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
                     var_declared: false,
                     variable: name,
                     iterable: call(
@@ -3393,7 +3414,7 @@ impl Parser {
         }
 
         // 9) No recognised attributes — infinite loop.
-        Ok(CfmlNode::Statement(Statement::While(While {
+        Ok(CfmlNode::Statement(Statement::While(While { label: None,
             condition: Expression::Literal(Literal { value: LiteralValue::Bool(true), location: loc }),
             body,
             location: loc,
@@ -3450,7 +3471,7 @@ impl Parser {
             }))),
             location: loc,
         }));
-        CfmlNode::Statement(Statement::For(Box::new(For {
+        CfmlNode::Statement(Statement::For(Box::new(For { label: None,
             init: Some(Box::new(init)),
             condition: Some(cond),
             increment: Some(Box::new(inc)),
@@ -3476,7 +3497,7 @@ impl Parser {
             }
         };
 
-        Ok(While {
+        Ok(While { label: None,
             condition,
             body,
             location: loc,
@@ -3492,7 +3513,7 @@ impl Parser {
         self.consume(&Token::RParen)?;
         self.match_token(&Token::Semicolon);
 
-        Ok(Do {
+        Ok(Do { label: None,
             body,
             condition,
             location: loc,
@@ -6149,6 +6170,15 @@ impl Parser {
     /// The attribute name of a `property` starting at the current token, with the
     /// number of tokens it spans: a word, optionally `ns:word` (Lucee keeps the
     /// whole `ns:word` as the metadata key) and `-word` runs (`data-x`).
+    /// The `name` of `break name` / `continue name`: on the keyword's own line,
+    /// so a statement starting on the next one is not taken for it.
+    fn parse_jump_label(&mut self, keyword: SourceLocation) -> Result<Option<String>, ParseError> {
+        if matches!(self.peek(0), Token::Identifier(_)) && self.current_location().start.line == keyword.start.line {
+            return Ok(Some(self.extract_identifier()?));
+        }
+        Ok(None)
+    }
+
     fn property_key(&self) -> Option<(String, usize)> {
         let word = |n: usize| match self.peek(n) {
             Token::Identifier(s) => Some(s.clone()),
