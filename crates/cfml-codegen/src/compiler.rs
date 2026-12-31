@@ -3006,15 +3006,16 @@ impl CfmlCompiler {
     /// Used by `+=`, `-=`, `*=`, `/=`, `%=`, `&=` so the existing value can be
     /// combined with the RHS regardless of whether the target is a plain
     /// variable, a struct member, or an array element.
-    /// For a compound assignment whose target holds a call, `i++` or other
-    /// code: emit that code into temporaries and return the assignment over
-    /// them. `None` when the target is safe to evaluate twice.
+    /// For an assignment whose target holds code that has to run before the
+    /// value, or only once: emit that code into temporaries and return the
+    /// assignment over them. `None` when the usual order does no harm.
     fn compound_target_once(&mut self, assign: &Assignment, instructions: &mut Vec<BytecodeOp>) -> Option<Assignment> {
-        if matches!(assign.operator, AssignOp::Equal) {
+        // With `=` and a literal value there is nothing to order.
+        if matches!(assign.operator, AssignOp::Equal) && matches!(assign.value, Expression::Literal(_)) {
             return None;
         }
-        // A plain name as an index is read before the value on Lucee, so it
-        // needs a temporary too when the value can change it (`a[i] += i++`).
+        // Lucee evaluates the target before the value. A plain name as an index
+        // needs a temporary when the value can change it (`a[i] = i++`).
         let value_runs_code = Self::may_run_code(&assign.value);
         let mut target = assign.target.clone();
         let mut temps = Vec::new();
@@ -3022,11 +3023,10 @@ impl CfmlCompiler {
         match &mut target {
             AssignTarget::Variable(_) => {}
             AssignTarget::StructAccess(obj, _) => {
-                Self::hoist_base(obj, value_runs_code, &prefix, &mut temps);
+                Self::hoist_target(obj, None, value_runs_code, &prefix, &mut temps);
             }
             AssignTarget::ArrayAccess(arr, idx) => {
-                Self::hoist_base(arr, value_runs_code, &prefix, &mut temps);
-                Self::hoist_index(idx, value_runs_code, &prefix, &mut temps);
+                Self::hoist_target(arr, Some(idx), value_runs_code, &prefix, &mut temps);
             }
         }
         if temps.is_empty() {
@@ -3050,6 +3050,46 @@ impl CfmlCompiler {
         Some(target)
     }
 
+    /// `compound_target_once` for an `=` that is an expression.
+    fn assign_target_once(&mut self, assign: &BinaryOp, instructions: &mut Vec<BytecodeOp>) -> Option<Box<BinaryOp>> {
+        if matches!(*assign.right, Expression::Literal(_)) {
+            return None;
+        }
+        let value_runs_code = Self::may_run_code(&assign.right);
+        let mut target = (*assign.left).clone();
+        let mut temps = Vec::new();
+        let prefix = format!("__target_{}_{}", assign.location.start.line, assign.location.start.column);
+        match &mut target {
+            Expression::MemberAccess(a) => {
+                Self::hoist_target(&mut a.object, None, value_runs_code, &prefix, &mut temps);
+            }
+            Expression::ArrayAccess(a) => {
+                Self::hoist_target(&mut a.array, Some(&mut a.index), value_runs_code, &prefix, &mut temps);
+            }
+            _ => {}
+        }
+        if temps.is_empty() {
+            return None;
+        }
+        self.store_temps(temps, instructions);
+        Some(Box::new(BinaryOp { left: Box::new(target), ..assign.clone() }))
+    }
+
+    /// The parts of an assignment target that run first: the container, then
+    /// the index when there is one.
+    fn hoist_target(
+        base: &mut Expression,
+        index: Option<&mut Expression>,
+        value_runs_code: bool,
+        prefix: &str,
+        temps: &mut Vec<(String, Expression)>,
+    ) {
+        Self::hoist_base(base, value_runs_code, prefix, temps);
+        if let Some(index) = index {
+            Self::hoist_index(index, value_runs_code, prefix, temps);
+        }
+    }
+
     fn store_temps(&mut self, temps: Vec<(String, Expression)>, instructions: &mut Vec<BytecodeOp>) {
         for (name, expr) in temps {
             self.compile_expression(&expr, instructions);
@@ -3063,6 +3103,9 @@ impl CfmlCompiler {
             Expression::Literal(_) | Expression::Identifier(_) | Expression::This(_) => false,
             // `"total#suffix#"` only reads, unless a part does more.
             Expression::StringInterpolation(s) => s.parts.iter().any(Self::may_run_code),
+            Expression::Array(a) => a.elements.iter().any(Self::may_run_code),
+            Expression::Struct(s) => s.pairs.iter().any(|(k, v)| Self::may_run_code(k) || Self::may_run_code(v)),
+            Expression::Closure(_) | Expression::ArrowFunction(_) => false,
             Expression::MemberAccess(a) => Self::may_run_code(&a.object),
             Expression::ArrayAccess(a) => Self::may_run_code(&a.array) || Self::may_run_code(&a.index),
             Expression::BinaryOp(b) => {
@@ -3094,6 +3137,11 @@ impl CfmlCompiler {
     }
 
     fn hoist_index(index: &mut Expression, value_runs_code: bool, prefix: &str, temps: &mut Vec<(String, Expression)>) {
+        // A `__compound_` temporary is assigned by the value itself; reading it
+        // first would read nothing.
+        if matches!(index, Expression::Identifier(id) if id.name.starts_with("__compound_")) {
+            return;
+        }
         if Self::may_run_code(index) || (value_runs_code && !matches!(index, Expression::Literal(_))) {
             Self::hoist(index, prefix, temps);
         }
@@ -3621,9 +3669,8 @@ impl CfmlCompiler {
                 }
             }
             Statement::Assignment(assign) => {
-                // `a[f()] += v` reads and writes the same target. Anything in
-                // it that could answer differently the second time (`f()`,
-                // `i++`) is evaluated once, before `v`, as on Lucee.
+                // The target is evaluated before the value, as on Lucee, and
+                // once: `a[f()] += v` reads and writes the same element.
                 let once = self.compound_target_once(assign, instructions);
                 let assign = once.as_ref().unwrap_or(assign);
                 // Hot-path: x += <int>, x -= <int>, x *= <int> compile to a single
@@ -6322,6 +6369,11 @@ impl CfmlCompiler {
                     let discarded = std::mem::take(&mut self.discard_assign_value);
                     let want_value = self.need_assign_value || !discarded;
                     self.need_assign_value = false;
+
+                    // The target runs before the value, as on Lucee (this is
+                    // the form a script `a[i] = v` takes).
+                    let once = self.assign_target_once(binop, instructions);
+                    let binop = once.as_ref().unwrap_or(binop);
 
                     // Dynamic/quoted-string LHS: `"variables.x" = v` (literal) or
                     // `"#scope#.#prop#" = v` (interpolated). CFML treats a
