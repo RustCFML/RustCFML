@@ -224,18 +224,9 @@ pub struct CfmlCompiler {
     /// of growing a fresh Vec by doubling and then `shrink_to_fit`-copying it —
     /// the largest code-generation allocation for a big component.
     instr_scratch: Vec<Vec<BytecodeOp>>,
-    /// True while compiling an assignment that appears in VALUE position — i.e.
-    /// the RHS of an enclosing assignment (`a = b = c`), so the assignment must
-    /// leave its assigned value on the stack for the outer store to consume. A
-    /// statement-level assignment leaves it false: the consuming store ops emit
-    /// NO extra `Dup`, so a statement-level store does no stack traffic it then
-    /// has to pop.
-    need_assign_value: bool,
-    /// Set by a statement-level caller immediately before it compiles an
-    /// assignment expression whose value it throws away (`x = 1;`, a `for`
-    /// increment). An assignment anywhere else is in value position and leaves
-    /// the assigned value on the stack, as on Lucee (`cond ? (n = 3) : 0`,
-    /// `len(n &= "23")`, `a += b += 3`).
+    /// Set by a caller that compiles an assignment as a statement of its own,
+    /// so the assignment leaves nothing on the stack. Anywhere else an
+    /// assignment is an expression and leaves its value.
     discard_assign_value: bool,
     /// Source file path this program is being compiled from, stamped onto every
     /// `BytecodeFunction` so app-scope functions carry a stable, serializable
@@ -2142,7 +2133,6 @@ impl CfmlCompiler {
             in_component_method: false,
             in_component_body: false,
             instr_scratch: Vec::new(),
-            need_assign_value: false,
             discard_assign_value: false,
             source_file: None,
         }
@@ -2386,10 +2376,15 @@ impl CfmlCompiler {
         self.program
     }
 
+    fn is_assignment(expr: &Expression) -> bool {
+        matches!(expr, Expression::BinaryOp(b) if b.operator == BinaryOpType::Assign)
+    }
+
     fn compile_node(&mut self, node: &CfmlNode, instructions: &mut Vec<BytecodeOp>) {
         match node {
             CfmlNode::Statement(stmt) => self.compile_statement(stmt, instructions),
             CfmlNode::Expression(expr) => {
+                self.discard_assign_value = Self::is_assignment(expr);
                 self.compile_expression(expr, instructions);
                 instructions.push(BytecodeOp::Pop);
             }
@@ -2998,10 +2993,6 @@ impl CfmlCompiler {
         }
     }
 
-    fn is_assign_expr(expr: &Expression) -> bool {
-        matches!(expr, Expression::BinaryOp(b) if b.operator == BinaryOpType::Assign)
-    }
-
     /// Push the current value of a compound-assignment target onto the stack.
     /// Used by `+=`, `-=`, `*=`, `/=`, `%=`, `&=` so the existing value can be
     /// combined with the RHS regardless of whether the target is a plain
@@ -3607,7 +3598,7 @@ impl CfmlCompiler {
                         instructions.push(BytecodeOp::Pop);
                     }
                 } else {
-                    self.discard_assign_value = Self::is_assign_expr(&expr_stmt.expr);
+                    self.discard_assign_value = Self::is_assignment(&expr_stmt.expr);
                     self.compile_expression(&expr_stmt.expr, instructions);
                     instructions.push(BytecodeOp::Pop);
                 }
@@ -3635,20 +3626,7 @@ impl CfmlCompiler {
                 };
                 instructions.push(BytecodeOp::DeclareLocal(Name::from(&name)));
                 if let Some(value) = &var.value {
-                    // `var x = y = expr` — the initialiser is itself an assignment
-                    // (value position), so it must LEAVE its assigned value on the
-                    // stack for the `StoreLocal(x)` below to consume. Without
-                    // `need_assign_value`, the inner assignment stored `y` but left
-                    // nothing, so `x` was never bound — "Variable 'x' is undefined"
-                    // (Preside's ObjectPicker.cfc:
-                    // `var labelRenderer = args.labelRenderer = args.labelRenderer ?: …`).
-                    // Same fix as the `return x = expr` arm below.
-                    if matches!(value, Expression::BinaryOp(b) if b.operator == BinaryOpType::Assign)
-                    {
-                        self.need_assign_value = true;
-                    }
                     self.compile_expression(value, instructions);
-                    self.need_assign_value = false;
                     // `var x = voidFn()` — a Null initialiser must NOT create the
                     // key (CFML null-assignment semantics), same as `local.x =`.
                     if Self::expr_may_be_null(value) {
@@ -3880,20 +3858,7 @@ impl CfmlCompiler {
             }
             Statement::Return(ret) => {
                 if let Some(value) = &ret.value {
-                    // A return value is a VALUE position, so `return x = expr`
-                    // must yield the assigned value (Lucee/ACF/BoxLang), exactly
-                    // like an assignment used as an RHS. Without setting
-                    // `need_assign_value`, the assignment stored but left nothing
-                    // on the stack, so the function returned null — e.g. Preside's
-                    // `return alerts = obj.selectData(...)` returned null and the
-                    // caller's `criticalAlerts.recordCount` threw "undefined"
-                    // (surfaced on the admin sitetree once GH #259 was fixed).
-                    if matches!(value, Expression::BinaryOp(b) if b.operator == BinaryOpType::Assign)
-                    {
-                        self.need_assign_value = true;
-                    }
                     self.compile_expression(value, instructions);
-                    self.need_assign_value = false;
                 } else {
                     instructions.push(BytecodeOp::Null);
                 }
@@ -4613,7 +4578,7 @@ impl CfmlCompiler {
 
             if let Some(increment) = &for_stmt.increment {
                 if !self.try_emit_inc_dec_statement(increment, instructions) {
-                    self.discard_assign_value = Self::is_assign_expr(increment);
+                    self.discard_assign_value = Self::is_assignment(increment);
                     self.compile_expression(increment, instructions);
                     instructions.push(BytecodeOp::Pop);
                 }
@@ -6377,9 +6342,7 @@ impl CfmlCompiler {
                     // True only when it is in value position (the RHS of an
                     // enclosing assignment). Captured-and-reset here so the
                     // recursive RHS compile below starts from a clean slate.
-                    let discarded = std::mem::take(&mut self.discard_assign_value);
-                    let want_value = self.need_assign_value || !discarded;
-                    self.need_assign_value = false;
+                    let want_value = !std::mem::take(&mut self.discard_assign_value);
 
                     // The target runs before the value, as on Lucee (this is
                     // the form a script `a[i] = v` takes).
@@ -6403,14 +6366,7 @@ impl CfmlCompiler {
                         return;
                     }
 
-                    // A chained RHS (`b = c` in `a = b = c`) must itself leave a
-                    // value for this assignment's store to consume.
-                    self.need_assign_value = matches!(
-                        &*binop.right,
-                        Expression::BinaryOp(b) if b.operator == BinaryOpType::Assign
-                    );
                     self.compile_expression(&binop.right, instructions);
-                    self.need_assign_value = false;
 
                     // CFML null-assignment semantics: `x = voidFn()` (a Null RHS)
                     // must DELETE the target, not materialize a null-valued key.
@@ -6428,6 +6384,9 @@ impl CfmlCompiler {
                             let guard_idx = instructions.len() - 1;
                             instructions.push(BytecodeOp::Pop); // drop the Null
                             instructions.push(BytecodeOp::UnsetPath(std::sync::Arc::new(path)));
+                            if want_value {
+                                instructions.push(BytecodeOp::Null);
+                            }
                             instructions.push(BytecodeOp::Jump(0)); // -> end (patched)
                             unset_end_jump = Some(instructions.len() - 1);
                             instructions[guard_idx] = BytecodeOp::JumpIfNotNull(instructions.len());
@@ -6452,6 +6411,12 @@ impl CfmlCompiler {
                             // stray `Dup` on the stack.
                             if want_value {
                                 instructions.push(BytecodeOp::Dup);
+                            }
+                            // The temporary of a compound assignment used as a
+                            // value belongs to this call, never to `variables`,
+                            // which concurrent requests may share.
+                            if ident.name.starts_with("__compound_") {
+                                instructions.push(BytecodeOp::DeclareLocal(Name::from(&ident.name)));
                             }
                             instructions.push(BytecodeOp::StoreLocal(Name::from(&ident.name)));
                         }

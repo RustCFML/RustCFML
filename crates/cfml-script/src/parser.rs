@@ -17,6 +17,9 @@ pub struct Parser {
     /// deeply nested expression (e.g. `((((...))))`) returns a parse error
     /// instead of overflowing the stack.
     expr_depth: usize,
+    /// Set while a statement parses its own left-hand side: a compound operator
+    /// found there is left for the statement parser (`Statement::Assignment`).
+    stmt_lhs: bool,
     /// Current statement-recursion depth, bounded by `MAX_STMT_DEPTH`. Nested
     /// blocks and function declarations (`if(true){if(true){...}}`, and the
     /// `<cfif>`/`<cfloop>` tags that lower to them) recurse through
@@ -148,6 +151,7 @@ impl Parser {
             current: 0,
             doc_comments,
             expr_depth: 0,
+            stmt_lhs: false,
             stmt_depth: 0,
             fn_body_depth: 0,
         }
@@ -2343,10 +2347,9 @@ impl Parser {
             })));
         }
 
-        // Expression statement (may be assignment). The head is parsed without
-        // the expression-level compound assignment, so `lhs OP= rhs;` reaches
-        // the `Statement::Assignment` path below.
-        let expr = self.parse_statement_head_expression()?;
+        // Expression statement (may be assignment)
+        self.stmt_lhs = true;
+        let expr = self.parse_expression()?;
 
         // Check for compound assignment on expressions
         if let Some(assign_op) = self.check_assignment_op() {
@@ -6993,34 +6996,20 @@ impl Parser {
         // Bound expression recursion so deeply nested input (e.g. `((((...))))`)
         // returns a parse error instead of overflowing the stack.
         self.enter_expr_depth()?;
-        let result = self.parse_assignment_expr(true);
+        let result = self.parse_assignment_expr();
         self.expr_depth -= 1;
         result
     }
 
-    /// [`Self::parse_expression`] for the head of an expression statement: a
-    /// compound operator after it belongs to the statement (`x += 1;`), which
-    /// compiles through `Statement::Assignment`, so it is left unconsumed.
-    fn parse_statement_head_expression(&mut self) -> Result<Expression, ParseError> {
-        self.enter_expr_depth()?;
-        let result = self.parse_assignment_expr(false);
-        self.expr_depth -= 1;
-        result
-    }
-
-    /// `compound`: also accept `lhs OP= rhs` as an expression. A compound
-    /// assignment is a value on Lucee wherever an expression is
-    /// (`return name &= ".docx"`, `m = ( n += 4 )`, `cond ? n += 2 : 0`).
-    fn parse_assignment_expr(&mut self, compound: bool) -> Result<Expression, ParseError> {
+    fn parse_assignment_expr(&mut self) -> Result<Expression, ParseError> {
+        // Only this level belongs to the statement; nested expressions do not.
+        let stmt_lhs = std::mem::take(&mut self.stmt_lhs);
         let expr = self.parse_ternary()?;
 
-        if compound {
-            if let Some(bin_op) = self.compound_assign_binop() {
-                if matches!(
-                    expr,
-                    Expression::Identifier(_) | Expression::MemberAccess(_) | Expression::ArrayAccess(_)
-                ) {
-                    return self.parse_compound_assign_value(expr, bin_op);
+        if !stmt_lhs {
+            if let Some(op) = self.compound_assign_binop() {
+                if Self::is_compound_target(&expr) {
+                    return self.parse_compound_value(expr, op);
                 }
             }
         }
@@ -7092,41 +7081,72 @@ impl Parser {
                     location: self.current_location(),
                 })));
             }
-        } else if let Some(bin_op) = self.compound_assign_binop() {
-            if matches!(
-                expr,
-                Expression::Identifier(_)
-                    | Expression::MemberAccess(_)
-                    | Expression::ArrayAccess(_)
-            ) {
-                return self.parse_compound_assign_value(expr, bin_op);
+        } else if let Some(op) = self.compound_assign_binop() {
+            if Self::is_compound_target(&expr) {
+                return self.parse_compound_value(expr, op);
             }
         }
 
         Ok(expr)
     }
 
-    /// `target OP= rhs` in value position, with the operator as the current
-    /// token: `target = (target OP rhs)`, whose value is the assigned one.
-    fn parse_compound_assign_value(
-        &mut self,
-        target: Expression,
-        bin_op: BinaryOpType,
-    ) -> Result<Expression, ParseError> {
+    fn is_compound_target(expr: &Expression) -> bool {
+        matches!(expr, Expression::Identifier(_) | Expression::MemberAccess(_) | Expression::ArrayAccess(_))
+    }
+
+    /// `target OP= value` used as a value: `target = (target OP value)`, whose
+    /// value is the new one. The target appears twice, so an index or a call in
+    /// it goes into a temporary and runs once, as on Lucee.
+    fn parse_compound_value(&mut self, target: Expression, op: BinaryOpType) -> Result<Expression, ParseError> {
+        let location = self.current_location();
         self.advance(); // consume the compound operator
-        let value = self.parse_assignment_rhs()?;
-        let combined = Expression::BinaryOp(Box::new(BinaryOp {
-            left: Box::new(target.clone()),
-            operator: bin_op,
-            right: Box::new(value),
-            location: self.current_location(),
-        }));
-        Ok(Expression::BinaryOp(Box::new(BinaryOp {
-            left: Box::new(target),
-            operator: BinaryOpType::Assign,
-            right: Box::new(combined),
-            location: self.current_location(),
-        })))
+        self.enter_expr_depth()?;
+        let value = self.parse_assignment_rhs();
+        self.expr_depth -= 1;
+        let value = value?;
+        let mut read = target.clone();
+        let mut write = target;
+        let mut temps = 0;
+        let prefix = format!("__compound_{}_{}", location.start.line, location.start.column);
+        Self::evaluate_once(&mut read, &mut write, &prefix, &mut temps);
+        let binary = |left, operator, right| {
+            Expression::BinaryOp(Box::new(BinaryOp { left: Box::new(left), operator, right: Box::new(right), location }))
+        };
+        let combined = binary(read, op, value);
+        Ok(binary(write, BinaryOpType::Assign, combined))
+    }
+
+    /// Walk the two copies of a compound target together. Where evaluating a part
+    /// twice could differ, `read` (compiled first) keeps the expression and
+    /// stores its result in a temporary, and `write` loads the temporary.
+    fn evaluate_once(read: &mut Expression, write: &mut Expression, prefix: &str, temps: &mut usize) {
+        fn hoist(read: &mut Expression, write: &mut Expression, prefix: &str, temps: &mut usize) {
+            if matches!(read, Expression::Identifier(_) | Expression::Literal(_)) {
+                return;
+            }
+            let location = SourceLocation::default();
+            let temp = Expression::Identifier(Identifier { name: format!("{prefix}_{temps}"), location });
+            *temps += 1;
+            let value = std::mem::replace(read, temp.clone());
+            *read = Expression::BinaryOp(Box::new(BinaryOp {
+                left: Box::new(temp.clone()),
+                operator: BinaryOpType::Assign,
+                right: Box::new(value),
+                location,
+            }));
+            *write = temp;
+        }
+        match (read, write) {
+            (Expression::MemberAccess(r), Expression::MemberAccess(w)) => {
+                Self::evaluate_once(&mut r.object, &mut w.object, prefix, temps);
+            }
+            (Expression::ArrayAccess(r), Expression::ArrayAccess(w)) => {
+                Self::evaluate_once(&mut r.array, &mut w.array, prefix, temps);
+                hoist(&mut r.index, &mut w.index, prefix, temps);
+            }
+            (Expression::Identifier(_), _) => {}
+            (r, w) => hoist(r, w, prefix, temps),
+        }
     }
 
     fn parse_ternary(&mut self) -> Result<Expression, ParseError> {
@@ -8081,6 +8101,11 @@ impl Parser {
                                     match node {
                                         CfmlNode::Statement(Statement::Expression(es)) => Some(es.expr),
                                         CfmlNode::Expression(expr) => Some(expr),
+                                        // `#n += 1#` reads as a statement above; its
+                                        // value is wanted here.
+                                        CfmlNode::Statement(Statement::Assignment(a)) if !matches!(a.operator, AssignOp::Equal) => {
+                                            Parser::new(expr_str.clone()).parse_expression().ok()
+                                        }
                                         _ => None,
                                     }
                                 });
