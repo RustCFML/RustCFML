@@ -4217,7 +4217,7 @@ fn fn_array_is_defined(args: Vec<CfmlValue>) -> CfmlResult {
         let idx = get_int(&args, 1)? as usize;
         match &args[0] {
             CfmlValue::Array(arr) => {
-                return Ok(CfmlValue::Bool(idx >= 1 && idx <= arr.len()));
+                return Ok(CfmlValue::Bool(element_is_defined(arr, idx)));
             }
             // The arguments scope is array-like (see fn_is_array/fn_array_len):
             // arrayIsDefined(arguments, i) tests the i-th bound arg.
@@ -21268,13 +21268,22 @@ fn fn_new_line(_args: Vec<CfmlValue>) -> CfmlResult {
 
 // ---- Array functions ----
 
+/// Whether the 1-based `idx` holds an element. A null one counts only with
+/// nullSupport on, as on Lucee.
+fn element_is_defined(arr: &cfml_common::dynamic::CfmlArray, idx: usize) -> bool {
+    if idx < 1 || idx > arr.len() {
+        return false;
+    }
+    cfml_common::null_support::enabled() || !matches!(arr.get(idx - 1), Some(CfmlValue::Null))
+}
+
 fn fn_array_index_exists(args: Vec<CfmlValue>) -> CfmlResult {
     // GH #340: a binary is a byte[] — see `binary_arg0_as_array`.
     let args = binary_arg0_as_array(args);
     match args.get(0) {
         Some(CfmlValue::Array(arr)) => {
             let idx = get_int(&args, 1)? as usize;
-            Ok(CfmlValue::Bool(idx >= 1 && idx <= arr.len()))
+            Ok(CfmlValue::Bool(element_is_defined(arr, idx)))
         }
         _ => Err(CfmlError::runtime("arrayIndexExists() requires an array".to_string())),
     }

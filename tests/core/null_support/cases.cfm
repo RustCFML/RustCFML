@@ -73,6 +73,11 @@ function nullSupportCases( required box ) {
     r[ "query for-in row ske" ]        = nsT( function() { var q = queryNew( "a", "varchar", [ { a: nsNull() } ] ); for ( var row in q ) { return nsB( structKeyExists( row, "a" ) ); } } );
     r[ "queryEach null cell" ]         = nsT( function() { var q = queryNew( "a", "varchar", [ { a: nsNull() } ] ); var o = ""; queryEach( q, function( row ) { o &= isNull( row.a ) ? "N" : "V"; } ); return o; } );
     r[ "query cell isNull" ]           = nsT( function() { var q = queryNew( "a", "varchar", [ { a: nsNull() } ] ); return nsB( isNull( q.a[ 1 ] ) ); } );
+    // ---- null array elements
+    r[ "null element isDefined" ]      = nsT( function() { var a = [ 1, 2 ]; a[ 2 ] = nsNull(); return nsB( arrayIsDefined( a, 2 ) ); } );
+    r[ "null element indexExists" ]    = nsT( function() { var a = [ 1, nsNull() ]; return nsB( arrayIndexExists( a, 2 ) ); } );
+    r[ "null element read" ]           = nsT( function() { var a = [ 1, nsNull() ]; return nsB( isNull( a[ 2 ] ) ) & ( a[ 2 ] ?: "d" ); } );
+    r[ "null element plain read" ]     = nsT( function() { var a = [ 1, nsNull() ]; var x = a[ 2 ]; return "read"; } );
     // ---- unchanged by the mode
     r[ "struct elvis" ]                = nsT( function() { var s = {}; s.k = nsNull(); return s.k ?: "d"; } );
     r[ "undefined var elvis" ]         = nsT( function() { return nsNeverDefined ?: "d"; } );

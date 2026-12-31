@@ -14,6 +14,10 @@ suiteBegin( "nullSupport = true keeps a null as a value (and false, the default,
 // Every expectation was taken from Lucee 7.1.2.191 in the same mode.
 
 expectedTrue = {
+    "null element isDefined": "T",
+    "null element indexExists": "T",
+    "null element read": "Td",
+    "null element plain read": "read",
     "query for-in row ske": "T",
     "arguments.k=null ske": "T",
     "query for-in null cell": "T",
@@ -79,6 +83,10 @@ expectedTrue = {
 };
 
 expectedFalse = {
+    "null element isDefined": "F",
+    "null element indexExists": "F",
+    "null element read": "Td",
+    "null element plain read": "THROW",
     "query for-in row ske": "T",
     "arguments.k=null ske": "F",
     "query for-in null cell": "F",
