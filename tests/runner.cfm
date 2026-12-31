@@ -52,6 +52,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="core/test_page_variables_scope_members.cfm" />
 <cf_runtest file="core/test_page_scope_shared_struct.cfm" />
 <cf_runtest file="core/test_closure_scope_chain.cfm" />
+<cf_runtest file="oop/test_namespaced_property_attributes.cfm" />
 <cf_runtest file="oop/test_local_alias_of_variables_member.cfm" />
 <cf_runtest file="oop/test_closure_mutating_chain_root.cfm" />
 <cf_runtest file="core/test_keyword_loop_variables.cfm" />

@@ -6143,6 +6143,30 @@ impl Parser {
         Ok(spec.build())
     }
 
+    /// The attribute name of a `property` starting at the current token, with the
+    /// number of tokens it spans: a word, optionally `ns:word` (Lucee keeps the
+    /// whole `ns:word` as the metadata key) and `-word` runs (`data-x`).
+    fn property_key(&self) -> Option<(String, usize)> {
+        let word = |n: usize| match self.peek(n) {
+            Token::Identifier(s) => Some(s.clone()),
+            other => self.token_as_string(other),
+        };
+        let mut key = word(0)?;
+        let mut len = 1;
+        loop {
+            let sep = match self.peek(len) {
+                Token::Colon => ':',
+                Token::Minus => '-',
+                _ => break,
+            };
+            let Some(next) = word(len + 1) else { break };
+            key.push(sep);
+            key.push_str(&next);
+            len += 2;
+        }
+        Some((key, len))
+    }
+
     fn parse_property(&mut self) -> Result<Property, ParseError> {
         let loc = self.current_location();
 
@@ -6156,18 +6180,16 @@ impl Parser {
         // accessors were generated — FW/1's `getUserName()` etc. vanished). We do NOT
         // treat a bare numeric (`property foo = 5`) as kv, so the positional
         // default-shorthand `property [type] name = <number>` still parses as a default.
-        let is_kv = {
-            let has_ident = matches!(self.peek(0), Token::Identifier(_))
-                || self.token_as_string(&self.peek(0).clone()).is_some();
-            let value_after_eq = matches!(
-                self.peek(2),
-                Token::String(_) | Token::Identifier(_) | Token::True | Token::False
-            );
-            // `property api:flag name="x"` / `property api:key="v" name="x"`: a
-            // namespaced attribute can only open the key-value form.
-            (has_ident && matches!(self.peek(1), Token::Equal) && value_after_eq)
-                || (has_ident && matches!(self.peek(1), Token::Colon))
-        };
+        // `property api:flag name="x"`: a namespaced attribute can only open the
+        // key-value form, with or without a value.
+        let is_kv = self.property_key().is_some_and(|(key, n)| {
+            key.contains(':')
+                || (matches!(self.peek(n), Token::Equal)
+                    && matches!(
+                        self.peek(n + 1),
+                        Token::String(_) | Token::Identifier(_) | Token::True | Token::False
+                    ))
+        });
 
         if is_kv {
             return self.parse_property_kv(loc);
@@ -6209,47 +6231,19 @@ impl Parser {
         let mut spec = PropertySpec::new(loc);
 
         loop {
-            // A namespaced key (`dataApiRenderer:myapi`, `one:two:three`) lexes
-            // as names joined by `:`. Lucee keeps the whole spelling as the
-            // attribute name, with or without a value.
-            let mut key_tokens = 1usize;
-            while matches!(self.peek(key_tokens), Token::Colon)
-                && (matches!(self.peek(key_tokens + 1), Token::Identifier(_))
-                    || self.token_as_string(&self.peek(key_tokens + 1).clone()).is_some())
-            {
-                key_tokens += 2;
-            }
-            let next_is_eq = matches!(self.peek(key_tokens), Token::Equal);
-
-            // The attribute key: an identifier in any position; a keyword-as-string
-            // only in the key=value form (e.g. `type="x"`) or as the head of a
-            // namespaced key. A token that is not a valid attribute name (`;`,
-            // `}`, EOF, …) ends the attribute list.
-            let mut key = if let Token::Identifier(ref s) = self.peek(0) {
-                s.clone()
-            } else if next_is_eq || key_tokens > 1 {
-                match self.token_as_string(&self.peek(0).clone()) {
-                    Some(s) => s,
-                    None => break,
-                }
-            } else {
+            // The attribute key: an identifier in any position; a keyword only in
+            // the key=value and namespaced forms (e.g. `type="x"`). A token that
+            // is not a valid attribute name (`;`, `}`, EOF, …) ends the list.
+            let Some((key, key_len)) = self.property_key() else { break };
+            let next_is_eq = matches!(self.peek(key_len), Token::Equal);
+            if !next_is_eq && key_len == 1 && !matches!(self.peek(0), Token::Identifier(_)) {
                 break;
-            };
-            for part in (2..key_tokens).step_by(2) {
-                let piece = match self.peek(part) {
-                    Token::Identifier(s) => s.clone(),
-                    other => self.token_as_string(&other.clone()).unwrap_or_default(),
-                };
-                key.push(':');
-                key.push_str(&piece);
-            }
-            // Leave the key's last token current: both arms below consume one.
-            for _ in 1..key_tokens {
-                self.advance();
             }
 
             if next_is_eq {
-                self.advance(); // consume key
+                for _ in 0..key_len {
+                    self.advance(); // consume key
+                }
                 self.advance(); // consume =
 
                 // For "default", parse as an expression (number, string, boolean, …).
@@ -6296,7 +6290,9 @@ impl Parser {
                 // Bare annotation with no value (e.g. `inject delegate delegatePrefix`).
                 // Lucee records these with an empty-string value; parsing MUST continue
                 // past them so following annotations aren't dropped.
-                self.advance(); // consume key
+                for _ in 0..key_len {
+                    self.advance(); // consume key
+                }
                 spec.flag(&key);
             }
         }
