@@ -330,7 +330,16 @@ pub(crate) fn op_get_index(
                     *ip = vm.raise_catchable(stack, &msg, "expression")?;
                     return Ok(());
                 }
-                _ => stack.push(arr.get(idx).unwrap_or(CfmlValue::Null)),
+                _ => match arr.get(idx) {
+                    // With nullSupport off a null element is not defined, and
+                    // Lucee refuses to read it.
+                    Some(CfmlValue::Null) if throw_on_miss && !vm.null_support => {
+                        let msg = format!("Element at position [{}] does not exist in list", idx + 1);
+                        *ip = vm.raise_catchable(stack, &msg, "expression")?;
+                        return Ok(());
+                    }
+                    value => stack.push(value.unwrap_or(CfmlValue::Null)),
+                },
             }
         }
         // GH #340: a binary IS a Java `byte[]` on Lucee, so `b[1]` reads byte 1
