@@ -5,6 +5,8 @@
 //! exercise one thing each. Replies are `OK <value>` or
 //! `ERR <kind>|<type>|<message>|<detail>`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::OnceLock;
@@ -57,14 +59,20 @@ fn run(line: &str) -> std::result::Result<String, DispatchError> {
     }
 }
 
+/// Lines received and not yet answered.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
+
 fn serve(stream: TcpStream) {
     let mut out = stream.try_clone().expect("clone");
     for line in BufReader::new(stream).lines().map_while(|l| l.ok()) {
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
         let reply = match run(&line) {
             Ok(v) => format!("OK {v}\n"),
             Err(e) => format!("ERR {:?}|{}|{}|{}\n", e.kind, e.error_type, e.message, e.detail),
         };
-        if out.write_all(reply.as_bytes()).is_err() {
+        let written = out.write_all(reply.as_bytes());
+        ANSWERING.fetch_sub(1, Ordering::SeqCst);
+        if written.is_err() {
             return;
         }
     }
@@ -106,6 +114,12 @@ fn on_stop(timeout: Duration) -> Result<()> {
         // Draining: CFML must still run while the server is stopping.
         let last = invoke("hit", "").unwrap_or_else(|e| format!("failed: {e}"));
         let _ = std::fs::write(path, format!("{last} {}", timeout.as_secs()));
+    }
+    // A gateway stops only once what it is handling has been answered: the
+    // process may exit as soon as this returns.
+    let deadline = Instant::now() + timeout;
+    while ANSWERING.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
 }
