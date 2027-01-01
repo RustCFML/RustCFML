@@ -564,10 +564,16 @@ mod tests {
         let fp = footprint_bytes().expect("some footprint metric is available");
         assert!(fp > 1024 * 1024, "a running test process is bigger than 1MB: {fp}");
         assert!(fp < 64 * 1024 * 1024 * 1024, "and smaller than 64GB: {fp}");
-        // The OS metric, where we have one, must not exceed mimalloc's RSS by
-        // more than noise: RSS counts everything the footprint does and more.
-        if let (Some(os), Some(rss)) = (os_footprint(), mimalloc_rss()) {
-            assert!(os <= rss + 64 * 1024 * 1024, "os={os} rss={rss}");
+        // The OS metric, where it is a per-process one, must not exceed
+        // mimalloc's RSS by more than noise: RSS counts everything the footprint
+        // does and more. Under a cgroup limit the metric is the whole cgroup's
+        // working set, which includes every other process in it (the other test
+        // binaries, the servers they start), so there is nothing to compare:
+        // CI measured os=71MB against rss=2MB for this process.
+        if cgroup_limit_bytes().is_none() {
+            if let (Some(os), Some(rss)) = (os_footprint(), mimalloc_rss()) {
+                assert!(os <= rss + 64 * 1024 * 1024, "os={os} rss={rss}");
+            }
         }
     }
 
