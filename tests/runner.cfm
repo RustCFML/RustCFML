@@ -39,6 +39,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="tags/test_compound_assignment_targets_tags.cfm" />
 <cf_runtest file="core/test_null_array_elements.cfm" />
 <cf_runtest file="core/test_iterators_skip_null.cfm" />
+<cf_runtest file="core/test_keyword_numeric_member.cfm" />
 <cf_runtest file="core/test_callstack_after_include.cfm" />
 <cf_runtest file="core/test_recursion_and_depth_limits.cfm" />
 <cf_runtest file="core/test_finally_return_break_continue.cfm" />
@@ -911,6 +912,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="lifecycle/test_application_timezone_locale.cfm" />
 <cf_runtest file="lifecycle/test_application_settings_in_thread.cfm" />
 <cf_runtest file="lifecycle/test_application_pseudo_include.cfm" />
+<cf_runtest file="lifecycle/test_application_include_function.cfm" />
 <cf_runtest file="lifecycle/test_application_shared_variables.cfm" />
 
 <!--- super.method() from an Application.cfc body with no materialized `this`:

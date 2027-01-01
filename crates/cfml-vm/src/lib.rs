@@ -47163,6 +47163,14 @@ impl CfmlVirtualMachine {
             }
             CfmlStruct::new(method_table)
         };
+        // The methods seeded above (the class's own and its parents'). Any other
+        // function found on the handle after the body ran was declared by an
+        // `include` in the body.
+        let seeded_methods: std::collections::HashSet<String> = body_vars
+            .snapshot()
+            .into_iter()
+            .map(|(k, _)| k.to_lowercase())
+            .collect();
         let app_body_scope = {
             let mut s = ValueMap::default();
             s.insert(
@@ -47419,6 +47427,22 @@ impl CfmlVirtualMachine {
                     })
                     .map(|(k, v)| (k.as_str().to_string(), v)).collect()
             });
+            // A function an `include` declared in the body is a method value
+            // with no `user_functions` entry (GH #463) and is not a key on the
+            // component struct either, so nothing above carries it over. Without
+            // it the lifecycle handlers cannot call it: Masa's Application.cfc
+            // includes its settings file, which declares `getINIProperty`, and
+            // calls that from onApplicationStart.
+            let mut methods = methods;
+            for (k, v) in body_vars.snapshot() {
+                if matches!(v, CfmlValue::Function(_))
+                    && !k.starts_with("__")
+                    && !seeded_methods.contains(&k.to_lowercase())
+                    && !methods.iter().any(|(m, _)| m.eq_ignore_ascii_case(&k))
+                {
+                    methods.push((k.as_str().to_string(), v));
+                }
+            }
             if !methods.is_empty() {
                 if app_struct.get(&*cfml_common::key::well_known::VARIABLES).is_none() {
                     app_struct
