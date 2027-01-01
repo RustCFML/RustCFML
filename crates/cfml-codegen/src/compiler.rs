@@ -133,13 +133,6 @@ enum TagPair {
     Capture { finally_depth: usize, try_depth: usize, keep: Option<SourceLocation> },
 }
 
-/// Which compiler asks for a member store: see `emit_member_store`.
-#[derive(Clone, Copy)]
-enum MemberStore {
-    Statement,
-    Expression { want_value: bool, null_safe: bool },
-}
-
 pub struct CfmlCompiler {
     pub program: BytecodeProgram,
     /// Stack of (break_placeholder_indices, continue_placeholder_indices,
@@ -3178,16 +3171,9 @@ impl CfmlCompiler {
         self.emit_nested_writeback(array, instructions);
     }
 
-    /// `object.member = v`, with `v` on the stack.
-    ///
-    /// `how` says which compiler asks. The two agree except where noted: an
-    /// expression may have to leave the value behind, and for two targets it
-    /// emits different ops from a statement.
-    fn emit_member_store(&mut self, object: &Expression, member: &str, how: MemberStore, instructions: &mut Vec<BytecodeOp>) {
-        let (expression, want_value, null_safe) = match how {
-            MemberStore::Statement => (false, false, false),
-            MemberStore::Expression { want_value, null_safe } => (true, want_value, null_safe),
-        };
+    /// `object.member = v`, with `v` on the stack. `want_value` leaves `v`
+    /// there, for an assignment used as a value.
+    fn emit_member_store(&mut self, object: &Expression, member: &str, want_value: bool, instructions: &mut Vec<BytecodeOp>) {
         let keep = |instructions: &mut Vec<BytecodeOp>| {
             if want_value {
                 instructions.push(BytecodeOp::Dup);
@@ -3202,10 +3188,7 @@ impl CfmlCompiler {
         if let Some(path) = Self::scope_rooted_nested_path(object, member)
             .or_else(|| Self::bare_rooted_nested_path(object, member))
         {
-            // An expression always leaves the value: its caller pops it.
-            if expression {
-                instructions.push(BytecodeOp::Dup);
-            }
+            keep(instructions);
             instructions.push(BytecodeOp::SetScopePath(std::sync::Arc::new(ScopePath::new(path))));
             return;
         }
@@ -3241,12 +3224,7 @@ impl CfmlCompiler {
             // GH #351, template level: whether the frame owns a `local` scope
             // is a run-time question.
             instructions.push(BytecodeOp::StoreLocalScopeKey(Name::from(member)));
-        } else if ident.name.eq_ignore_ascii_case("variables") && expression && self.local_is_scope() {
-            instructions.push(BytecodeOp::SetScopePath(std::sync::Arc::new(ScopePath::new(format!(
-                "{}.{}",
-                ident.name, member
-            )))));
-        } else if ident.name.eq_ignore_ascii_case("variables") && !null_safe {
+        } else if ident.name.eq_ignore_ascii_case("variables") {
             // A direct insert into the frame's `variables` struct.
             instructions.push(BytecodeOp::StoreVariablesKey(Name::from(member)));
         } else {
@@ -3873,7 +3851,7 @@ impl CfmlCompiler {
                         self.emit_index_store(arr, idx, false, instructions);
                     }
                     AssignTarget::StructAccess(obj, member) => {
-                        self.emit_member_store(obj, member, MemberStore::Statement, instructions);
+                        self.emit_member_store(obj, member, false, instructions);
                     }
                 }
 
@@ -6467,8 +6445,7 @@ impl CfmlCompiler {
                             instructions.push(BytecodeOp::StoreLocal(Name::from(&ident.name)));
                         }
                         Expression::MemberAccess(access) => {
-                            let how = MemberStore::Expression { want_value, null_safe: access.null_safe };
-                            self.emit_member_store(&access.object, &access.member, how, instructions);
+                            self.emit_member_store(&access.object, &access.member, want_value, instructions);
                         }
                         Expression::ArrayAccess(access) => {
                             self.emit_index_store(&access.array, &access.index, want_value, instructions);
