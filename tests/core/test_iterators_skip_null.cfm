@@ -33,6 +33,13 @@ assert("findAll keeps the positions", serializeJSON(isnA.findAll(function(v) { r
 assert("arrayFindAll keeps the positions", serializeJSON(arrayFindAll(isnA, function(v) { return true; })), "[1,3]");
 assert("arrayContains passes over a null", arrayContains([nullValue(), 2], function(v) { return true; }), 2);
 
+// every over nothing but nulls is false on Lucee, though over an empty array it is true
+assertFalse("every of only nulls is false", [nullValue()].every(function(v) { return true; }));
+assertFalse("arrayEvery of only nulls is false", arrayEvery([nullValue(), nullValue()], function(v) { return true; }));
+assertTrue("every of an empty array is true", [].every(function(v) { return false; }));
+assertTrue("arrayEvery of an empty array is true", arrayEvery([], function(v) { return false; }));
+assertTrue("every with a null beside a value", [nullValue(), 1].every(function(v) { return true; }));
+
 // each and reduce do visit it, as on Lucee
 assert("each visits every position", isnVisited(isnA, function(a) { a.each(function(v, i) { arrayAppend(request.isnSeen, i); }); }), "1,2,3");
 assert("reduce visits every position", isnA.reduce(function(c, v) { return c + 1; }, 0), 3);

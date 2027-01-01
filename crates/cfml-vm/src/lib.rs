@@ -20990,11 +20990,15 @@ impl CfmlVirtualMachine {
                     if let (Some(arr_val), Some(callback)) = (args.get(0), args.get(1)) {
                         if let CfmlValue::Array(arr) = arr_val {
                             let callback = callback.clone();
+                            // Lucee: an array of nothing but nulls is false,
+                            // though an empty one is true.
+                            let mut called = arr.len() == 0;
                             for (i, item) in arr.iter().enumerate() {
                                 // Lucee's iterators pass over a null element.
                                 if matches!(item, CfmlValue::Null) {
                                     continue;
                                 }
+                                called = true;
                                 let mut cb_args = Vec::with_capacity(3);
                                 cb_args.push(item.clone());
                                 cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -21010,7 +21014,7 @@ impl CfmlVirtualMachine {
                                     return Ok(CfmlValue::Bool(false));
                                 }
                             }
-                            return Ok(CfmlValue::Bool(true));
+                            return Ok(CfmlValue::Bool(called));
                         }
                     }
                     return Ok(CfmlValue::Bool(true));
@@ -34968,11 +34972,15 @@ impl CfmlVirtualMachine {
                 }
                 "every" => {
                     if let Some(callback) = extra_args.first().cloned() {
+                        // Lucee: an array of nothing but nulls is false,
+                        // though an empty one is true.
+                        let mut called = arr.len() == 0;
                         for (i, item) in arr.iter().enumerate() {
                             // Lucee's iterators pass over a null element.
                             if matches!(item, CfmlValue::Null) {
                                 continue;
                             }
+                            called = true;
                             let mut cb_args = Vec::with_capacity(3);
                             cb_args.push(item.clone());
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -34988,7 +34996,7 @@ impl CfmlVirtualMachine {
                                 return Ok(CfmlValue::Bool(false));
                             }
                         }
-                        return Ok(CfmlValue::Bool(true));
+                        return Ok(CfmlValue::Bool(called));
                     }
                     return Ok(CfmlValue::Bool(true));
                 }
