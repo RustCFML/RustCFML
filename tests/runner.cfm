@@ -38,6 +38,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="core/test_compound_assignment_targets.cfm" />
 <cf_runtest file="tags/test_compound_assignment_targets_tags.cfm" />
 <cf_runtest file="core/test_null_array_elements.cfm" />
+<cf_runtest file="core/test_iterators_skip_null.cfm" />
 <cf_runtest file="core/test_callstack_after_include.cfm" />
 <cf_runtest file="core/test_recursion_and_depth_limits.cfm" />
 <cf_runtest file="core/test_finally_return_break_continue.cfm" />

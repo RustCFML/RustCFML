@@ -20267,6 +20267,10 @@ impl CfmlVirtualMachine {
                         let snap = arr.snapshot();
                         let mut indices = Vec::new();
                         for (i, item) in snap.iter().enumerate() {
+                            // Lucee's iterators pass over a null element.
+                            if matches!(item, CfmlValue::Null) {
+                                continue;
+                            }
                             let cb_args =
                                 vec![item.clone(), CfmlValue::Int((i + 1) as i64), args[0].clone()];
                             self.closure_parent_writeback = None;
@@ -20501,12 +20505,19 @@ impl CfmlVirtualMachine {
                     if let (Some(arr_val), Some(callback)) = (args.get(0), args.get(1)) {
                         if let CfmlValue::Array(arr) = arr_val {
                             let mut result = Vec::with_capacity(arr.len());
+                            // The result ends at the last element the function saw.
+                            let mut seen = 0;
                             let callback = callback.clone();
                             // Lazily materialize parent_locals copy only if a
                             // writeback arrives. Most callbacks don't write back,
                             // so this skips a full map clone per call.
                             let mut pl: Option<ValueMap> = None;
                             for (i, item) in arr.iter().enumerate() {
+                                // Lucee's iterators pass over a null element.
+                                if matches!(item, CfmlValue::Null) {
+                                    result.push(CfmlValue::Null);
+                                    continue;
+                                }
                                 let mut cb_args = Vec::with_capacity(3);
                                 cb_args.push(item.clone());
                                 cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -20524,7 +20535,9 @@ impl CfmlVirtualMachine {
                                     self.closure_parent_writeback = Some(wb);
                                 }
                                 result.push(mapped);
+                                seen = result.len();
                             }
+                            result.truncate(seen);
                             if let Some(ref pl_ref) = pl {
                                 self.set_ho_final_writeback(pl_ref, parent_locals);
                             }
@@ -20540,6 +20553,10 @@ impl CfmlVirtualMachine {
                             let callback = callback.clone();
                             let mut pl: Option<ValueMap> = None;
                             for (i, item) in arr.iter().enumerate() {
+                                // Lucee's iterators pass over a null element.
+                                if matches!(item, CfmlValue::Null) {
+                                    continue;
+                                }
                                 let mut cb_args = Vec::with_capacity(3);
                                 cb_args.push(item.clone());
                                 cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -20777,6 +20794,10 @@ impl CfmlVirtualMachine {
                         if let CfmlValue::Array(arr) = arr_val {
                             let callback = callback.clone();
                             for (i, item) in arr.iter().enumerate() {
+                                // Lucee's iterators pass over a null element.
+                                if matches!(item, CfmlValue::Null) {
+                                    continue;
+                                }
                                 let mut cb_args = Vec::with_capacity(3);
                                 cb_args.push(item.clone());
                                 cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -20802,6 +20823,10 @@ impl CfmlVirtualMachine {
                         if let CfmlValue::Array(arr) = arr_val {
                             let callback = callback.clone();
                             for (i, item) in arr.iter().enumerate() {
+                                // Lucee's iterators pass over a null element.
+                                if matches!(item, CfmlValue::Null) {
+                                    continue;
+                                }
                                 let mut cb_args = Vec::with_capacity(3);
                                 cb_args.push(item.clone());
                                 cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -34444,6 +34469,10 @@ impl CfmlVirtualMachine {
                     let snap = arr.snapshot();
                     let mut found = 0i64;
                     for (i, item) in snap.iter().enumerate() {
+                        // Lucee's iterators pass over a null element.
+                        if matches!(item, CfmlValue::Null) {
+                            continue;
+                        }
                         let cb_args =
                             vec![item.clone(), CfmlValue::Int((i + 1) as i64), object.clone()];
                         self.closure_parent_writeback = None;
@@ -34466,6 +34495,10 @@ impl CfmlVirtualMachine {
                     let snap = arr.snapshot();
                     let mut indices = Vec::new();
                     for (i, item) in snap.iter().enumerate() {
+                        // Lucee's iterators pass over a null element.
+                        if matches!(item, CfmlValue::Null) {
+                            continue;
+                        }
                         let cb_args =
                             vec![item.clone(), CfmlValue::Int((i + 1) as i64), object.clone()];
                         self.closure_parent_writeback = None;
@@ -34532,7 +34565,14 @@ impl CfmlVirtualMachine {
                     // arr.map(callback) - callback(item, index, array)
                     if let Some(callback) = extra_args.first().cloned() {
                         let mut result = Vec::with_capacity(arr.len());
+                        // The result ends at the last element the function saw.
+                        let mut seen = 0;
                         for (i, item) in arr.iter().enumerate() {
+                            // Lucee's iterators pass over a null element.
+                            if matches!(item, CfmlValue::Null) {
+                                result.push(CfmlValue::Null);
+                                continue;
+                            }
                             let mut cb_args = Vec::with_capacity(3);
                             cb_args.push(item.clone());
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -34545,7 +34585,9 @@ impl CfmlVirtualMachine {
                                 Self::write_back_to_captured_scope(&callback, wb);
                             }
                             result.push(mapped);
+                            seen = result.len();
                         }
+                        result.truncate(seen);
                         return Ok(CfmlValue::array(result));
                     }
                     return Ok(object.clone());
@@ -34555,6 +34597,10 @@ impl CfmlVirtualMachine {
                     if let Some(callback) = extra_args.first().cloned() {
                         let mut result = Vec::new();
                         for (i, item) in arr.iter().enumerate() {
+                            // Lucee's iterators pass over a null element.
+                            if matches!(item, CfmlValue::Null) {
+                                continue;
+                            }
                             let mut cb_args = Vec::with_capacity(3);
                             cb_args.push(item.clone());
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -34618,6 +34664,10 @@ impl CfmlVirtualMachine {
                 "some" => {
                     if let Some(callback) = extra_args.first().cloned() {
                         for (i, item) in arr.iter().enumerate() {
+                            // Lucee's iterators pass over a null element.
+                            if matches!(item, CfmlValue::Null) {
+                                continue;
+                            }
                             let mut cb_args = Vec::with_capacity(3);
                             cb_args.push(item.clone());
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
@@ -34640,6 +34690,10 @@ impl CfmlVirtualMachine {
                 "every" => {
                     if let Some(callback) = extra_args.first().cloned() {
                         for (i, item) in arr.iter().enumerate() {
+                            // Lucee's iterators pass over a null element.
+                            if matches!(item, CfmlValue::Null) {
+                                continue;
+                            }
                             let mut cb_args = Vec::with_capacity(3);
                             cb_args.push(item.clone());
                             cb_args.push(CfmlValue::Int((i + 1) as i64));
