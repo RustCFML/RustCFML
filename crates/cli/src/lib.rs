@@ -3443,8 +3443,11 @@ async fn async_run_server(
         let webroot = banner_root.clone();
         async move {
             let running = extension_host::start(&app_state, &webroot, production).await;
+            // Installed here, before the bind site prints its banner: anyone
+            // who has seen the server ready may stop it.
+            let signalled = shutdown_signal();
             async move {
-                shutdown_signal().await;
+                signalled.await;
                 tokio::spawn(async move {
                     extension_host::stop(running).await;
                     let _ = extensions_stopped_tx.send(());
@@ -3644,7 +3647,10 @@ async fn serve_with_header_timeout<L, F>(
     close_tx.closed().await;
 }
 
-/// Await the first shutdown signal: `SIGINT` (Ctrl+C) or, on unix, `SIGTERM`.
+/// The first shutdown signal: `SIGINT` (Ctrl+C) or, on unix, `SIGTERM`.
+///
+/// The handlers are installed by the CALL, not by the first poll of the future
+/// it returns: until they are, a signal takes its default action.
 ///
 /// SIGTERM matters more than it looks, and in two different ways.
 ///
@@ -3660,28 +3666,32 @@ async fn serve_with_header_timeout<L, F>(
 ///
 /// Handling it turns both cases into the same graceful path Ctrl+C already took:
 /// stop accepting, let in-flight requests finish, then return so cleanup runs.
-#[cfg(not(target_arch = "wasm32"))]
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let interrupt = signal(SignalKind::interrupt());
+    let terminate = signal(SignalKind::terminate());
+    async move {
+        match (interrupt, terminate) {
+            (Ok(mut int), Ok(mut term)) => {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => eprintln!("\nSIGINT received, shutting down..."),
+                    _ = int.recv() => eprintln!("\nSIGINT received, shutting down..."),
                     _ = term.recv() => eprintln!("SIGTERM received, shutting down..."),
                 }
             }
             // Registration can only fail in exotic conditions; fall back to
             // Ctrl+C rather than refusing to serve.
-            Err(e) => {
+            (Err(e), _) | (_, Err(e)) => {
                 eprintln!("warning: could not listen for SIGTERM ({e}); Ctrl+C only");
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
     }
-    #[cfg(not(unix))]
-    {
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    async {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
