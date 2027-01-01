@@ -133,6 +133,13 @@ enum TagPair {
     Capture { finally_depth: usize, try_depth: usize, keep: Option<SourceLocation> },
 }
 
+/// Which compiler asks for a member store: see `emit_member_store`.
+#[derive(Clone, Copy)]
+enum MemberStore {
+    Statement,
+    Expression { want_value: bool, null_safe: bool },
+}
+
 pub struct CfmlCompiler {
     pub program: BytecodeProgram,
     /// Stack of (break_placeholder_indices, continue_placeholder_indices,
@@ -3144,6 +3151,112 @@ impl CfmlCompiler {
         temps.push((name, std::mem::replace(expr, load)));
     }
 
+    /// The guard of a store whose value may be `null`: a `null` removes `path`
+    /// and skips the store. Returns the jump to patch with the store's end.
+    fn emit_null_guard(path: String, push_null: bool, instructions: &mut Vec<BytecodeOp>) -> usize {
+        let guard = instructions.len();
+        instructions.push(BytecodeOp::JumpIfNotNull(0)); // -> store (patched)
+        instructions.push(BytecodeOp::Pop); // drop the Null
+        instructions.push(BytecodeOp::UnsetPath(std::sync::Arc::new(path)));
+        if push_null {
+            instructions.push(BytecodeOp::Null);
+        }
+        let jump = instructions.len();
+        instructions.push(BytecodeOp::Jump(0)); // -> end (patched)
+        instructions[guard] = BytecodeOp::JumpIfNotNull(instructions.len());
+        jump
+    }
+
+    /// `array[index] = v`, with `v` on the stack.
+    fn emit_index_store(&mut self, array: &Expression, index: &Expression, want_value: bool, instructions: &mut Vec<BytecodeOp>) {
+        if want_value {
+            instructions.push(BytecodeOp::Dup);
+        }
+        self.compile_index_assign_base(array, instructions);
+        self.compile_expression(index, instructions);
+        instructions.push(BytecodeOp::SetIndex);
+        self.emit_nested_writeback(array, instructions);
+    }
+
+    /// `object.member = v`, with `v` on the stack.
+    ///
+    /// `how` says which compiler asks. The two agree except where noted: an
+    /// expression may have to leave the value behind, and for two targets it
+    /// emits different ops from a statement.
+    fn emit_member_store(&mut self, object: &Expression, member: &str, how: MemberStore, instructions: &mut Vec<BytecodeOp>) {
+        let (expression, want_value, null_safe) = match how {
+            MemberStore::Statement => (false, false, false),
+            MemberStore::Expression { want_value, null_safe } => (true, want_value, null_safe),
+        };
+        let keep = |instructions: &mut Vec<BytecodeOp>| {
+            if want_value {
+                instructions.push(BytecodeOp::Dup);
+            }
+        };
+
+        // A nested write below a scope (`variables.zzc.name = v`) or below an
+        // undeclared bare root (`copies.request.cgi = v`) goes through the
+        // runtime scope-path store, which creates every missing intermediate.
+        // Reading the base first would throw "undefined" or drop the write.
+        // The path is a literal, so it is split here and not on every execution.
+        if let Some(path) = Self::scope_rooted_nested_path(object, member)
+            .or_else(|| Self::bare_rooted_nested_path(object, member))
+        {
+            // An expression always leaves the value: its caller pops it.
+            if expression {
+                instructions.push(BytecodeOp::Dup);
+            }
+            instructions.push(BytecodeOp::SetScopePath(std::sync::Arc::new(ScopePath::new(path))));
+            return;
+        }
+
+        let Expression::Identifier(ident) = object else {
+            // The base is `this`, or an index/member chain (`q["a"].foo = v`).
+            // The auto-vivifying base compile reads a missing part as Null, so
+            // that SetProperty and the write-back build the chain (GH #426).
+            keep(instructions);
+            self.compile_index_assign_base(object, instructions);
+            instructions.push(BytecodeOp::Swap);
+            instructions.push(BytecodeOp::SetProperty(Name::from(member)));
+            self.emit_nested_writeback(object, instructions);
+            return;
+        };
+
+        if want_value && is_reserved_scope_name(&ident.name) {
+            // `x = application.y = v`: SetProperty and the write-back would
+            // consume the value. SetDynamicVar writes and pushes it back.
+            instructions.push(BytecodeOp::str(format!("{}.{}", ident.name, member)));
+            instructions.push(BytecodeOp::Swap);
+            instructions.push(BytecodeOp::SetDynamicVar);
+        } else if !is_reserved_scope_name(&ident.name) {
+            // Creates the local struct if it does not exist yet, as Lucee does.
+            keep(instructions);
+            instructions.push(BytecodeOp::StoreLocalProperty(Name::from(&ident.name), Name::from(member)));
+        } else if ident.name.eq_ignore_ascii_case("local") && self.local_is_scope() {
+            // GH #351, inside a function: `local.X = v` is `var X = v`, which
+            // must not be written back to the caller at return.
+            instructions.push(BytecodeOp::DeclareLocal(Name::from(member)));
+            instructions.push(BytecodeOp::StoreLocal(Name::from(member)));
+        } else if ident.name.eq_ignore_ascii_case("local") {
+            // GH #351, template level: whether the frame owns a `local` scope
+            // is a run-time question.
+            instructions.push(BytecodeOp::StoreLocalScopeKey(Name::from(member)));
+        } else if ident.name.eq_ignore_ascii_case("variables") && expression && self.local_is_scope() {
+            instructions.push(BytecodeOp::SetScopePath(std::sync::Arc::new(ScopePath::new(format!(
+                "{}.{}",
+                ident.name, member
+            )))));
+        } else if ident.name.eq_ignore_ascii_case("variables") && !null_safe {
+            // A direct insert into the frame's `variables` struct.
+            instructions.push(BytecodeOp::StoreVariablesKey(Name::from(member)));
+        } else {
+            self.compile_expression(object, instructions);
+            instructions.push(BytecodeOp::Swap);
+            instructions.push(BytecodeOp::SetProperty(Name::from(member)));
+            self.emit_nested_writeback(object, instructions);
+        }
+    }
+
     fn emit_load_current_target(&mut self, target: &AssignTarget, instructions: &mut Vec<BytecodeOp>) {
         match target {
             AssignTarget::Variable(name) => {
@@ -3680,30 +3793,20 @@ impl CfmlCompiler {
                 // `x -= obj.p` it corrupts the bytecode. The current-value load
                 // must cover all three target kinds, not just plain variables.
                 match &assign.operator {
-                    AssignOp::PlusEqual => {
+                    AssignOp::PlusEqual
+                    | AssignOp::MinusEqual
+                    | AssignOp::StarEqual
+                    | AssignOp::SlashEqual
+                    | AssignOp::PercentEqual => {
                         self.emit_load_current_target(&assign.target, instructions);
                         instructions.push(BytecodeOp::Swap);
-                        instructions.push(BytecodeOp::Add);
-                    }
-                    AssignOp::MinusEqual => {
-                        self.emit_load_current_target(&assign.target, instructions);
-                        instructions.push(BytecodeOp::Swap);
-                        instructions.push(BytecodeOp::Sub);
-                    }
-                    AssignOp::StarEqual => {
-                        self.emit_load_current_target(&assign.target, instructions);
-                        instructions.push(BytecodeOp::Swap);
-                        instructions.push(BytecodeOp::Mul);
-                    }
-                    AssignOp::SlashEqual => {
-                        self.emit_load_current_target(&assign.target, instructions);
-                        instructions.push(BytecodeOp::Swap);
-                        instructions.push(BytecodeOp::Div);
-                    }
-                    AssignOp::PercentEqual => {
-                        self.emit_load_current_target(&assign.target, instructions);
-                        instructions.push(BytecodeOp::Swap);
-                        instructions.push(BytecodeOp::Mod);
+                        instructions.push(match assign.operator {
+                            AssignOp::PlusEqual => BytecodeOp::Add,
+                            AssignOp::MinusEqual => BytecodeOp::Sub,
+                            AssignOp::StarEqual => BytecodeOp::Mul,
+                            AssignOp::SlashEqual => BytecodeOp::Div,
+                            _ => BytecodeOp::Mod,
+                        });
                     }
                     AssignOp::ConcatEqual => {
                         // A plain variable target takes the move-out load so the
@@ -3746,21 +3849,13 @@ impl CfmlCompiler {
                 // to Pop + UnsetPath. Only plain `=` with a derivable target path
                 // AND a possibly-null RHS pays for the guard — literal/arithmetic
                 // assignments keep their original single-store bytecode.
-                let mut unset_end_jump = None;
-                if matches!(assign.operator, AssignOp::Equal)
+                let unset_end_jump = if matches!(assign.operator, AssignOp::Equal)
                     && Self::expr_may_be_null(&assign.value)
                 {
-                    if let Some(path) = Self::assign_unset_path(&assign.target) {
-                        instructions.push(BytecodeOp::JumpIfNotNull(0)); // -> store (patched)
-                        let guard_idx = instructions.len() - 1;
-                        instructions.push(BytecodeOp::Pop); // drop the Null
-                        instructions.push(BytecodeOp::UnsetPath(std::sync::Arc::new(path)));
-                        instructions.push(BytecodeOp::Jump(0)); // -> end (patched)
-                        unset_end_jump = Some(instructions.len() - 1);
-                        // The store ops emitted next are the JumpIfNotNull target.
-                        instructions[guard_idx] = BytecodeOp::JumpIfNotNull(instructions.len());
-                    }
-                }
+                    Self::assign_unset_path(&assign.target).map(|path| Self::emit_null_guard(path, false, instructions))
+                } else {
+                    None
+                };
 
                 match &assign.target {
                     AssignTarget::Variable(name) => {
@@ -3775,83 +3870,13 @@ impl CfmlCompiler {
                         instructions.push(BytecodeOp::StoreLocal(Name::from(&name)));
                     }
                     AssignTarget::ArrayAccess(arr, idx) => {
-                        self.compile_index_assign_base(arr, instructions);
-                        self.compile_expression(idx, instructions);
-                        instructions.push(BytecodeOp::SetIndex);
-                        // SetIndex leaves modified collection on stack; write it back
-                        self.emit_nested_writeback(arr, instructions);
+                        self.emit_index_store(arr, idx, false, instructions);
                     }
                     AssignTarget::StructAccess(obj, member) => {
-                        // Nested write to an undeclared scope-qualified container
-                        // (`variables.zzc.name = v`): route through the runtime
-                        // scope-path store, which auto-vivifies every missing
-                        // intermediate struct scope-aware. Reading the base first
-                        // (the generic path below) would throw "Variable 'zzc' is
-                        // undefined" at page scope or silently drop the write
-                        // elsewhere. Stack on entry is [value]; SetDynamicVar wants
-                        // [path, value], so push the path and Swap.
-                        if let Some(path) = Self::scope_rooted_nested_path(obj, member) {
-                            // The path is a compile-time literal, so split it
-                            // here rather than emitting a string for
-                            // `store_runtime_path` to split on every execution —
-                            // see `SetScopePath`, which also consumes the value
-                            // instead of pushing it back for a `Pop`.
-                            instructions.push(BytecodeOp::SetScopePath(
-                                std::sync::Arc::new(ScopePath::new(path)),
-                            ));
-                        } else if let Some(path) = Self::bare_rooted_nested_path(obj, member) {
-                            // Undeclared bare root ≥2 levels deep
-                            // (`copies.request.cgi = v`): same auto-vivifying
-                            // runtime store as the scope-rooted case, so the
-                            // missing `copies` container is created instead of
-                            // throwing "Variable 'copies' is undefined".
-                            instructions.push(BytecodeOp::SetScopePath(
-                                std::sync::Arc::new(ScopePath::new(path)),
-                            ));
-                        } else if let Expression::Identifier(ref ident) = **obj {
-                            if !is_reserved_scope_name(&ident.name) {
-                                instructions.push(BytecodeOp::StoreLocalProperty(Name::from(&ident.name),Name::from(&member),
-                                ));
-                            } else if ident.name.eq_ignore_ascii_case("local") && self.local_is_scope() {
-                                // GH #351: only inside a function body — see the
-                                // depth-0 branch below for why.
-                                // `local.X = v` is identical to `var X = v` in CFML —
-                                // function-frame scope, must NOT propagate to caller at
-                                // return. Compile to DeclareLocal + StoreLocal so the
-                                // classic-localmode writeback loop skips it (same as `var`).
-                                instructions.push(BytecodeOp::DeclareLocal(Name::from(&member)));
-                                instructions.push(BytecodeOp::StoreLocal(Name::from(&member)));
-                            } else if ident.name.eq_ignore_ascii_case("local") {
-                                // GH #351: template level — whether this frame
-                                // owns a `local` scope is a RUNTIME question, so
-                                // hand the decision to StoreLocalScopeKey rather
-                                // than guessing here.
-                                instructions.push(BytecodeOp::StoreLocalScopeKey(Name::from(&member)));
-                            } else if ident.name.eq_ignore_ascii_case("variables") {
-                                // `variables.x = v`: a direct insert into the
-                                // frame's scope handle (see StoreVariablesKey).
-                                instructions.push(BytecodeOp::StoreVariablesKey(Name::from(&member)));
-                            } else {
-                                self.compile_expression(obj, instructions);
-                                instructions.push(BytecodeOp::Swap);
-                                instructions.push(BytecodeOp::SetProperty(Name::from(&member)));
-                                self.emit_nested_writeback(obj, instructions);
-                            }
-                        } else {
-                            // obj is itself an index/member chain (`q["a"].foo = v`).
-                            // Use the auto-vivifying base compile so an undefined
-                            // root reads as Null (and SetProperty/the write-back
-                            // build the chain) rather than throwing.
-                            self.compile_index_assign_base(obj, instructions);
-                            instructions.push(BytecodeOp::Swap);
-                            instructions.push(BytecodeOp::SetProperty(Name::from(&member)));
-                            self.emit_nested_writeback(obj, instructions);
-                        }
+                        self.emit_member_store(obj, member, MemberStore::Statement, instructions);
                     }
                 }
 
-                // Close the null-delete guard: the store branch jumps here, past
-                // the Pop+UnsetPath sequence emitted before it.
                 if let Some(idx) = unset_end_jump {
                     instructions[idx] = BytecodeOp::Jump(instructions.len());
                 }
@@ -6417,33 +6442,14 @@ impl CfmlCompiler {
                     // targets aren't guarded here — they store via SetDynamicVar,
                     // whose store_runtime_path already deletes on Null. Only a
                     // possibly-null RHS pays for the guard.
-                    let mut unset_end_jump = None;
-                    if Self::expr_may_be_null(&binop.right) {
-                        if let Some(path) = Self::expr_assign_unset_path(&binop.left) {
-                            instructions.push(BytecodeOp::JumpIfNotNull(0)); // -> store (patched)
-                            let guard_idx = instructions.len() - 1;
-                            instructions.push(BytecodeOp::Pop); // drop the Null
-                            instructions.push(BytecodeOp::UnsetPath(std::sync::Arc::new(path)));
-                            if want_value {
-                                instructions.push(BytecodeOp::Null);
-                            }
-                            instructions.push(BytecodeOp::Jump(0)); // -> end (patched)
-                            unset_end_jump = Some(instructions.len() - 1);
-                            instructions[guard_idx] = BytecodeOp::JumpIfNotNull(instructions.len());
-                        }
-                    }
+                    // A `null` value removes the target instead of storing.
+                    let unset_end_jump = if Self::expr_may_be_null(&binop.right) {
+                        Self::expr_assign_unset_path(&binop.left)
+                            .map(|path| Self::emit_null_guard(path, want_value, instructions))
+                    } else {
+                        None
+                    };
 
-                    // This is assignment in EXPRESSION position (e.g. the RHS of
-                    // a chained assignment `a = b = expr`, or an assignment used
-                    // as a value). Such an expression must LEAVE its assigned
-                    // value on the stack for the enclosing context. The
-                    // value-consuming store ops below (StoreLocal/
-                    // StoreLocalProperty) would otherwise leave nothing, so the
-                    // outer assignment got no value (Preside Config.cfc:
-                    // `settings.x = application.x = expr` left `settings.x`
-                    // unset). A `Dup` before each consuming store keeps one copy.
-                    // (The SetDynamicVar paths above already push the value back,
-                    // so they are intentionally left untouched.)
                     match &*binop.left {
                         Expression::Identifier(ident) => {
                             // `Dup` only when the value is needed (chained
@@ -6461,158 +6467,11 @@ impl CfmlCompiler {
                             instructions.push(BytecodeOp::StoreLocal(Name::from(&ident.name)));
                         }
                         Expression::MemberAccess(access) => {
-                            // Nested write to an undeclared scope-qualified
-                            // container used as an expression value
-                            // (`x = (variables.a.b = v)`): route through the
-                            // runtime scope-path store so missing intermediates
-                            // auto-vivify. Stack on entry is [value]; SetDynamicVar
-                            // wants [path, value] and pushes the value back (the
-                            // expression's result), so no trailing Pop here.
-                            // `Dup; SetScopePath` has exactly the stack effect of
-                            // the `String; Swap; SetDynamicVar` it replaces (the
-                            // value stays for the caller's Pop or outer store),
-                            // but the path is split once here rather than on
-                            // every execution — and this arm, not the
-                            // statement one, is what a plain `a.b.c = v;`
-                            // statement compiles through.
-                            if let Some(path) =
-                                Self::scope_rooted_nested_path(&access.object, &access.member)
-                            {
-                                instructions.push(BytecodeOp::Dup);
-                                instructions.push(BytecodeOp::SetScopePath(
-                                    std::sync::Arc::new(ScopePath::new(path)),
-                                ));
-                            } else if let Some(path) =
-                                Self::bare_rooted_nested_path(&access.object, &access.member)
-                            {
-                                // Undeclared bare root ≥2 levels deep in value
-                                // position (`x = (copies.request.cgi = v)`):
-                                // auto-vivify through the runtime store.
-                                instructions.push(BytecodeOp::Dup);
-                                instructions.push(BytecodeOp::SetScopePath(
-                                    std::sync::Arc::new(ScopePath::new(path)),
-                                ));
-                            } else if want_value
-                                && matches!(&*access.object, Expression::Identifier(id) if is_reserved_scope_name(&id.name))
-                            {
-                                // Single-level reserved-scope member in VALUE
-                                // position (`x = application.y = v`): the normal
-                                // SetProperty+writeback path consumes the value
-                                // without leaving it. Route through SetDynamicVar
-                                // (`scope.member` path), which writes the scope
-                                // AND pushes the value back for the outer store.
-                                let id = match &*access.object {
-                                    Expression::Identifier(id) => id.name.clone(),
-                                    _ => unreachable!(),
-                                };
-                                instructions.push(BytecodeOp::str(format!("{}.{}", id, access.member)));
-                                instructions.push(BytecodeOp::Swap);
-                                instructions.push(BytecodeOp::SetDynamicVar);
-                            } else if let Expression::Identifier(ref ident) = *access.object {
-                                // Stack has [value]. When the object is a bare,
-                                // non-scope identifier, use the fused
-                                // StoreLocalProperty op, which auto-vivifies the
-                                // local as a struct if it does not yet exist
-                                // (Lucee/ACF/BoxLang semantics). Loading the object
-                                // directly would throw "Variable 'x' is undefined"
-                                // for an undeclared base.
-                                if !is_reserved_scope_name(&ident.name) {
-                                    if want_value {
-                                        instructions.push(BytecodeOp::Dup);
-                                    }
-                                    instructions.push(BytecodeOp::StoreLocalProperty(Name::from(&ident.name),Name::from(&access.member),
-                                    ));
-                                } else if ident.name.eq_ignore_ascii_case("local") && self.local_is_scope() {
-                                    // GH #351: only inside a function body.
-                                    // `local.X = v` is identical to `var X = v` —
-                                    // function-frame scope, must NOT propagate to
-                                    // caller at return. Same fix as the
-                                    // Statement::Assignment path above.
-                                    if want_value {
-                                        instructions.push(BytecodeOp::Dup);
-                                    }
-                                    instructions.push(BytecodeOp::DeclareLocal(Name::from(&access.member)));
-                                    instructions.push(BytecodeOp::StoreLocal(Name::from(&access.member)));
-                                } else if ident.name.eq_ignore_ascii_case("local") {
-                                    // GH #351: see the Statement::Assignment twin.
-                                    if want_value {
-                                        instructions.push(BytecodeOp::Dup);
-                                    }
-                                    instructions.push(BytecodeOp::StoreLocalScopeKey(Name::from(&access.member)));
-                                } else if ident.name.eq_ignore_ascii_case("variables") && self.local_is_scope() {
-                                    // `variables.x = v` inside a function: one op
-                                    // that writes into the frame's live `variables`
-                                    // struct, instead of loading the scope by name,
-                                    // `SetProperty`, and storing the scope back
-                                    // (149 ns vs Lucee's 59 in a component method).
-                                    // Not in value position here (that case took the
-                                    // branch above), so the value is consumed.
-                                    instructions.push(BytecodeOp::SetScopePath(std::sync::Arc::new(
-                                        ScopePath::new(format!("{}.{}", ident.name, access.member)),
-                                    )));
-                                } else if ident.name.eq_ignore_ascii_case("variables") && !access.null_safe {
-                                    // `variables.x = v` at template level (a page, a
-                                    // component body): the same direct insert the
-                                    // `Statement::Assignment` twin emits, instead of
-                                    // loading the scope by name, `SetProperty` and
-                                    // storing the scope back (~94 ns per store on a
-                                    // page, ~200 in a component body; Lucee ~16).
-                                    // Not in value position (handled above).
-                                    instructions.push(BytecodeOp::StoreVariablesKey(Name::from(&access.member)));
-                                } else {
-                                    // SetProperty needs [obj, value].
-                                    self.compile_expression(&access.object, instructions);
-                                    instructions.push(BytecodeOp::Swap);
-                                    instructions.push(BytecodeOp::SetProperty(Name::from(&access.member)));
-                                    self.emit_nested_writeback(&access.object, instructions);
-                                }
-                            } else {
-                                // Object is `this` (Expression::This) or another
-                                // non-identifier base. In VALUE position
-                                // (`variables.x = this.y = v`) the result of this
-                                // inner assignment must remain for the outer store;
-                                // SetProperty + the This/nested writeback consume
-                                // [obj,value] and leave nothing, so Dup the value
-                                // first. The Dup'd copy sits beneath [obj,value] and
-                                // survives the writeback as this expression's result.
-                                if want_value {
-                                    instructions.push(BytecodeOp::Dup);
-                                }
-                                // SetProperty needs [obj, value]. GH #426: read the
-                                // base with the AUTO-VIV base compiler, not the
-                                // strict expression path — the twin in
-                                // `Statement::Assignment` already does. A base that
-                                // traverses a not-yet-existing array index or struct
-                                // key (`a[2].x = 1` on a size-1 array, `a[1].y.z =
-                                // 1`) must read as Null so SetProperty and the
-                                // write-back BUILD the chain; §107 made the strict
-                                // read throw, which turned the whole assignment into
-                                // the read error. Lucee 5.4/7.1 auto-create here.
-                                self.compile_index_assign_base(&access.object, instructions);
-                                instructions.push(BytecodeOp::Swap);
-                                instructions.push(BytecodeOp::SetProperty(Name::from(&access.member)));
-                                // Write back through nested chain
-                                self.emit_nested_writeback(&access.object, instructions);
-                            }
+                            let how = MemberStore::Expression { want_value, null_safe: access.null_safe };
+                            self.emit_member_store(&access.object, &access.member, how, instructions);
                         }
                         Expression::ArrayAccess(access) => {
-                            // In VALUE position (`a = b[k] = v`), the inner
-                            // assignment must leave the assigned value for the
-                            // outer store. SetIndex consumes [value, collection,
-                            // index] and leaves only the modified collection (then
-                            // the writeback consumes that), so Dup the value first;
-                            // the spare copy sits at the bottom and is what remains
-                            // after the writeback. (Was: `column = sql.columns[k] =
-                            // StructNew()` left `column` undefined — Preside
-                            // SqlSchemaSynchronizer.)
-                            if want_value {
-                                instructions.push(BytecodeOp::Dup);
-                            }
-                            self.compile_index_assign_base(&access.array, instructions);
-                            self.compile_expression(&access.index, instructions);
-                            instructions.push(BytecodeOp::SetIndex);
-                            // SetIndex leaves modified collection on stack; write it back
-                            self.emit_nested_writeback(&access.array, instructions);
+                            self.emit_index_store(&access.array, &access.index, want_value, instructions);
                         }
                         _ => {}
                     }
