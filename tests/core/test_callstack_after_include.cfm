@@ -36,7 +36,7 @@ assert( "same stack after one include", csiR.afterOne, csiR.before );
 assert( "same stack after three includes", csiR.afterThree, csiR.before );
 assert( "tagContext is as deep after the includes", csiR.ctxAfter, csiR.ctxBefore );
 assert( "same stack after a custom tag that includes twice", csiR.afterTag, csiR.before );
-assertTrue( "a function inside the tag sees the callers too", csiR.tagCtx >= csiR.ctxBefore );
+assertTrue( "a function inside the tag sees the callers too", csiR.tagCtx > csiR.ctxBefore );
 assertTrue( "callStackGet inside the tag sees the callers", csiR.tagStack >= 3 );
 assertTrue( "the caller's frame is gone after it returns", !listFind( csiR.middleAfter, "csiinner" ) && listFind( csiR.middleAfter, "csimiddle" ) );
 assertTrue( "and the next one", !listFind( csiR.outerAfter, "csimiddle" ) && listFind( csiR.outerAfter, "csiouter" ) );

@@ -4907,3 +4907,6 @@ attributes that become metadata, now follow the tag's source order for every att
 attributes in `HashMap` order, so two runs could differ). A `<cffunction>` / `<cfargument>` attribute whose value held
 `##` or a `#expr#` reaches the metadata as written for a function (`hint="a ## b"` stays `a ## b`) and with `##` read as
 one `#` for a component, interface, property or argument annotation, as the generated script's string literal made it.
+
+The characters U+FDD0, U+FDD1 and U+FDD2 in a source file are read as U+FFFD: they are Unicode noncharacters, which the
+compiler uses internally as position markers.

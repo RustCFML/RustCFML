@@ -9092,7 +9092,10 @@ impl CfmlVirtualMachine {
         // the body of calls[j - 1]'s template.
         let mut seg_end = n;
         for j in (0..=calls.len()).rev() {
-            let first = if j == 0 { 0 } else { calls[j - 1].depth };
+            // A depth beyond the segment above would mean `template_calls` and
+            // `call_stack` disagree. That costs a frame in a trace, never a
+            // panic: building an error's context must not fail the request.
+            let first = if j == 0 { 0 } else { calls[j - 1].depth.min(seg_end) };
             let inner_call = calls.get(j);
             for p in (first..seg_end).rev() {
                 let f = &self.call_stack[p];
@@ -52159,5 +52162,26 @@ mod vm_join_thread_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stack_trace_tests {
+    use super::*;
+
+    #[test]
+    fn a_template_call_deeper_than_the_call_stack_does_not_panic() {
+        let mut vm = CfmlVirtualMachine::new(BytecodeProgram { functions: Vec::new(), template_classes: Default::default() });
+        for depth in [8, 2] {
+            vm.template_calls.push(TemplateCall {
+                caller_template: "page.cfm".into(),
+                caller_line: 1,
+                callee: "tag.cfm".into(),
+                depth,
+                from_function: true,
+            });
+        }
+        let frames = vm.build_stack_trace();
+        assert_eq!(frames.len(), 3, "one frame per template and none for a missing function");
     }
 }
