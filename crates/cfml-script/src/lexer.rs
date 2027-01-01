@@ -232,6 +232,17 @@ impl Lexer {
         )
     }
 
+    /// The `.` just consumed directly follows a letter, `_` or `$`: the word
+    /// before it is a keyword used as a name (`local.5 = x`, `this.1`), which
+    /// `prev_is_member_target` does not see because a keyword is not an
+    /// `Identifier` token. With a space (`return .5`) it is still a number.
+    fn dot_is_glued_to_a_word(&self) -> bool {
+        self.pos >= 2 && {
+            let c = self.source[self.pos - 2];
+            c.is_alphabetic() || c == '_' || c == '$'
+        }
+    }
+
     fn peek(&self, offset: usize) -> char {
         let idx = self.pos + offset;
         if idx >= self.source.len() {
@@ -294,7 +305,10 @@ impl Lexer {
                     self.advance(); // consume second dot
                     self.advance(); // consume third dot
                     self.add_token(Token::DotDotDot);
-                } else if self.peek(0).is_ascii_digit() && !self.prev_is_member_target() {
+                } else if self.peek(0).is_ascii_digit()
+                    && !self.prev_is_member_target()
+                    && !self.dot_is_glued_to_a_word()
+                {
                     // Leading-dot decimal literal (`.5`, `.000001`) — valid CFML
                     // where a value is expected (after an operator, `(`, `,`,
                     // `=`, …). Route through number() so `x * .000001` lexes as
