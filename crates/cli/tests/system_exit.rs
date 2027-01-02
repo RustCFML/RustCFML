@@ -328,3 +328,66 @@ fn a_status_that_is_not_a_number_is_an_error_not_exit_zero() {
         assert!(stdout(&o).starts_with("error:No matching method for java.lang.System.exit("), "exit({arg}): {}", stdout(&o));
     }
 }
+
+#[test]
+fn exit_keeps_processingdirective_text_open_on_the_page() {
+    // suppressWhiteSpace is a capture only so that whitespace can be rewritten; its text is page output.
+    for (label, page, want) in [
+        ("tag", format!("a|<cfprocessingdirective suppressWhiteSpace=\"true\">b|<cfscript>{EXIT}(3);</cfscript></cfprocessingdirective>c"), "a|b|"),
+        ("script", format!("<cfscript>writeOutput(\"a|\");processingdirective suppressWhiteSpace=true {{ writeOutput(\"b|\"); {EXIT}(3); }}</cfscript>"), "a|b|"),
+        // Inside a savecontent the text belongs to the variable, so it is still discarded.
+        ("captured", format!("a|<cfsavecontent variable=\"v\">h<cfprocessingdirective suppressWhiteSpace=\"true\">b<cfscript>{EXIT}(3);</cfscript></cfprocessingdirective></cfsavecontent>"), "a|"),
+    ] {
+        let o = run_script(&format!("pd-{label}"), &[("a.cfm", page)], "a.cfm");
+        assert_eq!(o.status.code(), Some(3), "{label}: {o:?}");
+        assert_eq!(stdout(&o), want, "{label}");
+    }
+}
+
+#[test]
+fn exit_writes_cfhtmlhead_and_cfhtmlbody_content() {
+    let page = format!(
+        "<html><head></head><body><cfhtmlhead text=\"HEAD\">x<cfsavecontent variable=\"v\"><cfhtmlbody text=\"BODY\">hidden<cfscript>{EXIT}(3);</cfscript></cfsavecontent></body></html>"
+    );
+    let o = run_script("htmlhead", &[("a.cfm", page)], "a.cfm");
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    // At the exit </head> has been written and </body> has not: head goes before </head>, body is appended.
+    assert_eq!(stdout(&o), "<html><head>HEAD\n</head><body>xBODY\n");
+}
+
+#[test]
+fn on_error_after_a_throw_in_an_end_phase_capture_keeps_the_pages_earlier_output() {
+    let tag = "<cfif thistag.executionMode eq \"end\"><cfsavecontent variable=\"v\">half<cfthrow message=\"boom\"></cfsavecontent></cfif>";
+    let app = "component { function onError(e) { writeOutput(\"handled:\" & e.message); } }";
+    let o = run_script(
+        "endphase-onerror",
+        &[("Application.cfc", app.to_string()), ("t.cfm", tag.to_string()), ("a.cfm", "before|<cf_t></cf_t>".to_string())],
+        "a.cfm",
+    );
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(stdout(&o).trim(), "before|handled:boom");
+}
+
+#[cfg(all(feature = "obs-pprof", unix))]
+#[test]
+fn exit_writes_the_cpu_profile() {
+    let dir = scratch("profile");
+    std::fs::write(dir.join("a.cfm"), format!("<cfscript>{EXIT}(3);</cfscript>")).unwrap();
+    let o = Command::new(exe()).arg("--profile").arg(dir.join("a.cfm")).current_dir(&dir).output().expect("run");
+    let written = dir.join("rustcfml-profile.pb").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(written, "no profile: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[cfg(all(feature = "memprofile", unix))]
+#[test]
+fn exit_writes_the_memory_profile() {
+    let dir = scratch("memprofile");
+    std::fs::write(dir.join("a.cfm"), format!("<cfscript>{EXIT}(3);</cfscript>")).unwrap();
+    let o = Command::new(exe()).arg("--memprofile").arg(dir.join("a.cfm")).current_dir(&dir).output().expect("run");
+    let written = std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("rustcfml-memprofile-"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(written, "no profile: {}", String::from_utf8_lossy(&o.stderr));
+}

@@ -50022,20 +50022,27 @@ impl CfmlVirtualMachine {
     /// silently dropped. Idempotent — clears the buffers after flushing. Called
     /// once at the end of request execution (CLI, serve, worker).
     pub fn finalize_html_injections(&mut self) {
+        let mut out = std::mem::take(&mut self.output_buffer);
+        self.inject_html_buffers(&mut out);
+        self.output_buffer = out;
+    }
+
+    /// [`finalize_html_injections`](Self::finalize_html_injections) on a buffer of the caller's.
+    pub(crate) fn inject_html_buffers(&mut self, out: &mut String) {
         if !self.html_head_buffer.is_empty() {
             let head = std::mem::take(&mut self.html_head_buffer);
-            if let Some(pos) = Self::rfind_ci(&self.output_buffer, "</head>") {
-                self.output_buffer.insert_str(pos, &head);
+            if let Some(pos) = Self::rfind_ci(out, "</head>") {
+                out.insert_str(pos, &head);
             } else {
-                self.output_buffer.push_str(&head);
+                out.push_str(&head);
             }
         }
         if !self.html_body_buffer.is_empty() {
             let body = std::mem::take(&mut self.html_body_buffer);
-            if let Some(pos) = Self::rfind_ci(&self.output_buffer, "</body>") {
-                self.output_buffer.insert_str(pos, &body);
+            if let Some(pos) = Self::rfind_ci(out, "</body>") {
+                out.insert_str(pos, &body);
             } else {
-                self.output_buffer.push_str(&body);
+                out.push_str(&body);
             }
         }
     }
