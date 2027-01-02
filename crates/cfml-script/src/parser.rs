@@ -7,7 +7,6 @@ use cfml_ast::tag_build as build;
 use crate::token::Token;
 use cfml_source::position::{Position, SourceLocation};
 use crate::script_tag::{self, Lowering, ScriptTag};
-use std::convert::TryFrom;
 
 /// A script-form tag noted by the statement that lowered it, before the statement's
 /// extent is known.
@@ -293,13 +292,19 @@ impl Parser {
                 && fc.arguments.len() == 1
                 && matches!(&fc.arguments[0], Expression::Literal(Literal { value: LiteralValue::String(s), .. }) if s.trim().is_empty())
         };
+        // What the tag front end adds to stand for a tag in coverage listings is not code of
+        // the file's: counting it would turn a CFC into a template class with coverage on.
+        let is_tag_marker = |st: &Statement| {
+            matches!(st, Statement::Expression(es)
+                if matches!(&es.expr, Expression::Identifier(id) if id.name == "__coverage_tag"))
+        };
         let mut components = 0;
         let mut other_code = false;
         for node in statements.iter() {
             match node {
                 CfmlNode::Statement(Statement::ComponentDecl(_)) => components += 1,
                 CfmlNode::Statement(Statement::InterfaceDecl(_) | Statement::Import(_)) => {}
-                CfmlNode::Statement(st) if is_ws_text(st) => {}
+                CfmlNode::Statement(st) if is_ws_text(st) || is_tag_marker(st) => {}
                 _ => other_code = true,
             }
         }
@@ -3005,8 +3010,7 @@ impl Parser {
             else_if,
             else_branch,
             else_location,
-            generated: false,
-            location: loc,
+            location: loc, generated: false,
         })
     }
 
@@ -3798,8 +3802,7 @@ impl Parser {
                     set_row(ident(&cur_tmp)),
                 ]),
                 finally_location: Some(SourceLocation::SYNTHETIC),
-                generated: false,
-                location: loc,
+                location: loc, generated: true,
             });
             // Run [hoist…, loop] exactly once via a one-shot `for`.
             let once_body = vec![
@@ -3818,7 +3821,8 @@ impl Parser {
                 condition: Some(cond),
                 increment: Some(Box::new(inc)),
                 body: once_body,
-                location: loc,
+                // The wrapper is not a loop of the source: coverage counts no body entry for it.
+                location: loc.generated(),
             }))));
         }
 
@@ -4128,8 +4132,7 @@ impl Parser {
             catches,
             finally_body,
             finally_location,
-            generated: false,
-            location: loc,
+            location: loc, generated: false,
         })
     }
 
@@ -4216,8 +4219,7 @@ impl Parser {
             else_if: vec![],
             else_branch: None,
             else_location: None,
-            generated: false,
-            location: loc,
+            location: loc, generated: true,
         })))
     }
 
@@ -4487,8 +4489,7 @@ impl Parser {
             else_if: vec![],
             else_branch: None,
             else_location: None,
-            generated: false,
-            location: loc,
+            location: loc, generated: true,
         })))
     }
 
@@ -5321,8 +5322,7 @@ impl Parser {
                                 else_if: vec![],
                                 else_branch: None,
                                 else_location: None,
-                                generated: false,
-                                location: loc,
+                                location: loc, generated: true,
                             })));
                         }
                         stmts.push(Statement::If(Box::new(If {
@@ -5336,8 +5336,7 @@ impl Parser {
                             else_if: vec![],
                             else_branch: None,
                             else_location: None,
-                            generated: false,
-                            location: loc,
+                            location: loc, generated: true,
                         })));
                     }
                     for v in &out_vars {
@@ -5547,8 +5546,7 @@ impl Parser {
                     catches: vec![],
                     finally_body: Some(vec![lock_end]),
                     finally_location: Some(SourceLocation::SYNTHETIC),
-                    generated: false,
-                    location: loc,
+                    location: loc, generated: true,
                 });
                 // if (__cflock_start(attrs)) { try { body } finally { __cflock_end } } —
                 // a throwOnTimeout="false" timeout skips the body.
@@ -5558,8 +5556,7 @@ impl Parser {
                     else_if: vec![],
                     else_branch: None,
                     else_location: None,
-                    generated: false,
-                    location: loc,
+                    location: loc, generated: true,
                 }));
                 CfmlNode::Statement(Statement::Output(Output {
                     body: vec![lock_stmt],
@@ -5843,8 +5840,7 @@ impl Parser {
             catches: vec![],
             finally_body: Some(vec![lock_end]),
             finally_location: Some(SourceLocation::SYNTHETIC),
-            generated: false,
-            location: loc,
+            location: loc, generated: true,
         });
 
         // if (__cflock_start(attrs)) { try { ... } finally { __cflock_end } } — a
@@ -5856,8 +5852,7 @@ impl Parser {
                 else_if: vec![],
                 else_branch: None,
                 else_location: None,
-                generated: false,
-                location: loc,
+                location: loc, generated: true,
             }))],
             location: loc,
         });
@@ -6433,10 +6428,10 @@ impl Parser {
             // Index of the first token of this member — a preceding javadoc
             // comment is anchored here.
             let member_start = self.current;
+            let member_loc = self.current_location();
             // `abstract` / `final` before the access modifier.
             let mut fn_modifier: Option<&'static str> = None;
             self.take_function_modifiers(&mut fn_modifier);
-            let member_loc = self.current_location();
             // Check for access modifiers — only consume if followed by function/property/static
             let access = if matches!(
                 self.peek(0),
@@ -6493,8 +6488,10 @@ impl Parser {
             let captured_rt = self.capture_dotted_return_type_before_function();
 
             if self.match_token(&Token::Property) {
+                let first_token = self.current_location().start;
                 let mut prop = self.parse_property()?;
                 prop.location = self.span_from(member_loc);
+                prop.cov_start = Some(first_token);
                 spec.properties.push(prop);
             } else if self.match_token(&Token::Function) {
                 let mut func_spec = self.parse_function()?;
@@ -6512,6 +6509,13 @@ impl Parser {
                     self.match_token(&Token::Semicolon);
                 }
                 let mut func = func_spec.build();
+                if let Some(m) = fn_modifier {
+                    // Surfaces as the function's `modifier` metadata (Lucee) and
+                    // is what the class-link abstract/final checks read.
+                    func.metadata.retain(|(k, _)| !k.eq_ignore_ascii_case("modifier"));
+                    func.metadata.push(("modifier".to_string(), m.to_string()));
+                    func.is_abstract = m == "abstract";
+                }
                 self.apply_doc_to_function(member_start, &mut func);
                 spec.functions.push(func);
             } else if self.match_token(&Token::Var) {
@@ -9587,8 +9591,7 @@ fn try_lower_dynamic_param(
             else_if: vec![],
             else_branch: None,
             else_location: None,
-            generated: false,
-            location: loc,
+            location: loc, generated: true,
         })))
     } else {
         // Shape 3: `base[key].lit1.lit2...litN` is the leaf.
@@ -9640,8 +9643,7 @@ fn try_lower_dynamic_param(
             else_if: vec![],
             else_branch: None,
             else_location: None,
-            generated: false,
-            location: loc,
+            location: loc, generated: true,
         })))
     }
 }

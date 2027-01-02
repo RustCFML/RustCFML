@@ -1,0 +1,132 @@
+== src/Calc.cfc
+if line 4 reached=3 then:2,else:1 covered 2/2
+if line 6 reached=1 then:1,else:0 covered 1/2
+== src/DoWhile.cfc
+loop line 7 reached=-1 body:4 covered 1/1
+if line 15 reached=1 then:0,else:0 covered 0/1
+loop line 17 reached=-1 body:0 covered 0/1
+== src/Edge.cfc
+if line 5 reached=2 then:2,else:0 covered 1/2
+if line 6 reached=2 then:2,else:0 covered 1/1
+loop line 8 reached=-1 body:2 covered 1/1
+switch line 11 reached=2 case:0,case:1,default:1 covered 2/2
+loop line 19 reached=2 body:4 covered 1/1
+catch line 20 reached=2 catch:0 covered 0/1
+partial line 5 statements-not-run statements=3 notRun=1
+== src/ElseIf.cfc
+if line 6 reached=0 then:0,else:0 covered 0/2
+if line 8 reached=0 then:0,else:0 covered 0/2
+if line 12 reached=0 then:0,else:0 covered 0/2
+if line 15 reached=0 then:0,else:0 covered 0/2
+if line 18 reached=0 then:0,else:0 covered 0/2
+if line 19 reached=0 then:0,else:0 covered 0/2
+if line 23 reached=0 then:0,else:0 covered 0/2
+if line 34 reached=0 then:0,else:0 covered 0/2
+if line 36 reached=0 then:0,else:0 covered 0/2
+== src/Mix.cfc
+switch line 5 reached=3 case:2,case:1,default:0 covered 2/3
+loop line 15 reached=3 body:6 covered 1/1
+loop line 18 reached=3 body:0 covered 0/1
+catch line 21 reached=3 catch:0 covered 0/1
+if line 22 reached=3 then:0,else:3 covered 1/2
+if line 28 reached=3 then:2,else:1 covered 2/2
+if line 33 reached=3 then:0,else:0 covered 0/1
+== src/edge.cfm
+catch line 1 reached=1 catch:0 covered 0/1
+loop line 2 reached=1 body:0 covered 0/1
+loop line 3 reached=1 body:1 covered 1/1
+if line 4 reached=1 then:1,else:0 covered 1/1
+partial line 1 statements-not-run statements=4 notRun=1
+partial line 2 statements-not-run statements=2 notRun=1
+== src/imported.cfm
+switch line 3 reached=0 case:0,default:0 covered 0/2
+catch line 8 reached=0 catch:0 covered 0/1
+== src/lib/case.cfm
+== src/tags.cfm
+if line 2 reached=2 then:0,else:2 covered 1/2
+if line 4 reached=2 then:1,else:1 covered 2/2
+switch line 9 reached=2 case:1,default:1 covered 2/2
+loop line 13 reached=2 body:4 covered 1/1
+if line 16 reached=2 then:0,else:2 covered 1/2
+if line 18 reached=2 then:1,else:1 covered 2/2
+== src/Engine.cfc
+loop line 6 reached=2 body:4 covered 1/1
+if line 7 reached=4 then:1,else:3 covered 2/2
+if line 13 reached=2 then:1,else:1 covered 2/2
+if line 20 reached=2 then:1,else:1 covered 2/2
+if line 25 reached=2 then:0,else:2 covered 1/2
+== src/OneLine.cfc
+loop line 7 reached=1 body:2 covered 1/1
+if line 18 reached=1 then:1,else:0 covered 1/2
+if line 24 reached=1 then:0,else:1 covered 1/2
+catch line 30 reached=2 catch:1 covered 1/1
+if line 30 reached=2 then:1,else:1 covered 2/2
+loop line 36 reached=1 body:0 covered 0/1
+if line 41 reached=1 then:1,else:0 covered 1/2
+switch line 51 reached=1 case:0,case:1,default:0 covered 1/3
+partial line 12 statements-not-run statements=3 notRun=1
+partial line 18 statements-not-run statements=3 notRun=1
+partial line 24 statements-not-run statements=2 notRun=1
+partial line 36 statements-not-run statements=2 notRun=1
+partial line 41 statements-not-run statements=3 notRun=1
+partial line 51 statements-not-run statements=6 notRun=3
+partial line 55 statements-not-run statements=2 notRun=1
+partial line 58 statements-not-run statements=3 notRun=1
+partial line 63 statements-not-run statements=3 notRun=1
+partial line 77 statements-not-run statements=2 notRun=1
+== src/OneLineBom.cfc
+if line 5 reached=1 then:1,else:0 covered 1/2
+partial line 5 statements-not-run statements=3 notRun=1
+partial line 9 statements-not-run statements=2 notRun=1
+== src/PseudoChild.cfc
+if line 3 reached=3 then:2,else:1 covered 2/2
+lines 2=3 3=3 4=2
+== src/PseudoOnly.cfc
+lines 2=3
+== src/PseudoParent.cfc
+if line 3 reached=3 then:1,else:2 covered 2/2
+lines 2=3 3=3 4=1
+== src/PseudoPropAbstract.cfc
+lines 3=2 4=0
+== src/PseudoPropAccessors.cfc
+lines 3=2 4=2
+== src/PseudoPropChild.cfc
+lines 3=2 4=0
+== src/PseudoPropConcrete.cfc
+lines 3=0
+== src/PseudoPropDynamic.cfc
+lines 3=2 4=2
+== src/PseudoPropGetter.cfc
+lines 3=2 4=2
+== src/PseudoPropIface.cfc
+lines 
+== src/PseudoPropImpl.cfc
+lines 3=2 4=0
+== src/PseudoPropMixed.cfc
+lines 3=2 4=2 5=2 6=2 8=2 9=0
+== src/PseudoPropParent.cfc
+lines 3=4 4=4 5=0
+== src/PseudoPropScript.cfc
+lines 3=2 4=2 5=0
+== src/PseudoPropTag.cfc
+lines 3=2 4=2 5=0
+== src/PseudoPropTagChild.cfc
+lines 3=2 4=0
+== src/PseudoPropTagParent.cfc
+lines 3=4 4=4 5=0
+== src/PseudoScript.cfc
+if line 7 reached=3 then:1,else:2 covered 2/2
+loop line 12 reached=3 body:9 covered 1/1
+switch line 15 reached=3 case:1,case:2,default:0 covered 2/3
+catch line 25 reached=3 catch:0 covered 0/1
+lines 3=3 4=3 5=3 6=3 7=3 8=1 10=2 12=3 13=9 15=3 17=1 18=1 20=2 21=2 23=0 25=3 26=3 28=0 30=3 33=0
+== src/PseudoTag.cfc
+if line 4 reached=3 then:1,else:2 covered 2/2
+lines 2=3 3=3 4=3 5=1 7=2 10=0
+== src/oneline.cfm
+if line 1 reached=1 then:1,else:0 covered 1/2
+if line 2 reached=1 then:1,else:0 covered 1/2
+loop line 3 reached=1 body:0 covered 0/1
+partial line 1 statements-not-run statements=4 notRun=1
+partial line 2 statements-not-run statements=3 notRun=1
+partial line 3 statements-not-run statements=2 notRun=1

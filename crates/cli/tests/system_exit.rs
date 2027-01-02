@@ -306,3 +306,21 @@ fn a_status_that_is_not_a_number_is_an_error_not_exit_zero() {
         assert!(stdout(&o).starts_with("error:No matching method for java.lang.System.exit("), "exit({arg}): {}", stdout(&o));
     }
 }
+
+#[cfg(feature = "coverage")]
+#[test]
+fn exit_still_writes_the_coverage_report() {
+    let dir = scratch("cov");
+    std::fs::write(dir.join("a.cfm"), format!("<cfscript>x = 1;\n{EXIT}(3);\ny = 2;</cfscript>")).unwrap();
+    let report = dir.join("cov.json");
+    let o = Command::new(exe())
+        .arg(dir.join("a.cfm"))
+        .current_dir(&dir)
+        .env("RUSTCFML_COVERAGE", &report)
+        .output()
+        .expect("run");
+    let written = std::fs::read_to_string(&report).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(written.contains("a.cfm"), "no coverage report after System.exit: {written:?}");
+}

@@ -161,6 +161,9 @@ pub struct RustCfmlConfig {
     /// DAP debugger). Distinct from `debugging`, which is the Lucee-compatible
     /// classic footer. See `docs/observability-*.md`.
     pub observability: ObservabilityCfg,
+    /// Code and branch coverage (`docs/coverage.md`). Off by default: with it off
+    /// nothing is instrumented and the lucee-coverage provider API does not exist.
+    pub coverage: CoverageCfg,
     pub security: SecurityCfg,
     /// Defaults for `markdown()`, `htmlToMarkdown()` and `MarkdownDocument()`.
     /// A per-call options struct overrides them key by key. See `docs/markdown.md`.
@@ -1546,6 +1549,21 @@ impl Default for ProfilerCfg {
             watchdog_tick_ms: 50,
         }
     }
+}
+
+// ─────────────────────────────────────────────
+// Coverage
+// ─────────────────────────────────────────────
+
+/// `coverage` — `{ "enabled": true }` instruments every file the process
+/// compiles and exposes the lucee-coverage provider (`Coverage.start()` /
+/// `stop()` and the `/luceecoverage` component TestBox drives). The
+/// `RUSTCFML_COVERAGE` environment variable also enables it, and names a report.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct CoverageCfg {
+    #[serde(deserialize_with = "de_lenient_bool")]
+    pub enabled: bool,
 }
 
 // ─────────────────────────────────────────────

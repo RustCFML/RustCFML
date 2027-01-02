@@ -591,7 +591,7 @@ impl Template {
         let end = tp::find_tag_end(chars, close, len);
         let loc = tp::location_of(start, end);
         let expr_text = tp::strip_hashes(&attrs.get("expression").cloned().unwrap_or_default());
-        let expression = self.expression(&expr_text, start)?;
+        let expression = self.condition(&expr_text, start, Some("expression"))?;
         let mut cases = Vec::new();
         let mut default_case = None;
         let mut default_location = None;
@@ -634,7 +634,8 @@ impl Template {
                 default_case = Some(body);
                 default_location = Some(case_loc);
             } else {
-                body.push(Statement::Break(Break { label: None, location: tp::location_of(case_close, case_end) }));
+                // The `break` ending a case is the tag's own scaffolding (`<cfcase>` does not fall through).
+                body.push(Statement::Break(Break { label: None, location: tp::location_of(case_close, case_end).generated() }));
                 let value = case_attrs.get("value").cloned().unwrap_or_default();
                 let texts: Vec<String> = if value.trim().is_empty() {
                     vec!["\"\"".to_string()]
@@ -793,17 +794,23 @@ impl Template {
         };
         let target = self.expression(&format!("arguments.{name}"), start)?;
         let value = self.expression(&text, start)?;
+        // Lucee never records an argument's default as a statement: the whole scaffold carries
+        // generated locations (same lines, for errors; not counted by coverage).
+        let mut assign = tag.assign(target.clone(), value);
+        if let Statement::Expression(e) = &mut assign {
+            e.location = e.location.generated();
+        }
         Ok(vec![Statement::If(Box::new(If {
             condition: Expression::FunctionCall(Box::new(FunctionCall {
                 name: Box::new(tag.ident("isNull")),
-                arguments: vec![target.clone()],
+                arguments: vec![target],
                 location: tag.loc,
             })),
-            then_branch: vec![tag.assign(target, value)],
+            then_branch: vec![assign],
             else_if: Vec::new(),
             else_branch: None,
             else_location: None,
-            location: tag.loc,
+            location: tag.loc.generated(),
             generated: true,
         }))])
     }

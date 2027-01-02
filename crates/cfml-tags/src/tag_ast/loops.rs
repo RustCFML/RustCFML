@@ -148,7 +148,7 @@ impl Shell<'_> {
             return Ok(build::times_loop(self.expr(times)?, uniq, body()?, loc));
         }
         if let Some(condition) = self.get("condition") {
-            let condition = self.expr(condition)?;
+            let condition = self.t.condition(&tp::strip_hashes(condition), self.start, Some("condition"))?;
             return Ok(vec![Statement::While(While { label: None, condition, body: body()?, location: loc })]);
         }
         if let Some(array) = self.get("array") {
@@ -378,7 +378,7 @@ impl Template {
         let sfx = format!("{}_{depth}", shell.start);
         let brk = build::ControlBreak { rows, q, column, compare, sfx: &sfx };
         // The loop of this level is the statement of the tag that opens it: the
-        // outer tag at depth 0, the nested detail tag below.
+        // outer tag at depth 0, the nested detail tag below. The rest is scaffolding.
         let loc = at;
         let Some(open) = self.detail_block(from, to, inner_tag) else {
             let body = self.in_group(Some((q.to_string(), sfx.clone())), || self.range_nodes(from, to, out))?;

@@ -25,6 +25,7 @@ CFML Source (.cfm / .cfc)
 ```plaintext
 crates/
 ├── cfml-common/     # Shared types: CfmlValue, CfmlError, Position
+├── cfml-coverage/   # Code and branch coverage recorder (optional: the `coverage` feature)
 ├── cfml-source/     # Positions, lowering names, source scanners (no dependencies)
 ├── cfml-ast/        # The syntax tree
 ├── cfml-script/     # CFScript front end: token, lexer, parser
@@ -53,7 +54,7 @@ cfml-source  ←  cfml-ast  ←  cfml-script   (CFScript lexer, parser)
 | `cfml-ast` | ~1,900 | `ast` (the tree), `decl` (shared declaration builders: function, component, property specs), `tag_build` (node constructors both front ends use) |
 | `cfml-script` | ~10,800 | `token`, `lexer`, `parser`, `script_tag` |
 | `cfml-tags` | ~6,400 | `tag_ast` (+ `loops`, `native`): the front end; `tag_parser`: helpers under it (attribute reading, extents, taglib registry) |
-| `cfml-compiler` | ~1,100 | facade re-exports at the old paths (`ast`, `decl`, `tag_build`, `lexer`, `parser`, `script_tag`, `token`, `ext_tags`, `tag_parser`), `tag_ast` (entry points that pass the process-wide coverage setting down), `ast_value` (astFromString/astFromPath, needs `cfml-common`), `param_meta` |
+| `cfml-compiler` | ~1,100 | facade re-exports at the old paths (`ast`, `decl`, `tag_build`, `lexer`, `parser`, `script_tag`, `token`, `ext_tags`, `tag_parser`), `tag_ast` (entry points that pass the process-wide coverage setting down when the `coverage` feature is on), `ast_value` (astFromString/astFromPath, needs `cfml-common`), `param_meta` |
 
 The shared declaration and node builders sit in `cfml-ast`, so the tag front end never needs script-parser internals: it builds the same function/component/property nodes the script parser does from the same specs.
 

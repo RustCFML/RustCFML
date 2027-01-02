@@ -89,6 +89,7 @@ Compatibility target is **Lucee 7** (BoxLang where Lucee is silent). Anything no
 | [122](#122) | A page-level closure called on a later request has lost the page's `variables` | 🏗 open |
 | [123](#123) | A closure kept in a function local loses its captures when an inner closure calls it | ✅ resolved (v0.752.1) |
 | [134](#134) | `astFromString` / `astFromPath`: Lucee's contract, with some differences in shapes and positions | 🏗 open |
+| [135](#135) | Coverage provider for lucee-coverage / TestBox | 🏗 open |
 | [125](#125) | `nullSupport` — real null values when on; the default is unchanged | 🏗 open |
 | [118](#118) | Markdown: safe by default (unlike BoxLang), reference links resolved | 🏗 by design |
 
@@ -5037,3 +5038,45 @@ What still differs:
 Cross-engine tests assert the shared contract only; the rest is `isRustCFML()`-guarded in
 `tests/stdlib/test_ast_functions.cfm`.
 
+## 135. Coverage provider for lucee-coverage / TestBox 🏗
+
+`io.github.xdecock.luceecoverage.Coverage` (`start()` / `stop()`) and the embedded `/luceecoverage` component answer the
+lucee-coverage branch-coverage contract with the engine's own recorder. See [coverage.md](coverage.md) for the shapes.
+What is deliberately not there, and what differs:
+
+- **Expression decisions** (`&&` / `||`, ternary, elvis) are measured, with `spans` (coverage.md, "Expression decisions"):
+  `capabilities().expressions` and `spans` are `true`. `?.`, `xor`, `eqv`, `imp` and `!` are not decisions (not on Lucee either).
+  `capabilities().parser` (`"engine"`) and `analysis` (`"native"`) are words the contract accepts as informational.
+- **`partialLines()` is implemented** (`capabilities().partialLines` is `true`): from the statement counts only, as
+  the contract says, and it lists the same lines as Lucee's own listing of `test/branches/statements` (script and tag
+  fixtures, closures, lambdas, if/else, try/catch, switch, loops, a statement after a throw; see coverage.md).
+  **`getBranchesNotMeasured()` returns `[]`** for every file that compiles and was instrumented: the recorder never
+  drops a decision it has a site for, so there is nothing to list. It reports `compile-error`.
+- **`reached`** is the times the statement that holds the decision was reached (the `if`, loop, `try`, `switch` itself),
+  exact for every decision a statement carries; `-1` only where that statement cannot be told apart (see coverage.md).
+- **Differences from Lucee's listings**, kept on purpose or not ours to fix, are listed in coverage.md ("Where this
+  engine and Lucee's listings differ"): a script `do { } while` is not a decision here, `<cfimport>` and `property` are
+  not statements, and a `thread { }` body does not see its function's `arguments` scope.
+- **What counts as a statement follows Lucee 7.1 / 8.0** (coverage.md, "What counts as a statement"): argument defaults and closing
+  tags are not statements (Lucee's newer agent does log an *expression* default, `= now()` / `= []` / `= {}` / `= [:]`; this engine counts
+  no default at all, so `capabilities().quirks` has `default-arguments-unlogged`: an engine difference, not a bug), a `static { }` block is (once per class initialisation), `<cfscript>` / `<cfoutput>` opening tags are, output text is chunked at `#expr#`
+  only, and code after `return` / `break` / `continue` is dropped. A `static { }` block that throws raises on the class's first
+  load, as on Lucee (§132). Two shapes are unconfirmed and keyed our own way: a multi-line
+  `property` and a multi-line postfix `++`.
+- **Only the JSON report is written.** The Cobertura (`.xml`) and LCOV (`.info`, `.lcov`) writers were removed
+  (nothing depended on them; convert the JSON report or read `lines()` / `branches()`). A `RUSTCFML_COVERAGE` file name
+  with one of those extensions is refused at start (exit status 2).
+- **Engine recorder profile** (`fileHits`, `recompile`, `unmeasuredFiles`, `condition` on `if` / `else if` / loop / `switch`
+  decisions; `capabilities().offsets` is `true`, `offsetUnit: "codepoint"`, `recorderProfile: "engine"`): see
+  coverage.md. Per-request coverage is done (coverage.md, "Per-request coverage"). A script `do { } while` has no condition (it is not a decision here), nor has a
+  `for ... in`, a counted `<cfloop from= to=>` or `catch`; a tag condition that cannot be found verbatim in its tag
+  (`<cfif #x# gt 1>`) has none. `recompile()` leaves an empty slot per forgotten compilation in the recorder.
+- **It exists only when coverage is enabled** (`coverage.enabled` in `.cfconfig.json`, or `RUSTCFML_COVERAGE`), and
+  never under the sandbox. Enabled, instrumentation is on from boot, so there is no "compiled before `start()`" file;
+  `stop()` stops counting but not instrumenting.
+- `lines()` of a file changed since it was measured throws `lucee.coverage.page` (the contract only says `branches()` is
+  `[]`): the other choice was to report the new source with zero hits.
+- The component is written to the temp directory the first time it is asked for; where that is not writable, it does not
+  resolve.
+- A file read for the staleness check is compared by the CRC-32 of its raw bytes; a path given through a symlink or a
+  `..` is matched by its canonical form, but a file whose canonical form changed between compile and analysis is not.

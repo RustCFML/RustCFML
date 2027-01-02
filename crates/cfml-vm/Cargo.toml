@@ -28,6 +28,7 @@ cfml-qoq = { workspace = true }
 cfml-sanitize = { workspace = true }
 cfml-module-abi = { workspace = true }
 cfml-compiler = { workspace = true }
+cfml-coverage = { workspace = true, optional = true }
 cfml-stdlib = { workspace = true, default-features = false, optional = true }
 indexmap = { workspace = true }
 rustc-hash = { workspace = true }
@@ -129,6 +130,21 @@ name = "foreign_file_changes"
 path = "tests/foreign_file_changes.rs"
 
 [[test]]
+name = "coverage"
+path = "tests/coverage.rs"
+required-features = ["coverage"]
+
+[[test]]
+name = "coverage_property"
+path = "tests/coverage_property.rs"
+required-features = ["coverage"]
+
+[[test]]
+name = "coverage_tag_statements"
+path = "tests/coverage_tag_statements.rs"
+required-features = ["coverage"]
+
+[[test]]
 name = "foreign_tags_poc"
 path = "tests/foreign_tags_poc.rs"
 
@@ -171,6 +187,11 @@ s3 = ["dep:cfml-stdlib", "cfml-stdlib/s3"]
 # which exists on wasm32, so it is gated exactly like `s3` and the wasm crates
 # (which build with default-features = false) never pull `ureq` in.
 mcp-client = ["dep:cfml-stdlib", "cfml-stdlib/http", "dep:ureq"]
+# Code and branch coverage (docs/coverage.md): the recorder (cfml-coverage), the compiler's
+# probes, the lucee-coverage provider (`coverage_provider.rs`) and the VM's hooks. Not in
+# `default`: the CLI asks for it, the wasm crates do not. Off, the VM has no coverage code and
+# nothing in it can run a coverage op.
+coverage = ["dep:cfml-coverage", "cfml-codegen/coverage", "cfml-compiler/coverage"]
 # Dynamic op census — see cfml-common's `op-census`. Probe builds only.
 op-census = ["cfml-common/op-census"]
 # Per-BIF call + argument-shape census — see cfml-common's `bif-census`.

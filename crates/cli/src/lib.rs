@@ -153,7 +153,22 @@ use clap::Parser;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::exit;
+// Code and branch coverage: the report, `RUSTCFML_COVERAGE`, `coverage.enabled`, the request and
+// thread hooks. The real module needs the `coverage` feature; without it `coverage_off.rs`
+// stands in and REFUSES to start when coverage was asked for (no silent no-op).
+#[cfg(feature = "coverage")]
+#[path = "coverage.rs"]
+mod coverage;
+#[cfg(not(feature = "coverage"))]
+#[path = "coverage_off.rs"]
+mod coverage;
+
+/// `std::process::exit`, after writing the coverage report when one is wanted:
+/// a run that fails with `exit(1)` is the one whose coverage people read.
+fn exit(code: i32) -> ! {
+    coverage::write_pending();
+    std::process::exit(code)
+}
 use std::sync::{Arc, OnceLock, RwLock};
 
 use cfml_codegen::compiler::CfmlCompiler;
@@ -957,6 +972,10 @@ pub fn run() {
     // Spawn a thread with a large stack (64 MB) so deep recursion in the VM
     // doesn't blow the default ~8 MB main-thread stack (especially in debug builds).
     const STACK_SIZE: usize = 64 * 1024 * 1024;
+    let coverage_out = coverage::start();
+    if let Some(out) = &coverage_out {
+        coverage::remember(out);
+    }
     let builder = std::thread::Builder::new().stack_size(STACK_SIZE);
     let handler = builder
         .spawn(|| {
@@ -966,7 +985,11 @@ pub fn run() {
             real_main()
         })
         .expect("failed to spawn main thread");
-    if let Err(e) = handler.join() {
+    let joined = handler.join();
+    if let Some(out) = &coverage_out {
+        coverage::write(out);
+    }
+    if let Err(e) = joined {
         eprintln!("Fatal: {:?}", e);
         exit(1);
     }
@@ -1057,6 +1080,7 @@ fn real_main() {
             eprintln!("Error: --warm requires --bytecode-cache");
             exit(1);
         }
+        coverage::refuse_warm();
         warm_bytecode_cache(docroot, args.bytecode_cache.as_deref().unwrap());
         return;
     }
@@ -1400,6 +1424,8 @@ fn configure_cfml_logging(cfconfig: &mut RustCfmlConfig, webroot: Option<&std::p
 /// What `System.exit` finishes before it ends the process: the same things a normal CLI run does
 /// right after the script returns (buffered `<cflog>` lines, upload temp files).
 fn cli_exit_finalizer() {
+    // The coverage report of a run that ends in System.exit is the one people read (as for `exit(n)`).
+    coverage::write_pending();
     logging::flush_all();
     cfml_vm::upload_temp::remove_outstanding_upload_temp_files();
 }
@@ -1423,6 +1449,7 @@ fn execute_code_with_file(source: &str, debug: bool, source_file: Option<String>
         secure_json: cfconfig.security.secure_json,
         secure_json_prefix: cfconfig.security.secure_json_prefix.clone(),
     });
+    coverage::apply_config(&cfconfig);
     let mut server_state = ServerState::with_config(false, cfconfig.clone());
     server_state.disk_cache_dir = bytecode_cache_dir;
     // Sampling profiler in CLI runs: no watchdog thread, so threshold-based
@@ -1823,6 +1850,8 @@ fn spawn_cfthread(seed: ThreadSeed) -> ThreadHandle {
             // instead, as the request path does: a clean connection keeps its
             // statement cache, one that ran session-risky SQL still resets.
             let _db_conn_guard = cfml_stdlib::builtins::RequestDbConnGuard::new();
+            // What the thread runs is counted for the request that started it (if one is open).
+            let _cov_task = coverage::adopt_thread(&seed);
             let (closure, attributes) = vm.apply_thread_seed(seed);
             let result = vm.run_thread_body(&closure, attributes, &ValueMap::default());
             guard.set_result(result.clone()); // Store for drop guard
@@ -1912,6 +1941,9 @@ fn compile_and_run(
     // that died mid-flight on this thread can't leak its connection into this one.
     // The drop guard covers every early return and panic.
     let _db_conn_guard = cfml_stdlib::builtins::RequestDbConnGuard::new();
+    // Per-request coverage: a request of its own in the automatic mode, and a `beginRequest`
+    // left open ends with the request (free when coverage is not enabled).
+    let _cov_request = coverage::request_scope();
 
     // onMissingTemplate path: there is no target page to compile, so use an
     // empty program. execute_with_lifecycle never runs it — it dispatches to
@@ -1979,7 +2011,7 @@ fn compile_and_run(
         }
 
         // Compile to bytecode
-        let compiler = CfmlCompiler::new();
+        let compiler = coverage::compiler_for(source_file.as_deref());
         let program = compiler.compile(ast);
 
 
@@ -3234,6 +3266,7 @@ async fn async_run_server(
         secure_json: cfconfig.security.secure_json,
         secure_json_prefix: cfconfig.security.secure_json_prefix.clone(),
     });
+    coverage::apply_config(&cfconfig);
 
     // Load URL rewrite rules from cfconfig.urlRewriting.configFile (default
     // "urlrewrite.xml"). Skipped entirely if urlRewriting.enabled = false.
@@ -6560,7 +6593,6 @@ fn run_embedded_cli(vfs: Arc<dyn Vfs>, base_dir: &str, entry: &str, file_count: 
 
     let mut extra_globals = ValueMap::default();
     extra_globals.insert("cli".to_string(), CfmlValue::strukt(cli_scope));
-
     // A bundled CLI app is a one-shot script run too: `System.exit(code)` is allowed.
     cfml_common::host_policy::enter_cli_script_mode();
     cfml_common::host_policy::set_exit_finalizer(cli_exit_finalizer);
@@ -6715,6 +6747,7 @@ fn run_embedded_serve(vfs: Arc<dyn Vfs>, base_dir: &str, file_count: usize, sand
                 secure_json: cfconfig.security.secure_json,
                 secure_json_prefix: cfconfig.security.secure_json_prefix.clone(),
             });
+            coverage::apply_config(&cfconfig);
             run_server(&doc_root, port, socket, false, single_threaded, vfs, sandbox, production, cfconfig, false, false, None);
         }
         _ => {
@@ -6742,6 +6775,7 @@ fn run_embedded_serve(vfs: Arc<dyn Vfs>, base_dir: &str, file_count: usize, sand
                 secure_json: cfconfig.security.secure_json,
                 secure_json_prefix: cfconfig.security.secure_json_prefix.clone(),
             });
+            coverage::apply_config(&cfconfig);
             run_server(&doc_root, port, socket, false, single_threaded, vfs, sandbox, production, cfconfig, false, false, None);
         }
     }

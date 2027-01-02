@@ -205,6 +205,7 @@ impl PropertySpec {
             attributes: self.attributes,
             source_attributes: self.source_attributes,
             location: self.location,
+            cov_start: None,
         }
     }
 }

@@ -10,7 +10,8 @@ pub use cfml_ast::{ast, decl, tag_build};
 pub use cfml_script::{lexer, parser, script_tag, token};
 pub mod ast_value;
 pub mod param_meta;
-pub use cfml_tags::{tag_ast, tag_parser};
+pub mod tag_ast;
+pub use cfml_tags::tag_parser;
 
 pub use cfml_source::ext_tags;
 pub use param_meta::param_metadata_default;

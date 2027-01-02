@@ -14,6 +14,9 @@ cargo run --release -- file.cfm      # Run a CFML file
 cargo run --release -- --serve       # Start web server on port 8500
 cargo test --workspace               # ALL Rust tests. Run serial if a parallel
                                      # run is ever flaky: `-- --test-threads=1`.
+# `coverage` is not a default feature; these two are part of the gate as well:
+cargo test -p cfml-vm --features coverage
+cargo test -p rustcfml-cli --features coverage
 
 # Wasm-target members — NOT built by the commands above (see warning below):
 cargo build -p cfml-worker -p rustcfml-wasm --target wasm32-unknown-unknown
@@ -133,6 +136,7 @@ fix what the new version changes.
 ```
 crates/
   cfml-common/      # CfmlValue enum, CfmlError, Position (small, ~470 lines)
+  cfml-coverage/    # Code/branch coverage recorder (OPTIONAL: the `coverage` cargo feature; docs/coverage.md)
   cfml-source/      # Positions, lowering names, source scanners (no deps; compiles first)
   cfml-ast/         # The syntax tree (ast.rs); depends only on cfml-source
   cfml-script/      # CFScript front end: token, lexer, parser; depends on source, ast

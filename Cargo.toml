@@ -6,6 +6,7 @@ members = [
     "crates/cfml-script",
     "crates/cfml-tags",
     "crates/cfml-common",
+    "crates/cfml-coverage",
     "crates/cfml-config",
     "crates/cfml-compiler",
     "crates/cfml-codegen",
@@ -48,6 +49,7 @@ cfml-script = { path = "crates/cfml-script", version = "0.772.1" }
 cfml-tags = { path = "crates/cfml-tags", version = "0.772.1" }
 cfml-common = { path = "crates/cfml-common", version = "0.772.1" }
 cfml-config = { path = "crates/cfml-config", version = "0.772.1" }
+cfml-coverage = { path = "crates/cfml-coverage", version = "0.772.1" }
 cfml-compiler = { path = "crates/cfml-compiler", version = "0.772.1" }
 cfml-codegen = { path = "crates/cfml-codegen", version = "0.772.1" }
 # `default-features = false` here is what makes a member's own
