@@ -1,5 +1,13 @@
 # Code and branch coverage
 
+Coverage is not in the default build, and release binaries do not carry it. Build a binary that has it:
+
+```bash
+cargo build --release -p rustcfml-cli --features coverage
+```
+
+Then:
+
 ```bash
 RUSTCFML_COVERAGE=coverage.json rustcfml tests/runner.cfm
 RUSTCFML_COVERAGE=coverage.json rustcfml --serve        # rewritten once a second while counts change
@@ -21,7 +29,7 @@ link, a pipe or a device is written through). A process that compiled nothing (`
 
 Coverage is its own crate, `cfml-coverage` (the recorder: the registry of sites, the hit counters, the per-request
 views, the report), and everything that depends on it sits behind the `coverage` cargo feature. The CLI binary
-has the feature on by default; the wasm crates (`rustcfml-wasm`, `cfml-worker`) never ask for it.
+has it only when built with `--features coverage`; the wasm crates (`rustcfml-wasm`, `cfml-worker`) never ask for it.
 
 | crate | with `coverage` | without it |
 |---|---|---|
@@ -58,13 +66,13 @@ program to the cache in the first place).
 * `cfml-coverage`: its own unit tests, `tests/coverage_requests.rs` and the `coverage_bench` timing test, in every
   `cargo test --workspace`.
 * `cfml-vm`: the `coverage`, `coverage_property` and `coverage_tag_statements` targets carry
-  `required-features = ["coverage"]`. A run with the feature off does not list them (cargo says so); the default
-  gate has the feature on, because the CLI's default features enable it for the whole workspace.
+  `required-features = ["coverage"]`. A run with the feature off does not list them (cargo says so), and
+  `cargo test --workspace` is such a run. The gate therefore also runs, with the feature:
+  `cargo test -p cfml-vm --features coverage` and `cargo test -p rustcfml-cli --features coverage`.
 * `rustcfml-cli`: `coverage_fixtures`, `coverage_provider`, `coverage_recompile` and `coverage_requests` are
   compiled only `#[cfg(feature = "coverage")]`; `coverage_absent` is compiled only without it and asserts the three
   refusals above.
-* To exercise the build without the feature: `cargo test --workspace --no-default-features` (the CLI's other default
-  features are optional extras; add them back to match a release build).
+* A plain `cargo test --workspace` exercises the build without the feature.
 
 Tag templates are built by the tag front-end (`cfml_compiler::tag_ast`), which tells a decision of the template's own
 from the `if` / `try` scaffolding a tag stands for (a `cfparam` / `<cfargument>` default test, a lock's acquire test,

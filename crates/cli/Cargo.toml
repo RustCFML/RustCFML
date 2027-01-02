@@ -138,12 +138,12 @@ rustls = { version = "0.23.46", optional = true, default-features = false, featu
 rustls-pki-types = { version = "1", optional = true, features = ["std"] }
 
 [features]
-default = ["memcached", "cluster", "mimalloc", "obs-otel", "coverage"]
+default = ["memcached", "cluster", "mimalloc", "obs-otel"]
 # Code and branch coverage (docs/coverage.md): `RUSTCFML_COVERAGE`, `coverage.enabled`, the report,
-# the lucee-coverage provider. On by default for the CLI binary. Off (`--no-default-features` plus
-# the other defaults) the binary has no recorder, no probes in its compiler and no provider, and a
-# request for coverage (the environment variable, or the configuration) stops it with an error
-# that names this feature. The wasm crates never ask for it.
+# the lucee-coverage provider. NOT a default: build with `--features coverage`. Without it the binary
+# has no recorder, no probes in its compiler and no provider, and a request for coverage (the
+# environment variable, or the configuration) stops it with an error that names this feature. The
+# wasm crates never ask for it.
 coverage = ["dep:cfml-coverage", "cfml-vm/coverage"]
 # OpenTelemetry distributed traces (OTLP push) + RED metrics (native Prometheus
 # scrape endpoint). On by default — every release binary carries it, and it stays

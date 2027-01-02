@@ -37,6 +37,13 @@ jobs:
       - name: cargo test -p cfml-vm
         run: cargo test -p cfml-vm
 
+      # Coverage is not a default feature, so neither line above compiles it or
+      # its tests. Run both crates again with it.
+      - name: cargo test, coverage feature
+        run: |
+          cargo test -p cfml-vm --features coverage
+          cargo test -p rustcfml-cli --features coverage
+
   # Every other job builds on the newest stable (and releases on the PGO-pinned
   # toolchain), so nothing proved `rust-version` was true: code or a lockfile
   # bump that needs a newer compiler got in unnoticed. This compiles on exactly

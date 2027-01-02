@@ -7,7 +7,7 @@
 
 /// The one message every refusal carries.
 const MISSING: &str = "this RustCFML binary was built without the `coverage` cargo feature, so it cannot measure coverage \
-(rebuild with `--features coverage`, or use a release binary that has it)";
+(build it with `cargo build --release -p rustcfml-cli --features coverage`)";
 
 pub(crate) fn remember(_out: &str) {}
 
