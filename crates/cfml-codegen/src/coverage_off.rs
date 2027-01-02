@@ -27,6 +27,9 @@ impl CovProps {
 
 impl CfmlCompiler {
     #[inline(always)]
+    pub(super) fn inherit_coverage(&mut self, _parent: &Self) {}
+
+    #[inline(always)]
     pub(super) fn cov_on(&self) -> bool {
         false
     }

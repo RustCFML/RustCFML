@@ -29,6 +29,8 @@ mod coverage_provider;
 mod coverage_recompile;
 #[cfg(feature = "coverage")]
 mod coverage_requests;
+#[cfg(feature = "coverage")]
+mod coverage_review;
 // Without the `coverage` feature the same binary must refuse a request for coverage.
 #[cfg(not(feature = "coverage"))]
 mod coverage_absent;

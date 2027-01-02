@@ -2276,7 +2276,9 @@ impl CfmlCompiler {
         let path = format!("{}${}", self.source_file.as_deref().unwrap_or(""), component.name);
         let mut own = component.clone();
         own.is_template_class = false;
-        let program = CfmlCompiler::new().with_source_file(Some(path.clone())).compile(Program {
+        let mut sub = CfmlCompiler::new().with_source_file(Some(path.clone()));
+        sub.inherit_coverage(self);
+        let program = sub.compile(Program {
             statements: vec![CfmlNode::Statement(Statement::ComponentDecl(Box::new(ComponentDecl {
                 component: own,
             })))],
@@ -4873,7 +4875,8 @@ impl CfmlCompiler {
                 location: loc,
             }),
             body: while_body,
-            location: loc,
+            // Not a loop of the source: the `for-in` it stands for has the body probe.
+            location: loc.generated(),
         });
 
         // try { <loop> } finally { __cfloop_file_close(__filehandle_N) }

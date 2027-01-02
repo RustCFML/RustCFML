@@ -292,13 +292,19 @@ impl Parser {
                 && fc.arguments.len() == 1
                 && matches!(&fc.arguments[0], Expression::Literal(Literal { value: LiteralValue::String(s), .. }) if s.trim().is_empty())
         };
+        // What the tag front end adds to stand for a tag in coverage listings is not code of
+        // the file's: counting it would turn a CFC into a template class with coverage on.
+        let is_tag_marker = |st: &Statement| {
+            matches!(st, Statement::Expression(es)
+                if matches!(&es.expr, Expression::Identifier(id) if id.name == "__coverage_tag"))
+        };
         let mut components = 0;
         let mut other_code = false;
         for node in statements.iter() {
             match node {
                 CfmlNode::Statement(Statement::ComponentDecl(_)) => components += 1,
                 CfmlNode::Statement(Statement::InterfaceDecl(_) | Statement::Import(_)) => {}
-                CfmlNode::Statement(st) if is_ws_text(st) => {}
+                CfmlNode::Statement(st) if is_ws_text(st) || is_tag_marker(st) => {}
                 _ => other_code = true,
             }
         }
@@ -3815,7 +3821,8 @@ impl Parser {
                 condition: Some(cond),
                 increment: Some(Box::new(inc)),
                 body: once_body,
-                location: loc,
+                // The wrapper is not a loop of the source: coverage counts no body entry for it.
+                location: loc.generated(),
             }))));
         }
 

@@ -513,13 +513,21 @@ fn fold_running() {
 }
 
 /// `start()`'s part: the reports of the capture that ends are forgotten; a request still
-/// running goes on and ends into the capture it began in, not the new one.
+/// running goes on and ends into the capture it began in, not the new one. The request that
+/// calls `start()` is the exception: it begins again, empty, in the new capture.
 fn forget_requests() {
+    let caller = CURRENT.with(|c| c.borrow().clone());
     let mut rs = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     rs.by_id.retain(|_, r| {
         let mut g = r.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.ended.is_none() {
-            g.orphan = true;
+            if caller.as_ref().is_some_and(|c| Arc::ptr_eq(c, r)) {
+                g.files.clear();
+                g.folded = false;
+                g.orphan = false;
+            } else {
+                g.orphan = true;
+            }
             true
         } else {
             false
@@ -916,6 +924,11 @@ fn esc(s: &str) -> String {
 
 fn pos_json(p: Pos) -> String {
     format!("{{\"line\":{},\"column\":{},\"offset\":{}}}", p.line, p.column, p.offset)
+}
+
+/// Whether no file has been registered: there is nothing to report yet.
+pub fn is_empty() -> bool {
+    snapshot().is_empty()
 }
 
 /// The report as JSON:

@@ -1080,6 +1080,7 @@ fn real_main() {
             eprintln!("Error: --warm requires --bytecode-cache");
             exit(1);
         }
+        coverage::refuse_warm();
         warm_bytecode_cache(docroot, args.bytecode_cache.as_deref().unwrap());
         return;
     }

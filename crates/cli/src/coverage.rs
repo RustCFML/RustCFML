@@ -51,23 +51,51 @@ pub(crate) fn start() -> Option<String> {
         let mut last = String::new();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let now = render(&background);
-            if now != last {
-                let _ = std::fs::write(&background, &now);
-                last = now;
+            if let Some(now) = render() {
+                if now != last {
+                    let _ = replace(&background, &now);
+                    last = now;
+                }
             }
         }
     });
     Some(out)
 }
 
-fn render(_out: &str) -> String {
-    cfml_coverage::report_json()
+/// The report, or `None` while nothing has been compiled: a process that only printed its
+/// version must not replace an earlier report with an empty one.
+fn render() -> Option<String> {
+    (!cfml_coverage::is_empty()).then(cfml_coverage::report_json)
+}
+
+/// Write `contents` so that a reader sees the old report or the new one, never a part: to a
+/// sibling file, then renamed over `out`. A name that is not a plain file (`/dev/stdout`, a
+/// pipe, a link) is written through, since a rename would replace it.
+fn replace(out: &str, contents: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(out).is_ok_and(|m| !m.is_file()) {
+        return std::fs::write(out, contents);
+    }
+    let next = format!("{out}.{}.tmp", std::process::id());
+    std::fs::write(&next, contents)?;
+    std::fs::rename(&next, out).inspect_err(|_| {
+        let _ = std::fs::remove_file(&next);
+    })
 }
 
 pub(crate) fn write(out: &str) {
-    if let Err(e) = std::fs::write(out, render(out)) {
-        eprintln!("coverage: cannot write {out}: {e}");
+    if let Some(report) = render() {
+        if let Err(e) = replace(out, &report) {
+            eprintln!("coverage: cannot write {out}: {e}");
+        }
+    }
+}
+
+/// `--warm` fills the bytecode cache, which never holds code compiled for coverage: refuse
+/// rather than report a success that wrote nothing.
+pub(crate) fn refuse_warm() {
+    if cfml_coverage::enabled() {
+        eprintln!("error: --warm cannot run with coverage on (code compiled for coverage is not cached); unset RUSTCFML_COVERAGE");
+        std::process::exit(2);
     }
 }
 

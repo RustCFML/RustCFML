@@ -12,7 +12,10 @@ the file `coverage.json` (or anything else) and convert it if a tool needs anoth
 
 Off, nothing is emitted or counted. On, the compiler registers every executable statement and every arm of a
 decision, emits a `CoverageHit` op in front of each, and the VM counts them (`cfml_coverage`). Programs compiled
-for coverage skip the disk bytecode cache.
+for coverage skip the disk bytecode cache, and `--warm` is refused (exit status 2) while coverage is on.
+
+The report is written to a sibling file and renamed into place, so a reader never sees part of it (a name that is a
+link, a pipe or a device is written through). A process that compiled nothing (`--version`) leaves it untouched.
 
 ## An optional crate: the `coverage` feature
 
@@ -457,7 +460,7 @@ id = cov.currentRequest();                // "" outside a request
   during a running request does not include it (unless `liveGlobalRead( true )`); `requestsRunning()` is 0 when every
   figure is final. `stop()` adds the requests still running once each (their end adds nothing more) and they keep their
   own report; `start()` forgets every report, and a request still running ends into the capture it began in, not the new
-  one.
+  one, except the request that calls `start()`, which begins again, empty, in the new capture.
 - **Tasks.** A `cfthread` a request starts while it is open counts for it (join it before reading the report). A task
   that outlives its request (a scheduled task, an executor task) does not.
 - **An id that is unknown, released or expired answers as a request that ran nothing** (every executable line at 0), never an

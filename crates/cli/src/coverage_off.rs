@@ -15,6 +15,8 @@ pub(crate) fn write_pending() {}
 
 pub(crate) fn write(_out: &str) {}
 
+pub(crate) fn refuse_warm() {}
+
 /// `RUSTCFML_COVERAGE` asks for a report this build cannot produce: refuse, do not ignore it.
 pub(crate) fn start() -> Option<String> {
     if std::env::var("RUSTCFML_COVERAGE").ok().filter(|v| !v.is_empty()).is_some() {

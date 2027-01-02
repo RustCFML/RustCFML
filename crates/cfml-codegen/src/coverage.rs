@@ -27,6 +27,8 @@ pub(super) struct CovState {
     pub(super) expr_off: u32,
     /// The next statement compiled is not counted (a `for` init).
     pub(super) skip_next: bool,
+    /// Which node each statement extent was first counted for: see `cov_statement`.
+    counted: std::collections::HashMap<(u32, u32), usize>,
 }
 
 /// A `(file, site if true, site if false)` triple a `CoverageCond` / `CoverageHit` emits.
@@ -54,6 +56,12 @@ impl CfmlCompiler {
             self.cov.file = path.map(cfml_coverage::begin_file);
         }
         self
+    }
+
+    /// Measure what this compiler builds in the same file as `parent`: a template class
+    /// compiled on its own still stands in its parent's source.
+    pub(super) fn inherit_coverage(&mut self, parent: &Self) {
+        self.cov.file = parent.cov.file;
     }
 
     /// With coverage on: the loop's body with a `__coverageHit(file, site)` call
@@ -184,10 +192,18 @@ impl CfmlCompiler {
 
     /// Register a statement's hit
     /// Register and emit a hit for an executable statement (coverage on only).
-    pub(super) fn cov_statement(&mut self, loc: &cfml_common::position::SourceLocation, instructions: &mut Vec<BytecodeOp>) {
+    ///
+    /// `node` is the address of what is being compiled. One construct of the source is often
+    /// built as several statements with its extent (`lock` is an `if`, a `try` and a call), and
+    /// no two statements of a source share an extent: only the first node at an extent counts.
+    /// The same node compiled again (a `finally` block on each exit) still does.
+    pub(super) fn cov_statement(&mut self, loc: &cfml_common::position::SourceLocation, node: usize, instructions: &mut Vec<BytecodeOp>) {
         let Some(file) = self.cov.file else { return };
         // Synthetic or generated: not a statement of the source.
         if loc.is_uncounted() {
+            return;
+        }
+        if *self.cov.counted.entry((loc.start.offset, loc.end.offset)).or_insert(node) != node {
             return;
         }
         let site = cfml_coverage::add_site(file, cfml_coverage::Site {
@@ -219,7 +235,7 @@ impl CfmlCompiler {
                 loc.start = start;
             }
         }
-        self.cov_statement(&loc, instructions);
+        self.cov_statement(&loc, p as *const _ as usize, instructions);
     }
 
     /// Register and emit a hit for one arm of a decision (coverage on only). The
@@ -437,10 +453,10 @@ impl CfmlCompiler {
                     // the rest counts where its first visible character is.
                     Some(text) => {
                         if let Some(at) = Self::visible_text_location(&loc, &text) {
-                            self.cov_statement(&at, instructions);
+                            self.cov_statement(&at, stmt as *const _ as usize, instructions);
                         }
                     }
-                    None => self.cov_statement(&loc, instructions),
+                    None => self.cov_statement(&loc, stmt as *const _ as usize, instructions),
                 }
             }
         }
@@ -517,7 +533,7 @@ impl CfmlCompiler {
 
     /// An arrow function's body expression is the function's one statement.
     pub(super) fn cov_arrow_body(&mut self, loc: &SourceLocation, instructions: &mut Vec<BytecodeOp>) -> u32 {
-        self.cov_statement(loc, instructions);
+        self.cov_statement(loc, loc as *const _ as usize, instructions);
         self.cov_line_enter(loc)
     }
 }
