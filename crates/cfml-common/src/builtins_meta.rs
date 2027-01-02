@@ -253,7 +253,7 @@ pub const VM_INTERCEPTED: &[&str] = &[
     "settimezone", "setvariable", "sleep", "spreadsheetwrite", "static", "string", "stringeach",
     "stringevery", "stringfilter", "stringmap", "stringreduce", "stringsome",
     "structeach", "structevery", "structfilter", "structget", "structmap", "structreduce",
-    "structsome", "this", "thread", "threaddata", "threadjoin", "threadterminate", "throw", "top",
+    "structsome", "structsort", "this", "thread", "threaddata", "threadjoin", "threadterminate", "throw", "top",
     "trace",
     "transactioncommit", "transactionrollback", "transactionsetsavepoint",
     "true", "url", "utc2local", "var", "variables", "writedump", "writelog", "writeoutput",
