@@ -10077,6 +10077,19 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// Call at every site that ends the request with an abort or a redirect.
+    /// Lucee keeps the page text and flushes what every open
+    /// `<cfsavecontent>`/`<cfsilent>` body wrote so far. Without this the
+    /// unwind leaves the captures open: the text before them is lost, and so
+    /// is whatever `onAbort` / `onRequestEnd` writes afterwards (also when it
+    /// then calls `System.exit`). A `cfthread` body has its own capture and is
+    /// left alone.
+    fn close_captures_for_abort(&mut self) {
+        if self.in_thread_body == 0 {
+            self.flush_open_captures_into_page();
+        }
+    }
+
     /// `cfabort` inside an open output capture: fold every capture buffer into
     /// the one that encloses it, innermost first, so the response is the page
     /// text followed by what each capture had collected (Lucee prints
@@ -24041,6 +24054,7 @@ impl CfmlVirtualMachine {
                             && (opts.data_get("variable").is_some()
                                 || opts.data_get("file").is_some())
                         {
+                            self.close_captures_for_abort();
                             return Err(CfmlError::new(
                                 "__cfabort".to_string(),
                                 CfmlErrorType::Custom("abort".to_string()),
@@ -24061,15 +24075,7 @@ impl CfmlVirtualMachine {
                             return Err(CfmlError::runtime(m));
                         }
                     }
-                    // Lucee keeps the page text and flushes what every open
-                    // `<cfsavecontent>`/`<cfsilent>` body wrote so far, outermost
-                    // first. The unwind that follows only hands the innermost
-                    // buffer to the response, so the text before the capture
-                    // would be lost. (A `cfthread` body has its own capture and
-                    // is left alone.)
-                    if self.in_thread_body == 0 {
-                        self.flush_open_captures_into_page();
-                    }
+                    self.close_captures_for_abort();
                     return Err(CfmlError::new(
                         "__cfabort".to_string(),
                         CfmlErrorType::Custom("abort".to_string()),
@@ -24192,6 +24198,7 @@ impl CfmlVirtualMachine {
                     self.redirect_url = Some(url.clone());
                     self.response_headers.push(("Location".to_string(), url));
                     self.response_status = Some((status_code, "Found".to_string()));
+                    self.close_captures_for_abort();
                     return Err(CfmlError::new(
                         "__cflocation_redirect".to_string(),
                         CfmlErrorType::Custom("redirect".to_string()),
@@ -38129,8 +38136,9 @@ impl CfmlVirtualMachine {
     /// Finish a `writeDump`/`<cfdump>` call: `abort="true"` ends the request the
     /// way `<cfabort>` does (the dump itself has already been emitted), which the
     /// `<cfdump>` lowering used to drop entirely.
-    fn finish_dump(&self, abort_after: bool) -> CfmlResult {
+    fn finish_dump(&mut self, abort_after: bool) -> CfmlResult {
         if abort_after {
+            self.close_captures_for_abort();
             return Err(CfmlError::new(
                 "__cfabort".to_string(),
                 CfmlErrorType::Custom("abort".to_string()),

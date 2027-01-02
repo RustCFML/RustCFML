@@ -218,9 +218,9 @@ impl CfmlVirtualMachine {
     ///
     /// Output: the ROOT buffer is written to stdout first (`saved_output_buffers[0]` when captures are
     /// nested, else `output_buffer`). Text held by an inner `savecontent`/`cfsilent`/custom-tag capture
-    /// is discarded, as that text was never going to reach the response. In a `cfthread` run on a child
-    /// VM the parent VM's unflushed root output is not reachable from here and is lost, as is the
-    /// thread's own captured body output.
+    /// is discarded, as that text was never going to reach the response. Code on another thread
+    /// (`cfthread`, `runAsync`, a scheduled task) runs on a child VM: the parent VM's unflushed root
+    /// output is not reachable from there and is lost, as is the child's own captured output.
     /// The `int` status Lucee 7.1.2 would pass to `System.exit(int)`, measured on a real server:
     /// a boolean is 1/0, a number (or a numeric string, surrounding blanks allowed) is truncated
     /// toward zero, and anything else has no `exit(...)` overload to call, which is an error
