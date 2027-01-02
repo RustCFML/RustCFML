@@ -56,6 +56,7 @@ pub trait FlushSink: Send {
 }
 
 use crate::CfmlVirtualMachine;
+use cfml_common::dynamic::CfmlValue;
 use cfml_common::vm::{CfmlError, CfmlErrorType};
 
 /// `chunk` with lone-surrogate markers replaced by `?` (no copy when none).
@@ -89,8 +90,51 @@ impl CfmlVirtualMachine {
     }
 
     /// The output set aside by the matching [`park_outer_output`](Self::park_outer_output).
+    ///
+    /// Also drops any capture the end phase left open. A phase that threw inside a
+    /// `cfsavecontent` leaves the phase's own buffer on the capture stack; restoring the page's
+    /// output above it would let the next unwind (`catch`, `onError`) overwrite the page with it.
     pub(crate) fn unpark_outer_output(&mut self) -> String {
-        self.parked_outer_output.pop().map(|(_, s)| s).unwrap_or_default()
+        match self.parked_outer_output.pop() {
+            Some((depth, outer)) => {
+                self.saved_output_buffers.truncate(depth);
+                outer
+            }
+            None => String::new(),
+        }
+    }
+
+    /// What `System.exit` writes: the root buffer, followed by the text of any
+    /// `<cfprocessingdirective suppressWhiteSpace>` open directly on it (that capture only
+    /// rewrites whitespace, its text is page output), with the pending `<cfhtmlhead>` /
+    /// `<cfhtmlbody>` content injected as at the normal end of a request.
+    pub(crate) fn take_exit_output(&mut self) -> String {
+        let mut out = std::mem::take(self.root_output_buffer());
+        // Capture `depth` holds the text written while `depth` captures were open. A custom
+        // tag end phase parks that text and writes into a buffer of its own, which is dropped.
+        let first_park_depth = self.parked_outer_output.first().map(|(depth, _)| *depth);
+        let open = self.saved_output_buffers.len();
+        for depth in 1..=first_park_depth.unwrap_or(open).min(open) {
+            let transparent = self
+                .base_tag_stack
+                .iter()
+                .any(|e| e.capture_depth == depth && e.name == "CFPROCESSINGDIRECTIVE");
+            if !transparent {
+                break;
+            }
+            let text = match self.parked_outer_output.first() {
+                Some((d, parked)) if *d == depth => parked.clone(),
+                _ => self.saved_output_buffers.get(depth).unwrap_or(&self.output_buffer).clone(),
+            };
+            let collapsed = self
+                .builtins
+                .get("__cfprocessingdirective_collapse")
+                .and_then(|f| f(vec![CfmlValue::string(text.clone())]).ok())
+                .map_or(text, |v| v.as_string());
+            cfml_common::utf16::push_joined(&mut out, &collapsed);
+        }
+        self.inject_html_buffers(&mut out);
+        out
     }
 
     /// Snapshot the response metadata that has to precede the first body byte.

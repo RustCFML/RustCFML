@@ -10077,6 +10077,19 @@ impl CfmlVirtualMachine {
         }
     }
 
+    /// Call at every site that ends the request with an abort or a redirect.
+    /// Lucee keeps the page text and flushes what every open
+    /// `<cfsavecontent>`/`<cfsilent>` body wrote so far. Without this the
+    /// unwind leaves the captures open: the text before them is lost, and so
+    /// is whatever `onAbort` / `onRequestEnd` writes afterwards (also when it
+    /// then calls `System.exit`). A `cfthread` body has its own capture and is
+    /// left alone.
+    fn close_captures_for_abort(&mut self) {
+        if self.in_thread_body == 0 {
+            self.flush_open_captures_into_page();
+        }
+    }
+
     /// `cfabort` inside an open output capture: fold every capture buffer into
     /// the one that encloses it, innermost first, so the response is the page
     /// text followed by what each capture had collected (Lucee prints
@@ -24041,6 +24054,7 @@ impl CfmlVirtualMachine {
                             && (opts.data_get("variable").is_some()
                                 || opts.data_get("file").is_some())
                         {
+                            self.close_captures_for_abort();
                             return Err(CfmlError::new(
                                 "__cfabort".to_string(),
                                 CfmlErrorType::Custom("abort".to_string()),
@@ -24061,15 +24075,7 @@ impl CfmlVirtualMachine {
                             return Err(CfmlError::runtime(m));
                         }
                     }
-                    // Lucee keeps the page text and flushes what every open
-                    // `<cfsavecontent>`/`<cfsilent>` body wrote so far, outermost
-                    // first. The unwind that follows only hands the innermost
-                    // buffer to the response, so the text before the capture
-                    // would be lost. (A `cfthread` body has its own capture and
-                    // is left alone.)
-                    if self.in_thread_body == 0 {
-                        self.flush_open_captures_into_page();
-                    }
+                    self.close_captures_for_abort();
                     return Err(CfmlError::new(
                         "__cfabort".to_string(),
                         CfmlErrorType::Custom("abort".to_string()),
@@ -24192,6 +24198,7 @@ impl CfmlVirtualMachine {
                     self.redirect_url = Some(url.clone());
                     self.response_headers.push(("Location".to_string(), url));
                     self.response_status = Some((status_code, "Found".to_string()));
+                    self.close_captures_for_abort();
                     return Err(CfmlError::new(
                         "__cflocation_redirect".to_string(),
                         CfmlErrorType::Custom("redirect".to_string()),
@@ -38129,8 +38136,9 @@ impl CfmlVirtualMachine {
     /// Finish a `writeDump`/`<cfdump>` call: `abort="true"` ends the request the
     /// way `<cfabort>` does (the dump itself has already been emitted), which the
     /// `<cfdump>` lowering used to drop entirely.
-    fn finish_dump(&self, abort_after: bool) -> CfmlResult {
+    fn finish_dump(&mut self, abort_after: bool) -> CfmlResult {
         if abort_after {
+            self.close_captures_for_abort();
             return Err(CfmlError::new(
                 "__cfabort".to_string(),
                 CfmlErrorType::Custom("abort".to_string()),
@@ -50014,20 +50022,27 @@ impl CfmlVirtualMachine {
     /// silently dropped. Idempotent — clears the buffers after flushing. Called
     /// once at the end of request execution (CLI, serve, worker).
     pub fn finalize_html_injections(&mut self) {
+        let mut out = std::mem::take(&mut self.output_buffer);
+        self.inject_html_buffers(&mut out);
+        self.output_buffer = out;
+    }
+
+    /// [`finalize_html_injections`](Self::finalize_html_injections) on a buffer of the caller's.
+    pub(crate) fn inject_html_buffers(&mut self, out: &mut String) {
         if !self.html_head_buffer.is_empty() {
             let head = std::mem::take(&mut self.html_head_buffer);
-            if let Some(pos) = Self::rfind_ci(&self.output_buffer, "</head>") {
-                self.output_buffer.insert_str(pos, &head);
+            if let Some(pos) = Self::rfind_ci(out, "</head>") {
+                out.insert_str(pos, &head);
             } else {
-                self.output_buffer.push_str(&head);
+                out.push_str(&head);
             }
         }
         if !self.html_body_buffer.is_empty() {
             let body = std::mem::take(&mut self.html_body_buffer);
-            if let Some(pos) = Self::rfind_ci(&self.output_buffer, "</body>") {
-                self.output_buffer.insert_str(pos, &body);
+            if let Some(pos) = Self::rfind_ci(out, "</body>") {
+                out.insert_str(pos, &body);
             } else {
-                self.output_buffer.push_str(&body);
+                out.push_str(&body);
             }
         }
     }

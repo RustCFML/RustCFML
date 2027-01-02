@@ -1279,29 +1279,21 @@ fn real_main() {
     // Native sampling profiler (Phase 6): arm it around the whole run when
     // `--profile` is set. Held until `finish()` writes the flamegraph + pprof.
     #[cfg(all(feature = "obs-pprof", unix))]
-    let _profiler = if args.profile {
-        pprof_profile::start("rustcfml-profile")
-    } else {
-        None
-    };
+    if args.profile {
+        *SCRIPT_PROFILER.lock().unwrap_or_else(|e| e.into_inner()) =
+            pprof_profile::start("rustcfml-profile");
+    }
 
     // Sampling heap profiler: arm around the run, dump once it completes.
     #[cfg(all(feature = "memprofile", unix))]
     if args.memprofile {
         memprofile::arm("rustcfml-memprofile");
+        SCRIPT_MEMPROFILE.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     execute_file(&path, args.debug, args.bytecode_cache.as_ref().map(PathBuf::from));
 
-    #[cfg(all(feature = "memprofile", unix))]
-    if args.memprofile {
-        memprofile::finish("rustcfml-memprofile");
-    }
-
-    #[cfg(all(feature = "obs-pprof", unix))]
-    if let Some(session) = _profiler {
-        session.finish();
-    }
+    finish_run_profilers();
 }
 
 fn execute_file(path: &PathBuf, debug: bool, bytecode_cache_dir: Option<PathBuf>) {
@@ -1397,9 +1389,31 @@ fn configure_cfml_logging(cfconfig: &mut RustCfmlConfig, webroot: Option<&std::p
     cfconfig.logging.logs_directory = resolved.to_string_lossy().to_string();
 }
 
+/// The `--profile` session of the running script. Process-wide, not a local of `run()`, so that
+/// `System.exit` (possibly on a `cfthread`) can still write the report.
+#[cfg(all(feature = "obs-pprof", unix))]
+static SCRIPT_PROFILER: std::sync::Mutex<Option<pprof_profile::Session>> = std::sync::Mutex::new(None);
+
+/// Whether this script run has a `--memprofile` dump still to write.
+#[cfg(all(feature = "memprofile", unix))]
+static SCRIPT_MEMPROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Write the reports of a script run's profilers, once.
+fn finish_run_profilers() {
+    #[cfg(all(feature = "memprofile", unix))]
+    if SCRIPT_MEMPROFILE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        memprofile::finish("rustcfml-memprofile");
+    }
+    #[cfg(all(feature = "obs-pprof", unix))]
+    if let Some(session) = SCRIPT_PROFILER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        session.finish();
+    }
+}
+
 /// What `System.exit` finishes before it ends the process: the same things a normal CLI run does
-/// right after the script returns (buffered `<cflog>` lines, upload temp files).
+/// right after the script returns (profiler reports, buffered `<cflog>` lines, upload temp files).
 fn cli_exit_finalizer() {
+    finish_run_profilers();
     logging::flush_all();
     cfml_vm::upload_temp::remove_outstanding_upload_temp_files();
 }

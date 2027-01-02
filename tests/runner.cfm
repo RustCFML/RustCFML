@@ -741,6 +741,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="tags/test_custom_tag_attribute_collection.cfm" />
 <cf_runtest file="tags/test_cfthread_module_attributes.cfm" />
 <cf_runtest file="tags/test_tags_customtag_lifecycle.cfm" />
+<cf_runtest file="tags/test_custom_tag_end_phase_capture_throw.cfm" />
 <!--- - customtag_path_deep_search: a custom tag in a SUBDIRECTORY of a --->
 <!--- this.customtagpaths dir must resolve (Lucee with customTagDeepSearch --->
 <!--- on, which is how Lucee-based projects ship). RustCFML resolves the --->
