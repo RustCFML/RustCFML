@@ -34,6 +34,7 @@ if ( !isRustCFML() ) {
 <!--- --- Core Language --- --->
 <cf_runtest file="core/test_variables.cfm" />
 <cf_runtest file="core/test_assignment_target_order.cfm" />
+<cf_runtest file="core/test_assignment_store_shapes.cfm" />
 <cf_runtest file="core/test_assignment_forms.cfm" />
 <cf_runtest file="core/test_compound_assignment_targets.cfm" />
 <cf_runtest file="tags/test_compound_assignment_targets_tags.cfm" />
