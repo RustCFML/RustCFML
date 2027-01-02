@@ -44,6 +44,7 @@ mod intercepts_objectio;
 mod intercepts_upload;
 mod intercepts_varpath;
 mod intercepts_paths;
+mod intercepts_sort;
 mod intercepts_queryscope;
 mod intercepts_ast;
 mod intercepts_otel;
@@ -17229,6 +17230,11 @@ impl CfmlVirtualMachine {
                         && (method_name.eq_ignore_ascii_case("put")
                             || method_name.eq_ignore_ascii_case("putifabsent"));
 
+                    // `struct.sort()` returns the ARRAY of keys and leaves the
+                    // struct alone: writing that back would replace it.
+                    let plain_struct_sort = plain_struct_recv
+                        && method_name.eq_ignore_ascii_case("sort");
+
                     // Record this frame's `__variables` so a method dispatched on
                     // a still-being-constructed receiver (no `__variables` of its
                     // own yet) can fall back to the caller's hoisted method table.
@@ -17560,6 +17566,7 @@ impl CfmlVirtualMachine {
                     // Map passthroughs mutate in place and return a VALUE — writing
                     // that value back would destroy the struct (see above).
                     let write_back = if plain_struct_map_passthrough { None } else { write_back };
+                    let write_back = if plain_struct_sort { None } else { write_back };
                     if let Some(ref path) = write_back {
                         if path.len() == 1 {
                             // Direct variable write-back: var.method(args)
@@ -20087,10 +20094,31 @@ impl CfmlVirtualMachine {
         let left = right.drain(..right.len() / 2).collect::<Vec<_>>();
         let left = Self::stable_merge_sort(left, cmp)?;
         let right = Self::stable_merge_sort(right, cmp)?;
+        // Halves already in order (the first right item does not go before the
+        // last left one) are concatenated: one call per merge, so ordered input
+        // costs n-1 calls, as on Lucee. An always-negative comparator (GH #233)
+        // never takes this path.
+        let mut first = None;
+        if let (Some(l), Some(r)) = (left.last(), right.first()) {
+            let res = cmp(l, r)?;
+            if res >= 0 {
+                let mut out = left;
+                out.extend(right);
+                return Ok(out);
+            }
+            // A one-item left half makes this the merge's first comparison too.
+            if left.len() == 1 {
+                first = Some(res);
+            }
+        }
         let mut out = Vec::with_capacity(left.len() + right.len());
         let (mut li, mut ri) = (left.into_iter().peekable(), right.into_iter().peekable());
         while let (Some(l), Some(r)) = (li.peek(), ri.peek()) {
-            if cmp(l, r)? < 0 {
+            let res = match first.take() {
+                Some(res) => res,
+                None => cmp(l, r)?,
+            };
+            if res < 0 {
                 out.push(ri.next().unwrap());
             } else {
                 out.push(li.next().unwrap());
@@ -20327,6 +20355,13 @@ impl CfmlVirtualMachine {
                     return self.execute_function_with_args(&user_func, args, Some(parent_locals));
                 }
                 return Ok(self.otel_trace_context_value());
+            }
+
+            if intercepts_sort::handles(&name_lower) {
+                match self.dispatch_sort(&name_lower, &args, parent_locals) {
+                    Err(e) if intercepts_common::is_unhandled(&e) => {} // fall through
+                    other => return other,
+                }
             }
 
             if intercepts_paths::handles(&name_lower) {
@@ -35174,7 +35209,13 @@ impl CfmlVirtualMachine {
                     )));
                 }
                 "isempty" => Some("structIsEmpty"),
-                "sort" => Some("structSort"),
+                "sort" => match extra_args.as_slice() {
+                    // `s.sort(comparator)`: the builtin cannot call a closure.
+                    [callback @ (CfmlValue::Function(_) | CfmlValue::Closure(_))] => {
+                        return self.struct_sort_by_callback(object, callback, caller_locals, true);
+                    }
+                    _ => Some("structSort"),
+                },
                 "each" => {
                     // struct.each(callback) - callback(key, value, struct)
                     if let Some(callback) = extra_args.first().cloned() {

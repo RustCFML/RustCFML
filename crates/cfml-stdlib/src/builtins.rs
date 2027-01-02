@@ -5537,9 +5537,23 @@ fn struct_sort_sub_element(value: &CfmlValue, path: &str) -> Result<CfmlValue, C
     Ok(current)
 }
 
+/// `listSort` has no comparator form, and `structSort`'s is only the
+/// two-argument one (run by the VM): as on Lucee, a function anywhere else is
+/// an error rather than a silently ignored argument.
+fn refuse_comparator(args: &[CfmlValue]) -> Result<(), CfmlError> {
+    if args.iter().any(|a| matches!(a, CfmlValue::Function(_) | CfmlValue::Closure(_))) {
+        return Err(CfmlError::expression(
+            "Can't cast Object type [user defined function] to a value of type [string]"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn fn_struct_sort(args: Vec<CfmlValue>) -> CfmlResult {
     if let Some(s) = args.first().and_then(instance_public_as_struct) { let mut a = args; a[0] = s; return fn_struct_sort(a); }
     if let Some(CfmlValue::Struct(s)) = args.first() {
+        refuse_comparator(&args[1..])?;
         let sort_type = if args.len() > 1 { get_str(&args, 1).to_lowercase() } else { "text".to_string() };
         let sort_order = if args.len() > 2 { get_str(&args, 2).to_lowercase() } else { "asc".to_string() };
         // `pathToSubElement` picks the sub-value each entry is sorted BY, for
@@ -7451,6 +7465,7 @@ fn fn_list_contains_no_case(args: Vec<CfmlValue>) -> CfmlResult {
 }
 
 fn fn_list_sort(args: Vec<CfmlValue>) -> CfmlResult {
+    refuse_comparator(args.get(1..).unwrap_or_default())?;
     let list = get_str(&args, 0);
     let raw_type = if args.len() > 1 { get_str(&args, 1) } else { "text".to_string() };
     let sort_type = raw_type.to_lowercase();
