@@ -10084,8 +10084,13 @@ impl CfmlVirtualMachine {
     /// `<cfsilent>` body, and the output of an `output="false"` function, is
     /// dropped, as in Lucee. Their `getBaseTagList()
     /// entries go with them.
+    ///
+    /// Inside a custom tag's end phase this stops at the phase's own buffer:
+    /// the page is parked elsewhere until the tag has joined the two (see
+    /// [`Self::keep_end_phase_output_on_abort`], which then folds the rest).
     pub(crate) fn flush_open_captures_into_page(&mut self) {
-        while !self.saved_output_buffers.is_empty() {
+        let floor = self.parked_outer_output.last().map_or(0, |(depth, _)| *depth);
+        while self.saved_output_buffers.len() > floor {
             let depth = self.saved_output_buffers.len();
             let outer = self.saved_output_buffers.pop().unwrap_or_default();
             // A `<cfsilent>` body is the one capture whose text is never kept.
@@ -10096,7 +10101,34 @@ impl CfmlVirtualMachine {
                 self.output_buffer.push_str(&inner);
             }
         }
-        self.base_tag_stack.retain(|e| e.capture_depth == 0);
+        self.base_tag_stack.retain(|e| e.capture_depth <= floor);
+    }
+
+    /// Close a custom tag's end phase: the page set aside for it, then
+    /// `thisTag.generatedContent` (as the phase may have rewritten it), then the
+    /// phase's own output. Lucee-verified.
+    fn join_end_phase_output(&mut self, tag_vars: &CfmlStruct) {
+        let end_output = std::mem::take(&mut self.output_buffer);
+        self.output_buffer = self.unpark_outer_output();
+        if let Some(CfmlValue::Struct(tag_info)) = tag_vars.get("thistag") {
+            if let Some(CfmlValue::String(content)) = tag_info.get("generatedcontent") {
+                cfml_common::utf16::push_joined(&mut self.output_buffer, &content);
+            }
+        }
+        cfml_common::utf16::push_joined(&mut self.output_buffer, &end_output);
+    }
+
+    /// An end phase was left by an error. An abort keeps everything, as on
+    /// Lucee: the page, the tag's body and what the phase and its captures
+    /// wrote. Any other error drops the phase's output and restores the page.
+    fn keep_end_phase_output_on_abort(&mut self, e: &CfmlError, tag_vars: &CfmlStruct) {
+        if e.message != "__cfabort" || self.in_thread_body > 0 {
+            self.output_buffer = self.unpark_outer_output();
+            return;
+        }
+        self.flush_open_captures_into_page();
+        self.join_end_phase_output(tag_vars);
+        self.flush_open_captures_into_page();
     }
 
     /// Frame-exit backstop: drop any custom-tag pair this frame left open, and
@@ -27341,21 +27373,11 @@ impl CfmlVirtualMachine {
                         // clear the signal so it can't leak into a later tag.
                         self.last_exit_method = None;
                         if let Err(e) = end_result {
-                            self.output_buffer = self.unpark_outer_output();
+                            self.keep_end_phase_output_on_abort(&e, &tag_vars);
                             self.base_tag_stack.truncate(base_depth);
                             return Err(e);
                         }
-                        let end_output = std::mem::take(&mut self.output_buffer);
-                        self.output_buffer = self.unpark_outer_output();
-
-                        if let Some(CfmlValue::Struct(tag_info)) = tag_vars.get("thistag") {
-                            if let Some(CfmlValue::String(content)) =
-                                tag_info.get("generatedcontent")
-                            {
-                                cfml_common::utf16::push_joined(&mut self.output_buffer, &content);
-                            }
-                        }
-                        cfml_common::utf16::push_joined(&mut self.output_buffer, &end_output);
+                        self.join_end_phase_output(&tag_vars);
                     }
 
                     self.base_tag_stack.truncate(base_depth);
@@ -27516,7 +27538,7 @@ impl CfmlVirtualMachine {
                         // Put the page's output back before propagating, or
                         // everything rendered before this tag is lost when an
                         // enclosing try/catch resumes.
-                        self.output_buffer = self.unpark_outer_output();
+                        self.keep_end_phase_output_on_abort(&e, &state.tag_vars);
                         self.base_tag_stack.truncate(state.base_tag_depth);
                         return Err(e);
                     }
@@ -27524,19 +27546,8 @@ impl CfmlVirtualMachine {
                     // END phase can't stay armed and be mistaken for a signal by
                     // an unrelated tag later in the request.
                     let loop_again = matches!(self.last_exit_method.take().as_deref(), Some("loop"));
-                    let end_output = std::mem::take(&mut self.output_buffer);
-                    self.output_buffer = self.unpark_outer_output();
-
-                    // Emission order, per iteration: generatedContent (as the end
-                    // phase may have rewritten it) and then the end phase's own
-                    // direct output. Lucee-verified.
-                    if let Some(CfmlValue::Struct(tag_info)) = state.tag_vars.get("thistag") {
-                        if let Some(CfmlValue::String(content)) = tag_info.get("generatedcontent")
-                        {
-                            cfml_common::utf16::push_joined(&mut self.output_buffer, &content);
-                        }
-                    }
-                    cfml_common::utf16::push_joined(&mut self.output_buffer, &end_output);
+                    // Per iteration when the tag loops.
+                    self.join_end_phase_output(&state.tag_vars);
 
                     // Caller write-back from end execution. Must happen BEFORE a
                     // loop re-arms: the body's next iteration has to observe the
