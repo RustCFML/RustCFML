@@ -181,14 +181,29 @@ impl Shell<'_> {
             let (name, copy) = self.binding("index", binding)?;
             return Ok(vec![build::for_in(&name, query, with_copies(copy, body()?), loc)]);
         }
-        if let Some(collection) = self.get("collection") {
+        // `index` is Lucee's alias of `key`, and `value` of `item`.
+        let key = self.get("key").or_else(|| self.get("index"));
+        let item = self.get("item").or_else(|| self.get("value"));
+        if let (Some(only), None) = (self.get("struct"), self.get("collection")) {
+            // With one variable the loop is over the keys, and `structKeyArray`
+            // refuses what is not a struct, as Lucee's `struct=` does.
+            if let (Some(one), None) | (None, Some(one)) = (key, item) {
+                let only = self.expr(only)?;
+                let (name, copy) = self.binding("key", one)?;
+                let keys = build::call("structKeyArray", vec![only], loc);
+                return Ok(vec![build::for_in(&name, keys, with_copies(copy, body()?), loc)]);
+            }
+            if key.is_none() {
+                return fb("<cfloop struct> requires a key (index) and/or an item (value) attribute".to_string());
+            }
+        }
+        if let Some(collection) = self.get("collection").or_else(|| self.get("struct")) {
             let collection = self.expr(collection)?;
-            let (item, item_copy) = match self.get("item") {
+            let (item, item_copy) = match item {
                 Some(item) => self.binding("item", item)?,
                 None => ("item".to_string(), None),
             };
-            // `index` is Lucee's alias of `key`.
-            return Ok(vec![match self.get("key").or_else(|| self.get("index")) {
+            return Ok(vec![match key {
                 Some(key) => {
                     let (key, key_copy) = self.binding("key", key)?;
                     let copies = item_copy.into_iter().chain(key_copy);
@@ -225,7 +240,7 @@ impl Shell<'_> {
         keys.sort_unstable();
         let form = keys.join(", ");
         fb(format!(
-            "<cfloop> has no recognised loop form for attribute(s): {form}. Expected one of from/to, times, condition, array, list, query, collection or file"
+            "<cfloop> has no recognised loop form for attribute(s): {form}. Expected one of from/to, times, condition, array, list, query, collection, struct or file"
         ))
     }
 

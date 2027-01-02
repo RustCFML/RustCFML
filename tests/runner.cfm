@@ -145,6 +145,7 @@ if ( !isRustCFML() ) {
 <cf_runtest file="core/test_cfloop_negative_step.cfm" />
 <cf_runtest file="core/test_cfloop_array_item_index.cfm" />
 <cf_runtest file="core/test_cfloop_collection_item_index.cfm" />
+<cf_runtest file="core/test_loop_forms.cfm" />
 <cf_runtest file="core/test_scoped_loop_index_and_argcoll.cfm" />
 <cf_runtest file="core/test_closure_loopvar_in_cfc.cfm" rustcfmlOnly="true" why="calls an array element directly (arr[1]()); Lucee reads it as a member function" />
 <cf_runtest file="core/test_isdefined_component_scope.cfm" />

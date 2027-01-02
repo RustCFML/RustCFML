@@ -3477,7 +3477,7 @@ impl Parser {
         // count from 1 to 1 with the file never opened, so the body ran once
         // with `line` bound to `1`.
         if let (Some(from), Some(to), Some(index), None) =
-            (from.clone(), to.clone(), index.clone(), get("file"))
+            (from.clone(), to.clone(), index.clone().or_else(|| item.clone()), get("file"))
         {
             let idx = var_name(&index).unwrap_or_else(|| "i".to_string());
             let step = get("step").unwrap_or_else(|| int(1));
@@ -3634,9 +3634,32 @@ impl Parser {
             }
         }
 
-        // 6) collection=… (struct iteration). item names the value; key/index
-        //    names the key.
-        if let Some(collection) = get("collection") {
+        // 6) collection=… / struct=… (struct iteration). item (alias value) names
+        //    the value and key (alias index) the key; a variable on its own takes
+        //    the keys.
+        if let Some(only) = get("struct") {
+            let bound = (get("key").or(index.clone()), item.clone().or_else(|| get("value")));
+            // With one variable the loop is over the keys, and `structKeyArray`
+            // refuses what is not a struct, as Lucee's `struct=` does.
+            if let (Some(one), None) | (None, Some(one)) = &bound {
+                return Ok(CfmlNode::Statement(Statement::ForIn(Box::new(ForIn { label: None,
+                    var_declared: false,
+                    variable: var_name(one).unwrap_or_else(|| "key".to_string()),
+                    iterable: call("structKeyArray", vec![only]),
+                    body,
+                    location: loc,
+                }))));
+            }
+            if bound.0.is_none() {
+                return Err(ParseError {
+                    message: "loop struct requires a key (index) and/or an item (value) attribute".to_string(),
+                    line: loc.start.line as usize,
+                    column: loc.start.column as usize,
+                });
+            }
+        }
+        if let Some(collection) = get("collection").or_else(|| get("struct")) {
+            let item = item.clone().or_else(|| get("value"));
             let item_n = item.as_ref().and_then(|e| var_name(e)).unwrap_or_else(|| "item".to_string());
             let key = get("key").or(index.clone());
             if let Some(key) = key {
@@ -3862,12 +3885,27 @@ impl Parser {
             });
         }
 
-        // 9) No recognised attributes — infinite loop.
-        Ok(CfmlNode::Statement(Statement::While(While { label: None,
-            condition: Expression::Literal(Literal { value: LiteralValue::Bool(true), location: loc }),
-            body,
-            location: loc,
-        })))
+        // 9) No loop form. With nothing but the attributes that qualify one, Lucee
+        //    runs the body once; anything else is an incomplete or unknown form,
+        //    which Lucee refuses. (This used to be an endless loop.)
+        const QUALIFIERS: [&str; 11] = [
+            "label", "index", "item", "key", "value", "step", "delimiters", "charset", "characters", "group",
+            "groupcasesensitive",
+        ];
+        if attrs.iter().all(|(k, _)| QUALIFIERS.contains(&k.as_str())) {
+            return Ok(self.once_block(body, loc));
+        }
+        let mut names: Vec<&str> = attrs.iter().map(|(k, _)| k.as_str()).collect();
+        names.sort_unstable();
+        Err(ParseError {
+            message: format!(
+                "loop has no complete loop form for attribute(s): {}. Expected from/to with index or item, times, \
+                 condition, array, list or file with index or item, struct, collection or query",
+                names.join(", ")
+            ),
+            line: loc.start.line as usize,
+            column: loc.start.column as usize,
+        })
     }
 
     /// Reparse a string's contents as a standalone expression (used for the
